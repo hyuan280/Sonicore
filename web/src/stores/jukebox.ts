@@ -23,12 +23,14 @@ export interface JukeboxStatus {
   state: string;
   track?: { id: string; title: string; artist: string; duration: number };
   duration: number;
+  position: number;
   volume: number;
   play_mode: string;
   queue: string[];
   queue_idx: number;
   shuffle_order: number[];
   shuffle_idx: number;
+  play_epoch: number;
 }
 
 interface JukeboxState {

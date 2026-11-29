@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, useRef } from "react";
+import { useCallback, useEffect, useState, useRef, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { useParams, useNavigate } from "react-router-dom";
 import { ROUTES } from "../lib/constants";
@@ -21,9 +21,15 @@ import {
   Settings,
   ArrowUpFromLine,
   Loader2,
+  Plus,
+  Search,
+  Check,
+  X,
+  ChevronLeft,
+  ChevronRight,
 } from "lucide-react";
 import { Link } from "react-router-dom";
-import { formatDuration, performerNames } from "../lib/utils";
+import { formatDuration, performerNames, parseLRC, findCurrentLine } from "../lib/utils";
 import ArtistLink from "../components/ArtistLink";
 import HeatBadge from "../components/HeatBadge";
 import type { TrackArtist } from "../types";
@@ -62,8 +68,19 @@ export default function JukeboxDetailPage() {
   const [showSettings, setShowSettings] = useState(false);
   const [pushing, setPushing] = useState(false);
   const [queueTracks, setQueueTracks] = useState<Record<string, QueueTrackMeta>>({});
+  const [tab, setTab] = useState<"queue" | "lyrics">("queue");
+  const [showPicker, setShowPicker] = useState(false);
+  const [playPos, setPlayPos] = useState(0);
+  const [trackLyrics, setTrackLyrics] = useState<{
+    trackId: string;
+    text: string;
+    format: string;
+    offset: number;
+  } | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const queueIdsRef = useRef("");
+  const baseRef = useRef<{ pos: number; at: number }>({ pos: 0, at: 0 });
+  const lyricsScrollRef = useRef<HTMLDivElement>(null);
 
   const isPlaying = status?.state === "playing";
   const track = status?.track;
@@ -71,6 +88,22 @@ export default function JukeboxDetailPage() {
   const queue = status?.queue || [];
   const queueIdx = status?.queue_idx ?? 0;
   const hasTracks = queue.length > 0;
+  const duration = track?.duration ?? 0;
+  const remaining = Math.ceil(Math.max(0, duration - playPos));
+  const queuedIds = useMemo(() => new Set(queue), [status?.queue]);
+  const activeLyrics = trackLyrics?.trackId === track?.id ? trackLyrics : null;
+  const lyrics = activeLyrics?.text ?? "";
+  const lyricsFormat = activeLyrics?.format;
+  const lyricsOffset = activeLyrics?.offset ?? 0;
+
+  const lrcLines = useMemo(
+    () => (lyricsFormat === "lrc" ? parseLRC(lyrics) : []),
+    [lyrics, lyricsFormat],
+  );
+  const currentLineIdx = useMemo(
+    () => findCurrentLine(lrcLines, playPos + lyricsOffset),
+    [lrcLines, playPos, lyricsOffset],
+  );
 
   useEffect(() => {
     const key = queue.join(",");
@@ -133,6 +166,61 @@ export default function JukeboxDetailPage() {
   useEffect(() => {
     if (status?.volume !== undefined) setVolume(status.volume);
   }, [status?.volume]);
+
+  // Countdown anchor: the server reports the live position whenever playback
+  // state changes (play/next/volume/...). Anchor to it and let the browser tick
+  // the remaining time locally between updates.
+  useEffect(() => {
+    baseRef.current = { pos: status?.position ?? 0, at: Date.now() };
+    setPlayPos(status?.position ?? 0);
+  }, [status]);
+
+  useEffect(() => {
+    if (!isPlaying) return;
+    const tick = () => {
+      const { pos, at } = baseRef.current;
+      const p = pos + (Date.now() - at) / 1000;
+      setPlayPos(duration > 0 ? Math.min(p, duration) : p);
+    };
+    tick();
+    const iv = setInterval(tick, 250);
+    return () => clearInterval(iv);
+  }, [isPlaying, track?.id, duration, status?.play_epoch]);
+
+  useEffect(() => {
+    const trackId = track?.id;
+    if (!trackId) return;
+    let cancelled = false;
+    api.data
+      .lyrics(trackId)
+      .then((d) => {
+        if (cancelled) return;
+        setTrackLyrics({
+          trackId,
+          text: d.lyrics || "",
+          format: d.format || "",
+          offset: d.lyrics_offset ?? 0,
+        });
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [track?.id]);
+
+  useEffect(() => {
+    if (tab !== "lyrics") return;
+    const container = lyricsScrollRef.current;
+    const el = container?.querySelector<HTMLElement>('[data-current="true"]');
+    if (!container) return;
+    const top = el
+      ? container.scrollTop +
+        el.getBoundingClientRect().top -
+        container.getBoundingClientRect().top -
+        (container.clientHeight - el.offsetHeight) / 2
+      : 0;
+    container.scrollTo({ top, behavior: "smooth" });
+  }, [currentLineIdx, lrcLines, tab]);
 
   useEffect(() => {
     if (!id) return;
@@ -205,6 +293,12 @@ export default function JukeboxDetailPage() {
       setPushing(false);
     }
   };
+
+  const handleQueueChanged = useCallback(async () => {
+    if (!id) return;
+    const s = await api.jukebox.status(id);
+    if (s) setStatus(s);
+  }, [id, setStatus]);
 
   const modeLabel =
     playMode === "normal"
@@ -280,7 +374,9 @@ export default function JukeboxDetailPage() {
                 <div className="text-sm text-zinc-400 truncate">
                   {track.artist || t("jukebox.unknown")}
                 </div>
-                <div className="text-xs text-zinc-500">{formatDuration(track.duration)}</div>
+                <div className="text-xs text-zinc-500 tabular-nums">
+                  {isPlaying ? `-${formatDuration(remaining)}` : formatDuration(duration)}
+                </div>
               </>
             ) : (
               <div className="text-zinc-500">{t("jukebox.nothingPlaying")}</div>
@@ -328,13 +424,35 @@ export default function JukeboxDetailPage() {
         )}
       </div>
 
-      {/* Queue */}
+      {/* Queue / Lyrics */}
       <div className="px-6">
         <div className="flex items-center justify-between mb-2">
-          <span className="text-sm text-zinc-400">
-            {t("jukebox.queue")} ({queue.length})
-          </span>
+          <div className="flex items-center gap-4">
+            <button
+              onClick={() => setTab("queue")}
+              className={`text-sm cursor-pointer transition-colors ${
+                tab === "queue" ? "text-white font-medium" : "text-zinc-500 hover:text-zinc-300"
+              }`}
+            >
+              {t("jukebox.queue")} ({queue.length})
+            </button>
+            <button
+              onClick={() => setTab("lyrics")}
+              className={`text-sm cursor-pointer transition-colors ${
+                tab === "lyrics" ? "text-white font-medium" : "text-zinc-500 hover:text-zinc-300"
+              }`}
+            >
+              {t("jukebox.lyrics")}
+            </button>
+          </div>
           <div className="flex items-center gap-3">
+            <button
+              onClick={() => setShowPicker(true)}
+              className="text-xs text-zinc-500 hover:text-green-400 flex items-center gap-1 cursor-pointer"
+            >
+              <Plus className="w-3 h-3" />
+              {t("jukebox.selectSong")}
+            </button>
             <button
               onClick={handlePushQueue}
               disabled={pushing || ps.queue.length === 0}
@@ -355,74 +473,118 @@ export default function JukeboxDetailPage() {
             </button>
           </div>
         </div>
-        <div className="space-y-0.5 border border-zinc-800 rounded-lg">
-          {queue.length === 0 && (
-            <div className="text-center py-12 text-sm text-zinc-600">
-              {t("jukebox.queueEmptyHint")}
-            </div>
-          )}
-          {queue.map((tid: string, i: number) => {
-            const isCurrent = i === queueIdx && isPlaying;
-            const qt = queueTracks[tid];
-            const displayTitle =
-              isCurrent && track ? track.title : qt?.title || tid.substring(0, 12) + "...";
-            const displayAlbum = qt?.albums?.[0]?.title || qt?.album || "";
-            const albumLink = qt?.albums?.[0]?.id ? `/albums/${qt.albums[0].id}` : "";
-            return (
-              <div
-                key={tid + i}
-                onClick={() => {
-                  if (!id) return;
-                  api.jukebox.play(id, tid).then((r) => r && setStatus(r));
-                }}
-                className={`flex items-center gap-3 px-3 py-2 text-sm cursor-pointer transition-colors ${
-                  isCurrent
-                    ? "bg-green-600/10 text-green-400"
-                    : "text-zinc-400 hover:bg-zinc-800/50"
-                }`}
-              >
-                <span className="w-6 text-zinc-600 text-right text-xs">{i + 1}</span>
-                <div className="flex-1 min-w-0">
-                  <div
-                    className={`flex items-center gap-2 ${isCurrent ? "text-green-400" : "text-white"}`}
-                  >
-                    <span className="truncate min-w-0">{displayTitle}</span>
-                    {qt && <HeatBadge heat={qt.heat} />}
-                  </div>
-                  {(qt?.artists || displayAlbum) && (
-                    <div className="text-xs text-zinc-500 truncate">
-                      {qt?.artists ? <ArtistLink artists={qt.artists} /> : null}
-                      {qt?.artists && displayAlbum ? " · " : ""}
-                      {albumLink ? (
-                        <Link
-                          to={albumLink}
-                          className="hover:text-white transition-colors"
-                          onClick={(e) => e.stopPropagation()}
-                        >
-                          {displayAlbum}
-                        </Link>
-                      ) : (
-                        displayAlbum || ""
-                      )}
-                    </div>
-                  )}
-                </div>
-                {isCurrent && <Play className="w-3 h-3 text-green-500 flex-shrink-0" />}
-                <button
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    if (!id) return;
-                    api.jukebox.removeFromQueue(id, i).then((r) => r && setStatus(r));
-                  }}
-                  className="text-zinc-600 hover:text-red-400 cursor-pointer flex-shrink-0"
-                >
-                  <Trash2 className="w-3 h-3" />
-                </button>
+
+        {tab === "queue" ? (
+          <div className="space-y-0.5 border border-zinc-800 rounded-lg">
+            {queue.length === 0 && (
+              <div className="text-center py-12 text-sm text-zinc-600">
+                {t("jukebox.queueEmptyHint")}
               </div>
-            );
-          })}
-        </div>
+            )}
+            {queue.map((tid: string, i: number) => {
+              const isCurrent = i === queueIdx && isPlaying;
+              const qt = queueTracks[tid];
+              const displayTitle =
+                isCurrent && track ? track.title : qt?.title || tid.substring(0, 12) + "...";
+              const displayAlbum = qt?.albums?.[0]?.title || qt?.album || "";
+              const albumLink = qt?.albums?.[0]?.id ? `/albums/${qt.albums[0].id}` : "";
+              return (
+                <div
+                  key={tid + i}
+                  onClick={() => {
+                    if (!id) return;
+                    api.jukebox.play(id, tid).then((r) => r && setStatus(r));
+                  }}
+                  className={`flex items-center gap-3 px-3 py-2 text-sm cursor-pointer transition-colors ${
+                    isCurrent
+                      ? "bg-green-600/10 text-green-400"
+                      : "text-zinc-400 hover:bg-zinc-800/50"
+                  }`}
+                >
+                  <span className="w-6 text-zinc-600 text-right text-xs">{i + 1}</span>
+                  <div className="flex-1 min-w-0">
+                    <div
+                      className={`flex items-center gap-2 ${isCurrent ? "text-green-400" : "text-white"}`}
+                    >
+                      <span className="truncate min-w-0">{displayTitle}</span>
+                      {qt && <HeatBadge heat={qt.heat} />}
+                    </div>
+                    {(qt?.artists || displayAlbum) && (
+                      <div className="text-xs text-zinc-500 truncate">
+                        {qt?.artists ? <ArtistLink artists={qt.artists} /> : null}
+                        {qt?.artists && displayAlbum ? " · " : ""}
+                        {albumLink ? (
+                          <Link
+                            to={albumLink}
+                            className="hover:text-white transition-colors"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            {displayAlbum}
+                          </Link>
+                        ) : (
+                          displayAlbum || ""
+                        )}
+                      </div>
+                    )}
+                  </div>
+                  {isCurrent && <Play className="w-3 h-3 text-green-500 flex-shrink-0" />}
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (!id) return;
+                      api.jukebox.removeFromQueue(id, i).then((r) => r && setStatus(r));
+                    }}
+                    className="text-zinc-600 hover:text-red-400 cursor-pointer flex-shrink-0"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          <div
+            ref={lyricsScrollRef}
+            className="border border-zinc-800 rounded-lg overflow-y-auto"
+            style={{ maxHeight: "calc(100vh - 420px)", minHeight: 240 }}
+          >
+            {lrcLines.length > 0 ? (
+              <div className="py-32">
+                {lrcLines.map((line, i) => (
+                  <div
+                    key={i}
+                    data-current={i === currentLineIdx}
+                    className={`px-6 py-1.5 text-center text-sm transition-colors ${
+                      i === currentLineIdx
+                        ? "text-green-400 font-semibold"
+                        : "text-zinc-500 hover:text-zinc-300"
+                    }`}
+                  >
+                    {line.text}
+                  </div>
+                ))}
+              </div>
+            ) : lyrics ? (
+              <div className="p-6 text-sm text-zinc-400 whitespace-pre-wrap leading-relaxed">
+                {lyrics}
+              </div>
+            ) : (
+              <div className="text-center py-12 text-sm text-zinc-600">
+                {track ? t("jukebox.noLyrics") : t("jukebox.nothingPlaying")}
+              </div>
+            )}
+          </div>
+        )}
       </div>
+
+      {showPicker && id && (
+        <SongPickerModal
+          jukeboxId={id}
+          queuedIds={queuedIds}
+          onClose={() => setShowPicker(false)}
+          onAdded={handleQueueChanged}
+        />
+      )}
     </div>
   );
 }
@@ -546,6 +708,205 @@ function PathMappingPanel({ jukeboxId, onClose }: { jukeboxId: string; onClose: 
             </div>
           ))
         )}
+      </div>
+    </div>
+  );
+}
+
+type PickerTrack = {
+  id: string;
+  title: string;
+  duration?: number;
+  heat?: number;
+  artists?: TrackArtist[];
+  albums?: { id?: string; title?: string }[];
+};
+
+function SongPickerModal({
+  jukeboxId,
+  queuedIds,
+  onClose,
+  onAdded,
+}: {
+  jukeboxId: string;
+  queuedIds: Set<string>;
+  onClose: () => void;
+  onAdded: () => Promise<void>;
+}) {
+  const { t } = useTranslation();
+  const [query, setQuery] = useState("");
+  const [debouncedQuery, setDebouncedQuery] = useState("");
+  const [page, setPage] = useState(1);
+  const [items, setItems] = useState<PickerTrack[]>([]);
+  const [total, setTotal] = useState(0);
+  const [loading, setLoading] = useState(false);
+  const [adding, setAdding] = useState<string | null>(null);
+  const [addFailed, setAddFailed] = useState(false);
+  const perPage = 10;
+
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (trimmed === debouncedQuery) return;
+    const h = setTimeout(() => {
+      setDebouncedQuery(trimmed);
+      setPage(1);
+    }, 300);
+    return () => clearTimeout(h);
+  }, [query, debouncedQuery]);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    const params: Record<string, string> = {
+      page: String(page),
+      per_page: String(perPage),
+      sort: "heat",
+    };
+    if (debouncedQuery) params.q = debouncedQuery;
+    api.data
+      .tracksQuery(params)
+      .then((d) => {
+        if (cancelled) return;
+        setItems(d.items || []);
+        setTotal(d.total || 0);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [debouncedQuery, page]);
+
+  const totalPages = Math.max(1, Math.ceil(total / perPage));
+
+  const handleAdd = async (trackId: string) => {
+    if (adding || queuedIds.has(trackId)) return;
+    setAdding(trackId);
+    setAddFailed(false);
+    try {
+      await api.jukebox.queue(jukeboxId, [trackId]);
+      await onAdded();
+    } catch {
+      setAddFailed(true);
+    } finally {
+      setAdding(null);
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm"
+      onClick={onClose}
+    >
+      <div
+        className="bg-zinc-900 border border-zinc-700 rounded-xl w-[560px] h-[740px] max-w-[90vw] max-h-[calc(100dvh-2rem)] shadow-xl flex flex-col"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center justify-between p-4 border-b border-zinc-800">
+          <h2 className="text-lg font-bold">{t("jukebox.selectSong")}</h2>
+          <button onClick={onClose} className="text-zinc-500 hover:text-white cursor-pointer">
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        <div className="p-4">
+          <div className="relative">
+            <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-zinc-500" />
+            <input
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder={t("jukebox.searchSongs")}
+              autoFocus
+              className="w-full pl-9 pr-3 py-2 text-sm bg-zinc-800 text-white rounded-lg border border-zinc-700 outline-none focus:border-green-500 placeholder-zinc-500"
+            />
+          </div>
+        </div>
+
+        <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-2">
+          {loading && items.length === 0 ? (
+            <div className="flex items-center justify-center py-12">
+              <Loader2 className="w-5 h-5 animate-spin text-zinc-500" />
+            </div>
+          ) : items.length === 0 ? (
+            <div className="text-center py-12 text-sm text-zinc-600">{t("jukebox.noSongs")}</div>
+          ) : (
+            <div className="space-y-0.5">
+              {items.map((item) => {
+                const queued = queuedIds.has(item.id);
+                const album = item.albums?.[0]?.title || "";
+                return (
+                  <div
+                    key={item.id}
+                    className="flex items-center gap-3 px-3 py-2 rounded-lg hover:bg-zinc-800/50"
+                  >
+                    <div className="flex-1 min-w-0">
+                      <div className="flex items-center gap-2 text-sm text-white">
+                        <span className="truncate min-w-0">{item.title}</span>
+                        {item.heat !== undefined && <HeatBadge heat={item.heat} />}
+                      </div>
+                      {(item.artists?.length || album) && (
+                        <div className="text-xs text-zinc-500 truncate">
+                          {performerNames(item.artists)}
+                          {item.artists?.length && album ? " · " : ""}
+                          {album}
+                        </div>
+                      )}
+                    </div>
+                    {queued ? (
+                      <span className="flex items-center gap-1 text-xs text-green-500 flex-shrink-0">
+                        <Check className="w-3.5 h-3.5" />
+                        {t("jukebox.added")}
+                      </span>
+                    ) : (
+                      <button
+                        onClick={() => handleAdd(item.id)}
+                        disabled={adding !== null}
+                        className="text-xs text-zinc-400 hover:text-green-400 flex items-center gap-1 cursor-pointer disabled:opacity-30 flex-shrink-0"
+                      >
+                        {adding === item.id ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Plus className="w-3.5 h-3.5" />
+                        )}
+                        {t("jukebox.add")}
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        <div className="flex items-center justify-between p-4 border-t border-zinc-800 text-sm text-zinc-500">
+          <button
+            onClick={() => setPage((p) => Math.max(1, p - 1))}
+            disabled={page <= 1}
+            className="flex items-center gap-1 hover:text-white cursor-pointer disabled:opacity-30 disabled:cursor-default"
+          >
+            <ChevronLeft className="w-4 h-4" />
+            {t("jukebox.prev")}
+          </button>
+          <span className="text-center tabular-nums">
+            {addFailed ? (
+              <span role="alert" className="text-xs text-red-400">
+                {t("trackTable.queueFailed")}
+              </span>
+            ) : (
+              `${page} / ${totalPages}`
+            )}
+          </span>
+          <button
+            onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+            disabled={page >= totalPages}
+            className="flex items-center gap-1 hover:text-white cursor-pointer disabled:opacity-30 disabled:cursor-default"
+          >
+            {t("jukebox.next")}
+            <ChevronRight className="w-4 h-4" />
+          </button>
+        </div>
       </div>
     </div>
   );
