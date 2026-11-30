@@ -3,7 +3,7 @@ import { useTranslation } from "react-i18next";
 import { createRoot, type Root } from "react-dom/client";
 import { X, Settings, ChevronLeft, ChevronRight } from "lucide-react";
 import { usePlayer } from "../stores/player";
-import { parseLRC, findCurrentLine } from "./utils";
+import { parseLRC, findCurrentLine, getLyricsDisplaySlots } from "./utils";
 import {
   type LyricsSettings,
   loadLyricsSettings,
@@ -94,7 +94,16 @@ export function closeDesktopLyrics(): void {
 
 function DesktopLyrics() {
   const { t } = useTranslation();
-  const { track, lyrics, lyricsFormat, position, lyricsOffset, adjustLyricsOffset } = usePlayer();
+  const {
+    track,
+    lyrics,
+    lyricsFormat,
+    position,
+    lyricsOffset,
+    lyricsOffsetReady,
+    lyricsOffsetError,
+    adjustLyricsOffset,
+  } = usePlayer();
   const [settings, setSettings] = useState<LyricsSettings>(loadLyricsSettings);
   const [showSettings, setShowSettings] = useState(false);
 
@@ -116,11 +125,7 @@ function DesktopLyrics() {
     return findCurrentLine(lines, position + lyricsOffset);
   }, [lines, position, lyricsOffset]);
 
-  const current = currentIdx >= 0 ? lines[currentIdx] : null;
-  const next = currentIdx >= 0 && currentIdx + 1 < lines.length ? lines[currentIdx + 1] : null;
-  const currentOnLeft = currentIdx < 0 || currentIdx % 2 === 0;
-  const leftLine = currentOnLeft ? current : next;
-  const rightLine = currentOnLeft ? next : current;
+  const { left, right, active } = getLyricsDisplaySlots(lines, currentIdx);
 
   const bgColor = `rgba(24, 24, 27, ${settings.opacity / 100})`;
 
@@ -157,6 +162,7 @@ function DesktopLyrics() {
           </button>
           <button
             onClick={() => adjustLyricsOffset(-0.1)}
+            disabled={!lyricsOffsetReady}
             className="p-1 rounded text-zinc-400 hover:text-white hover:bg-zinc-800/80 cursor-pointer"
             title="Delay -0.1s"
             aria-label="Delay lyrics by 0.1s"
@@ -169,6 +175,7 @@ function DesktopLyrics() {
           </span>
           <button
             onClick={() => adjustLyricsOffset(0.1)}
+            disabled={!lyricsOffsetReady}
             className="p-1 rounded text-zinc-400 hover:text-white hover:bg-zinc-800/80 cursor-pointer"
             title="Ahead +0.1s"
             aria-label="Advance lyrics by 0.1s"
@@ -192,6 +199,11 @@ function DesktopLyrics() {
         </div>
       </div>
 
+      {lyricsOffsetError && (
+        <p role="alert" className="px-4 pt-8 text-xs text-red-400">
+          {t("player.lyricsOffsetSaveFailed")}
+        </p>
+      )}
       {showSettings && (
         <div className="absolute right-2 top-9 w-56 bg-zinc-800 border border-zinc-700 rounded-xl shadow-xl p-4 space-y-3 z-30">
           <div>
@@ -234,27 +246,27 @@ function DesktopLyrics() {
               style={{
                 fontSize: settings.fontSize,
                 textAlign: "left",
-                color: currentOnLeft ? settings.activeColor : DIM_COLOR,
-                fontWeight: currentOnLeft ? 600 : 400,
+                color: active === "left" ? settings.activeColor : DIM_COLOR,
+                fontWeight: active === "left" ? 600 : 400,
               }}
             >
-              {leftLine ? leftLine.text : "\u00A0"}
+              {left?.text ?? "\u00A0"}
             </div>
             <div
               className="leading-tight break-words"
               style={{
                 fontSize: settings.fontSize,
                 textAlign: "right",
-                color: currentOnLeft ? DIM_COLOR : settings.activeColor,
-                fontWeight: currentOnLeft ? 400 : 600,
+                color: active === "right" ? settings.activeColor : DIM_COLOR,
+                fontWeight: active === "right" ? 600 : 400,
               }}
             >
-              {rightLine ? rightLine.text : "\u00A0"}
+              {right?.text ?? "\u00A0"}
             </div>
           </div>
         ) : lyrics ? (
           <div
-            className="leading-relaxed break-words"
+            className="leading-relaxed whitespace-pre-wrap break-words"
             style={{ fontSize: settings.fontSize, color: settings.activeColor }}
           >
             {lyrics}

@@ -37,6 +37,7 @@ import Logo from "./components/Logo";
 import PlayerBar from "./components/PlayerBar";
 import UserAvatar from "./components/UserAvatar";
 import { restorePlayerState } from "./stores/player";
+import { getLoginSession } from "./api/loginSession";
 
 const pageFallback = (
   <div className="flex items-center justify-center h-full">
@@ -407,25 +408,28 @@ function Layout() {
 }
 
 export default function App() {
-  const { token, loadUser } = useAuth();
+  const { loginSession, loadUser } = useAuth();
   const { load: loadLibs, libraries } = useLibrary();
 
   useEffect(() => {
-    if (token) {
+    if (loginSession) {
       loadUser();
       loadLibs();
       restorePlayerState();
     }
-  }, [token]);
+  }, [loginSession]);
 
   useEffect(() => {
-    if (!token) return;
+    if (!loginSession) return;
     const renew = () => {
+      if (getLoginSession() !== loginSession) return;
       const st = localStorage.getItem("session_token") || undefined;
       api.auth
         .renewSession(st)
         .then((d) => {
-          if (d.session_token) localStorage.setItem("session_token", d.session_token);
+          if (d.session_token && getLoginSession() === loginSession) {
+            localStorage.setItem("session_token", d.session_token);
+          }
         })
         .catch((e) => console.error("session renew failed", e));
     };
@@ -439,7 +443,7 @@ export default function App() {
       clearInterval(id);
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [token]);
+  }, [loginSession]);
 
   const hasLibraries = libraries.length > 0;
 
@@ -448,7 +452,7 @@ export default function App() {
       <Route
         path={ROUTES.login}
         element={
-          token ? (
+          loginSession ? (
             <Navigate to={hasLibraries ? ROUTES.songs : ROUTES.settings} replace />
           ) : (
             <ErrorBoundary>
@@ -461,7 +465,7 @@ export default function App() {
       />
       <Route
         path={ROUTES.root}
-        element={token ? <Layout /> : <Navigate to={ROUTES.login} replace />}
+        element={loginSession ? <Layout /> : <Navigate to={ROUTES.login} replace />}
       >
         <Route index element={<Navigate to={ROUTES.songs} replace />} />
         <Route path={ROUTES.songs} element={<SongsPage />} />

@@ -1,6 +1,30 @@
 import type { PluginConfigResponse } from "../types";
+import { clearLoginSession, getLoginSession } from "./loginSession";
+
+export type LyricsSource = "embedded" | "sidecar" | "network" | "user";
+export interface LyricsSlots {
+  slots: { source: LyricsSource; lyrics: string; format: string; error?: string }[];
+  active_source: LyricsSource | "";
+  can_write: boolean;
+}
+export type UserLyricsInput =
+  { lyrics: string; format: "txt" | "lrc" } | { source: Exclude<LyricsSource, "user"> };
+
+export interface ManagedLibrary {
+  id: string;
+  name: string;
+  owner_id: string;
+  path?: string;
+  track_count: number;
+  last_scan_errors: number;
+  can_scan: boolean;
+}
 
 const BASE = "";
+
+function assertLoginSession(session: string | null) {
+  if (getLoginSession() !== session) throw new DOMException("Login session changed", "AbortError");
+}
 
 // fetchWithAuth performs a fetch with the stored bearer token and, on 401,
 // attempts one token refresh before retrying. skipRefresh is used by the
@@ -8,18 +32,27 @@ const BASE = "";
 async function fetchWithAuth(
   path: string,
   init: RequestInit = {},
-  opts: { skipRefresh?: boolean } = {},
+  opts: { skipRefresh?: boolean; session?: string | null } = {},
 ): Promise<Response> {
-  const doFetch = () => {
+  const session = opts.session === undefined ? getLoginSession() : opts.session;
+  const doFetch = (token: string | null) => {
+    assertLoginSession(session);
     const headers: Record<string, string> = { ...(init.headers as Record<string, string>) };
-    const token = localStorage.getItem("token");
     if (token) headers["Authorization"] = `Bearer ${token}`;
     return fetch(BASE + path, { ...init, headers });
   };
-  let res = await doFetch();
-  if (res.status === 401 && !opts.skipRefresh) {
-    const ok = await tryRefresh();
-    if (ok) res = await doFetch();
+  const originalToken = localStorage.getItem("token");
+  let res = await doFetch(originalToken);
+  assertLoginSession(session);
+  if (res.status === 401 && !opts.skipRefresh && session) {
+    const currentToken = localStorage.getItem("token");
+    const refreshed = currentToken && currentToken !== originalToken;
+    const canRetry = refreshed || (await tryRefresh(session));
+    assertLoginSession(session);
+    if (canRetry) {
+      res = await doFetch(localStorage.getItem("token"));
+      assertLoginSession(session);
+    }
   }
   return res;
 }
@@ -27,11 +60,9 @@ async function fetchWithAuth(
 // handleSessionExpiry applies the shared policy for a failed token refresh:
 // the session is considered dead — clear the session keys (only) and bounce
 // to the login page.
-function handleSessionExpiry() {
-  localStorage.removeItem("token");
-  localStorage.removeItem("refresh_token");
-  localStorage.removeItem("session_token");
-  localStorage.removeItem("role");
+function handleSessionExpiry(session: string | null) {
+  if (getLoginSession() !== session) return;
+  clearLoginSession();
   window.location.href = "/login";
 }
 
@@ -41,16 +72,18 @@ async function request(path: string, opts: RequestInit = {}): Promise<any> {
     headers["Content-Type"] = "application/json";
   }
 
-  const skipRefresh = path === "/api/auth/login" || path === "/api/auth/register";
-  const res = await fetchWithAuth(path, { ...opts, headers }, { skipRefresh });
+  const skipRefresh = ["/api/auth/login", "/api/auth/register", "/api/auth/logout"].includes(path);
+  const session = getLoginSession();
+  const res = await fetchWithAuth(path, { ...opts, headers }, { skipRefresh, session });
 
   if (res.status === 401 && !skipRefresh) {
-    handleSessionExpiry();
+    handleSessionExpiry(session);
     throw new Error("session expired");
   }
 
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
+    assertLoginSession(session);
     const err: any = new Error(body.error || statusText(res));
     err.status = res.status;
     err.error = body.error;
@@ -59,7 +92,9 @@ async function request(path: string, opts: RequestInit = {}): Promise<any> {
   }
 
   if (res.status === 204) return null;
-  return res.json();
+  const body = await res.json();
+  assertLoginSession(session);
+  return body;
 }
 
 // statusText gives a readable label for HTTP failures. Browsers derive
@@ -152,46 +187,58 @@ export async function pluginLogsStream(
 // backend rotates refresh tokens (validate, revoke the old one, issue a new
 // one), so parallel refreshes would race each other: the losers would fail
 // with the revoked token and wrongly trigger handleSessionExpiry.
-let refreshInFlight: Promise<boolean> | null = null;
+const refreshInFlight = new Map<string, Promise<boolean>>();
 
-async function tryRefresh(): Promise<boolean> {
-  if (refreshInFlight) return refreshInFlight;
-  refreshInFlight = (async () => {
+async function tryRefresh(session: string): Promise<boolean> {
+  if (getLoginSession() !== session) return false;
+  const pending = refreshInFlight.get(session);
+  if (pending) return pending;
+  const refresh = (async () => {
     const rt = localStorage.getItem("refresh_token");
     if (!rt) return false;
-    try {
-      const data = await fetch(BASE + "/api/auth/refresh", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ refresh_token: rt }),
-      }).then((r) => r.json());
-      if (data.token) {
-        localStorage.setItem("token", data.token);
-        localStorage.setItem("refresh_token", data.refresh_token);
-        if (data.session_token) localStorage.setItem("session_token", data.session_token);
-        if (data.role) localStorage.setItem("role", data.role);
-        return true;
-      }
-    } catch {}
+    const response = await fetch(BASE + "/api/auth/refresh", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ refresh_token: rt }),
+    });
+    // Temporary failures must leave the refresh credential available for retry.
+    if (response.status >= 500 || response.status === 429) {
+      throw Object.assign(new Error("Session refresh temporarily unavailable"), {
+        status: response.status,
+      });
+    }
+    const data = await response.json();
+    if (response.ok && data.token && getLoginSession() === session) {
+      localStorage.setItem("token", data.token);
+      localStorage.setItem("refresh_token", data.refresh_token);
+      if (data.session_token) localStorage.setItem("session_token", data.session_token);
+      if (data.role) localStorage.setItem("role", data.role);
+      window.dispatchEvent(new Event("sonicore:auth-refreshed"));
+      return true;
+    }
     return false;
   })().finally(() => {
-    refreshInFlight = null;
+    refreshInFlight.delete(session);
   });
-  return refreshInFlight;
+  refreshInFlight.set(session, refresh);
+  return refresh;
 }
 
 // requestBlob fetches a protected binary resource (e.g. avatar images).
 // Returns null for any non-2xx status or network error so callers can fall
 // back gracefully.
 async function requestBlob(path: string): Promise<Blob | null> {
+  const session = getLoginSession();
   try {
-    const res = await fetchWithAuth(path, {});
+    const res = await fetchWithAuth(path, {}, { session });
     if (res.status === 401) {
-      handleSessionExpiry();
+      handleSessionExpiry(session);
       return null;
     }
     if (!res.ok) return null;
-    return await res.blob();
+    const blob = await res.blob();
+    assertLoginSession(session);
+    return blob;
   } catch {
     return null;
   }
@@ -259,7 +306,11 @@ export const api = {
     login: (d: any) => request("/api/auth/login", { method: "POST", body: JSON.stringify(d) }),
     register: (d: any) =>
       request("/api/auth/register", { method: "POST", body: JSON.stringify(d) }),
-    logout: () => request("/api/auth/logout", { method: "POST" }),
+    logout: () =>
+      request("/api/auth/logout", {
+        method: "POST",
+        body: JSON.stringify({ refresh_token: localStorage.getItem("refresh_token") ?? "" }),
+      }),
     me: () => request("/api/user/me"),
     renewSession: (sessionToken?: string) =>
       request("/api/user/me", {
@@ -286,6 +337,8 @@ export const api = {
   },
   libraries: {
     list: () => request("/api/libraries"),
+    listForManagement: (signal?: AbortSignal): Promise<ManagedLibrary[]> =>
+      request("/api/libraries?manage=1", { signal, cache: "no-store" }),
     get: (id: string) => request(`/api/libraries/${id}`),
     create: (d: any) => request("/api/libraries", { method: "POST", body: JSON.stringify(d) }),
     delete: (id: string) => request(`/api/libraries/${id}`, { method: "DELETE" }),
@@ -311,7 +364,19 @@ export const api = {
     album: (albumId: string, page = 1, perPage = 30) =>
       request(`/api/data/albums/${albumId}?page=${page}&per_page=${perPage}`),
     lyrics: (trackId: string) =>
-      request(`/api/data/tracks/lyrics?trackid=${encodeURIComponent(trackId)}`),
+      request(`/api/data/tracks/lyrics?trackid=${encodeURIComponent(trackId)}`, {
+        cache: "no-store",
+      }),
+    lyricsSlots: (trackId: string, signal?: AbortSignal): Promise<LyricsSlots> =>
+      request(`/api/data/tracks/lyrics/slots?trackid=${encodeURIComponent(trackId)}`, {
+        signal,
+        cache: "no-store",
+      }),
+    saveUserLyrics: (trackId: string, input: UserLyricsInput) =>
+      request("/api/data/tracks/lyrics/user", {
+        method: "PUT",
+        body: JSON.stringify({ trackid: trackId, ...input }),
+      }),
     updateLyricsOffset: (trackId: string, offset: number) =>
       request("/api/data/tracks/lyrics", {
         method: "POST",

@@ -1,5 +1,6 @@
 import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
 import { api } from "./client";
+import { beginLoginSession, clearLoginSession } from "./loginSession";
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -104,6 +105,50 @@ describe("api client", () => {
     expect(localStorage.getItem("token")).toBe("new");
   });
 
+  it("does not retry an old session's write with the next account's credentials", async () => {
+    localStorage.setItem("token", "old");
+    beginLoginSession();
+    let completeWrite!: (response: Response) => void;
+    fetchMock.mockImplementationOnce(() => new Promise((resolve) => (completeWrite = resolve)));
+    const write = api.data.saveUserLyrics("track", { lyrics: "new lyrics", format: "txt" });
+
+    clearLoginSession();
+    beginLoginSession();
+    localStorage.setItem("token", "other-account");
+    completeWrite(jsonResponse({}, 401));
+
+    await expect(write).rejects.toHaveProperty("name", "AbortError");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(localStorage.getItem("token")).toBe("other-account");
+  });
+
+  it("discards an old refresh without affecting the next session's refresh", async () => {
+    localStorage.setItem("token", "old");
+    localStorage.setItem("refresh_token", "old-rt");
+    beginLoginSession();
+    let completeRefresh!: (response: Response) => void;
+    fetchMock.mockResolvedValueOnce(jsonResponse({}, 401));
+    fetchMock.mockImplementationOnce(() => new Promise((resolve) => (completeRefresh = resolve)));
+    const oldRequest = api.auth.me();
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+
+    clearLoginSession();
+    beginLoginSession();
+    localStorage.setItem("token", "other-account");
+    localStorage.setItem("refresh_token", "other-rt");
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse({}, 401))
+      .mockResolvedValueOnce(
+        jsonResponse({ token: "other-renewed", refresh_token: "other-renewed-rt" }),
+      )
+      .mockResolvedValueOnce(jsonResponse({ id: "other" }));
+    await expect(api.auth.me()).resolves.toEqual({ id: "other" });
+    completeRefresh(jsonResponse({ token: "old-renewed", refresh_token: "old-renewed-rt" }));
+    await expect(oldRequest).rejects.toHaveProperty("name", "AbortError");
+    expect(localStorage.getItem("token")).toBe("other-renewed");
+    expect(localStorage.getItem("refresh_token")).toBe("other-renewed-rt");
+  });
+
   it("clears storage and redirects to login when refresh fails", async () => {
     localStorage.setItem("token", "old");
     localStorage.setItem("refresh_token", "rt");
@@ -129,6 +174,16 @@ describe("api client", () => {
     const err: any = await api.auth.login({ username: "u", password: "w" }).catch((e) => e);
     expect(err.status).toBe(401);
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps credentials when refresh is temporarily unavailable", async () => {
+    localStorage.setItem("token", "old");
+    localStorage.setItem("refresh_token", "rt");
+    fetchMock.mockResolvedValueOnce(jsonResponse({}, 401));
+    fetchMock.mockResolvedValueOnce(jsonResponse({}, 503));
+    await expect(api.auth.me()).rejects.toHaveProperty("status", 503);
+    expect(localStorage.getItem("token")).toBe("old");
+    expect(localStorage.getItem("refresh_token")).toBe("rt");
   });
 
   it("getAvatar returns the blob on success", async () => {

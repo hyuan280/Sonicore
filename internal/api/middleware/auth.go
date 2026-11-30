@@ -3,6 +3,7 @@ package middleware
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 
@@ -27,7 +28,7 @@ const (
 	CtxUserRole ctxKey = "user_role"
 )
 
-func AuthMiddleware(jwtService *auth.JWTService) func(http.Handler) http.Handler {
+func AuthMiddleware(jwtService *auth.JWTService, lookup auth.AccessStateLookup) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			authHeader := r.Header.Get("Authorization")
@@ -42,9 +43,13 @@ func AuthMiddleware(jwtService *auth.JWTService) func(http.Handler) http.Handler
 				return
 			}
 
-			claims, err := jwtService.Validate(tokenStr)
+			claims, err := jwtService.ValidateAccess(r.Context(), tokenStr, lookup)
 			if err != nil {
-				writeCodedError(w, http.StatusUnauthorized, domain.ErrInvalidToken)
+				if errors.Is(err, auth.ErrInvalidAccessToken) {
+					writeCodedError(w, http.StatusUnauthorized, domain.ErrInvalidToken)
+				} else {
+					writeCodedError(w, http.StatusServiceUnavailable, domain.ErrInternal)
+				}
 				return
 			}
 

@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -15,13 +16,45 @@ import (
 func authMiddlewareHandler(t *testing.T) (func(http.Handler) http.Handler, *auth.JWTService) {
 	t.Helper()
 	svc := auth.NewJWTService("test-secret", "1h")
-	return AuthMiddleware(svc), svc
+	return AuthMiddleware(svc, activeAdmin), svc
+}
+
+func activeAdmin(context.Context, string) (domain.Role, int64, error) {
+	return domain.RoleAdmin, 1, nil
+}
+
+func TestAuthMiddlewareRejectsRevokedAndLegacyTokens(t *testing.T) {
+	svc := auth.NewJWTService("test-secret", "1h")
+	lookup := func(context.Context, string) (domain.Role, int64, error) {
+		return domain.RoleUser, 2, nil
+	}
+	handler := AuthMiddleware(svc, lookup)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, string(domain.RoleUser), GetUserRole(r.Context()))
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	for _, tc := range []struct {
+		role    domain.Role
+		version int64
+		status  int
+	}{
+		{domain.RoleAdmin, 1, http.StatusUnauthorized},
+		{domain.RoleUser, 0, http.StatusUnauthorized},
+		{domain.RoleUser, 2, http.StatusNoContent},
+	} {
+		token, err := svc.Generate("u-001", "alice", tc.role, tc.version)
+		require.NoError(t, err)
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		assert.Equal(t, tc.status, rec.Code)
+	}
 }
 
 func TestAuthMiddlewareValidToken(t *testing.T) {
 	mw, svc := authMiddlewareHandler(t)
 
-	token, err := svc.Generate("u-001", "alice", domain.RoleAdmin)
+	token, err := svc.Generate("u-001", "alice", domain.RoleAdmin, 1)
 	require.NoError(t, err)
 
 	var gotUserID, gotUsername, gotRole string
@@ -96,7 +129,7 @@ func TestAuthMiddlewareExpiredToken(t *testing.T) {
 func TestAuthMiddlewareTamperedToken(t *testing.T) {
 	mw, svc := authMiddlewareHandler(t)
 
-	token, err := svc.Generate("u-001", "alice", domain.RoleAdmin)
+	token, err := svc.Generate("u-001", "alice", domain.RoleAdmin, 1)
 	require.NoError(t, err)
 	tampered := token[:len(token)-4] + "AAAA"
 
@@ -115,10 +148,10 @@ func TestAuthMiddlewareTamperedToken(t *testing.T) {
 func TestAuthMiddlewareUnrelatedToken(t *testing.T) {
 	_, svc := authMiddlewareHandler(t)
 	otherSvc := auth.NewJWTService("different-secret", "1h")
-	token, err := otherSvc.Generate("u-001", "alice", domain.RoleUser)
+	token, err := otherSvc.Generate("u-001", "alice", domain.RoleUser, 1)
 	require.NoError(t, err)
 
-	handler := AuthMiddleware(svc)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := AuthMiddleware(svc, activeAdmin)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
 

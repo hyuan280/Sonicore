@@ -76,3 +76,12 @@ export function findCurrentLine(lines: LRCLine[], position: number): number {
   }
   return -1;
 }
+
+export function getLyricsDisplaySlots(lines: LRCLine[], currentIndex: number) {
+  if (currentIndex < 0) return { left: lines[0], right: undefined, active: null };
+
+  const current = lines[currentIndex];
+  const next = lines[currentIndex + 1];
+  if (currentIndex % 2 === 0) return { left: current, right: next, active: "left" };
+  return { left: next, right: current, active: "right" };
+}

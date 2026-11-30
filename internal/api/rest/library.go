@@ -16,6 +16,7 @@ import (
 	"github.com/sonicore/server/internal/core/domain"
 	"github.com/sonicore/server/internal/core/service"
 	"github.com/sonicore/server/internal/infrastructure/logger"
+	"github.com/sonicore/server/internal/infrastructure/lyrics"
 	"github.com/sonicore/server/internal/infrastructure/metadata"
 	"github.com/sonicore/server/internal/infrastructure/player"
 	"github.com/sonicore/server/internal/infrastructure/repository"
@@ -126,13 +127,57 @@ func (h *LibraryHandler) List(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	libraries, err := h.libraryRepo.FindByUserID(r.Context(), userID)
+	var libraries []domain.Library
+	var err error
+	manage := r.URL.Query().Get("manage") == "1"
+	if manage {
+		if !middleware.CanManageTrackMetadata(r.Context()) {
+			writeCodedError(w, http.StatusForbidden, domain.ErrAuthInsufficientPerms)
+			return
+		}
+		libraries, err = h.libraryRepo.FindAll(r.Context())
+	} else {
+		libraries, err = h.libraryRepo.FindByUserID(r.Context(), userID)
+	}
 	if err != nil {
 		writeCodedError(w, http.StatusInternalServerError, domain.ErrLibListFailed)
 		return
 	}
 	if libraries == nil {
 		libraries = []domain.Library{}
+	}
+	if manage {
+		roles, err := h.libraryRepo.MemberRoles(r.Context(), userID)
+		if err != nil {
+			writeCodedError(w, http.StatusInternalServerError, domain.ErrLibListFailed)
+			return
+		}
+		type managedLibrary struct {
+			ID             string `json:"id"`
+			Name           string `json:"name"`
+			OwnerID        string `json:"owner_id"`
+			Path           string `json:"path,omitempty"`
+			TrackCount     int    `json:"track_count"`
+			LastScanErrors int    `json:"last_scan_errors"`
+			CanScan        bool   `json:"can_scan"`
+		}
+		result := make([]managedLibrary, 0, len(libraries))
+		for _, lib := range libraries {
+			role := roles[lib.ID]
+			if lib.OwnerID == userID {
+				role = middleware.RoleOwner
+			}
+			item := managedLibrary{ID: lib.ID, Name: lib.Name, OwnerID: lib.OwnerID,
+				TrackCount: lib.TrackCount, LastScanErrors: lib.LastScanErrors,
+				CanScan: middleware.RoleAllows(role, middleware.RoleContributor)}
+			if middleware.RoleAllows(role, middleware.RoleViewer) {
+				item.Path = lib.Path
+			}
+			result = append(result, item)
+		}
+		w.Header().Set("Cache-Control", "private, no-store")
+		writeJSON(w, http.StatusOK, result)
+		return
 	}
 
 	writeJSON(w, http.StatusOK, libraries)
@@ -233,7 +278,24 @@ func (h *LibraryHandler) Delete(w http.ResponseWriter, r *http.Request) {
 		}
 	})
 
-	if err := h.libraryRepo.Delete(r.Context(), libID); err != nil {
+	if err := func() error {
+		unlock, err := lyrics.NewStore(h.lyricsDir).LockLibrary(r.Context(), libID)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		defer cancel()
+		if err := h.libraryRepo.Delete(ctx, libID); err != nil {
+			return err
+		}
+		if libID != "" {
+			if err := os.RemoveAll(filepath.Join(h.lyricsDir, libID)); err != nil {
+				logger.Error("[library] lyrics cleanup for %s failed: %v", libID, err)
+			}
+		}
+		return nil
+	}(); err != nil {
 		logger.Error("[library] delete %s failed: %v", libID, err)
 		writeCodedError(w, http.StatusInternalServerError, domain.ErrLibDeleteFailed)
 		return
@@ -268,11 +330,6 @@ func (h *LibraryHandler) Delete(w http.ResponseWriter, r *http.Request) {
 	if libID != "" {
 		os.RemoveAll(filepath.Join(h.imagesDir, libID))
 	}
-	// Lyrics are stored per library under {data_dir}/lyrics/{library_id}.
-	if libID != "" {
-		os.RemoveAll(filepath.Join(h.lyricsDir, libID))
-	}
-
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 }
 

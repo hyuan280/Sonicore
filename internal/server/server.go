@@ -381,11 +381,11 @@ func registerRoutes(r *mux.Router, db *sql.DB, jwtService *auth.JWTService, toke
 	authR.HandleFunc("/register", authHandler.Register).Methods("POST")
 	authR.HandleFunc("/login", authHandler.Login).Methods("POST")
 	authR.HandleFunc("/refresh", authHandler.Refresh).Methods("POST")
+	authR.HandleFunc("/logout", authHandler.Logout).Methods("POST")
 
 	protected := r.PathPrefix("/api").Subrouter()
-	protected.Use(middleware.AuthMiddleware(jwtService))
-
-	protected.HandleFunc("/auth/logout", authHandler.Logout).Methods("POST")
+	authenticate := middleware.AuthMiddleware(jwtService, repository.NewUserRepo(db).AuthState)
+	protected.Use(authenticate)
 
 	libHandler := rest.NewLibraryHandler(db, cfg.Data.ImagesDir, cfg.Data.LyricsDir, covers, engineManager, scannerService)
 	protected.HandleFunc("/libraries", libHandler.Create).Methods("POST")
@@ -408,10 +408,10 @@ func registerRoutes(r *mux.Router, db *sql.DB, jwtService *auth.JWTService, toke
 		AppName:   cfg.Metadata.MusicBrainzAppName,
 		AppVer:    cfg.Metadata.MusicBrainzAppVersion,
 	}, mbClient, neteaseProvider, cfg.Metadata.NeteaseEnabled, covers)
-	protected.HandleFunc("/metadata/identify", metadataHandler.Identify).Methods("POST")
-	protected.HandleFunc("/metadata/reidentify", metadataHandler.Reidentify).Methods("POST")
+	protected.HandleFunc("/metadata/identify", middleware.RequireTrackMetadataPermission(metadataHandler.Identify)).Methods("POST")
+	protected.HandleFunc("/metadata/reidentify", middleware.RequireTrackMetadataPermission(metadataHandler.Reidentify)).Methods("POST")
 	protected.HandleFunc("/metadata/search/track", metadataHandler.SearchTrack).Methods("POST")
-	protected.HandleFunc("/metadata/save", metadataHandler.Save).Methods("POST")
+	protected.HandleFunc("/metadata/save", middleware.RequireTrackMetadataPermission(metadataHandler.Save)).Methods("POST")
 	protected.HandleFunc("/metadata/search/artist", metadataHandler.SearchArtist).Methods("POST")
 	protected.HandleFunc("/metadata/search/album", metadataHandler.SearchRelease).Methods("POST")
 	protected.HandleFunc("/metadata/sources", metadataHandler.ListSources).Methods("GET")
@@ -436,6 +436,8 @@ func registerRoutes(r *mux.Router, db *sql.DB, jwtService *auth.JWTService, toke
 	lyricsHandler := rest.NewLyricsHandler(db, lyricsStore)
 	protected.HandleFunc("/data/tracks/lyrics", lyricsHandler.GetLyrics).Methods("GET")
 	protected.HandleFunc("/data/tracks/lyrics", lyricsHandler.UpdateLyrics).Methods("POST")
+	protected.HandleFunc("/data/tracks/lyrics/slots", lyricsHandler.GetSlots).Methods("GET")
+	protected.HandleFunc("/data/tracks/lyrics/user", lyricsHandler.SaveUserLyrics).Methods("PUT")
 
 	streamHandler := rest.NewStreamHandler(db, sessionStore)
 	api.HandleFunc("/s/{session}/{id}", streamHandler.ServeStream).Methods("GET")
@@ -486,7 +488,7 @@ func registerRoutes(r *mux.Router, db *sql.DB, jwtService *auth.JWTService, toke
 	// Jukebox
 	jukeboxHandler := rest.NewJukeboxHandler(db, engineManager, wsHub)
 	jukebox := r.PathPrefix("/api/jukeboxes").Subrouter()
-	jukebox.Use(middleware.AuthMiddleware(jwtService))
+	jukebox.Use(authenticate)
 	jukebox.HandleFunc("", jukeboxHandler.List).Methods("GET")
 	jukebox.HandleFunc("", jukeboxHandler.Create).Methods("POST")
 	jukebox.HandleFunc("/{id}", jukeboxHandler.Get).Methods("GET")
@@ -507,7 +509,7 @@ func registerRoutes(r *mux.Router, db *sql.DB, jwtService *auth.JWTService, toke
 
 	protected.HandleFunc("/audio/devices", jukeboxHandler.AudioDevices).Methods("GET")
 	audioCfg := api.PathPrefix("/audio/device/configs").Subrouter()
-	audioCfg.Use(middleware.AuthMiddleware(jwtService))
+	audioCfg.Use(authenticate)
 	audioCfg.HandleFunc("", jukeboxHandler.ListDeviceConfigs).Methods("GET")
 	audioCfg.HandleFunc("", jukeboxHandler.CreateDeviceConfig).Methods("POST")
 	audioCfg.HandleFunc("/available", jukeboxHandler.ListAvailableDeviceConfigs).Methods("GET")
@@ -531,7 +533,7 @@ func registerRoutes(r *mux.Router, db *sql.DB, jwtService *auth.JWTService, toke
 	// Admin
 	adminHandler := rest.NewAdminHandler(db, enc, func(ctx context.Context) { notifService.ReloadEmailConfig(ctx) })
 	admin := r.PathPrefix("/api/admin").Subrouter()
-	admin.Use(middleware.AuthMiddleware(jwtService))
+	admin.Use(authenticate)
 	admin.Use(rest.AdminOnly)
 	admin.HandleFunc("/users", adminHandler.ListUsers).Methods("GET")
 	admin.HandleFunc("/users/{id}/role", adminHandler.UpdateUserRole).Methods("PUT")
@@ -543,7 +545,7 @@ func registerRoutes(r *mux.Router, db *sql.DB, jwtService *auth.JWTService, toke
 	// Notification channels
 	notifHandler := rest.NewNotificationHandler(notifService)
 	notif := r.PathPrefix("/api/notifications").Subrouter()
-	notif.Use(middleware.AuthMiddleware(jwtService))
+	notif.Use(authenticate)
 	notif.Use(rest.AdminOnly)
 	notif.HandleFunc("/channels", notifHandler.ListChannels).Methods("GET")
 	notif.HandleFunc("/channels/{type}/enabled", notifHandler.SetChannelEnabled).Methods("PUT")
@@ -558,7 +560,7 @@ func registerRoutes(r *mux.Router, db *sql.DB, jwtService *auth.JWTService, toke
 	// Task system: list / run-now / enable-disable (admin only).
 	taskHandler := rest.NewTaskHandler(taskSched)
 	tasksR := r.PathPrefix("/api/tasks").Subrouter()
-	tasksR.Use(middleware.AuthMiddleware(jwtService))
+	tasksR.Use(authenticate)
 	tasksR.Use(rest.AdminOnly)
 	tasksR.HandleFunc("", taskHandler.List).Methods("GET")
 	tasksR.HandleFunc("/{id}", taskHandler.Get).Methods("GET")
@@ -570,7 +572,7 @@ func registerRoutes(r *mux.Router, db *sql.DB, jwtService *auth.JWTService, toke
 	// market/repo endpoints stay stubbed until the marketplace lands.
 	pluginHandler := rest.NewPluginHandler(pluginManager, marketSvc)
 	pluginsR := r.PathPrefix("/api/plugins").Subrouter()
-	pluginsR.Use(middleware.AuthMiddleware(jwtService))
+	pluginsR.Use(authenticate)
 	pluginsR.Use(rest.AdminOnly)
 	pluginsR.HandleFunc("", pluginHandler.List).Methods("GET")
 	pluginsR.HandleFunc("/uninstalled", pluginHandler.UninstalledList).Methods("GET")

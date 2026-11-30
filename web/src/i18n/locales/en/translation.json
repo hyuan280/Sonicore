@@ -55,6 +55,7 @@
     "lyrics": "Lyrics",
     "desktopLyrics": "Desktop Lyrics",
     "noLyrics": "No lyrics",
+    "lyricsOffsetSaveFailed": "Could not save the lyrics offset. The last saved value was restored.",
     "notPlaying": "Not playing",
     "nowPlaying": "Now Playing",
     "push": "Push",
@@ -394,6 +395,27 @@
     "networkError": "Network error",
     "searchFailed": "Search failed",
     "editLyrics": "Edit lyrics",
+    "lyrics": {
+      "sources": {
+        "embedded": "Embedded lyrics",
+        "sidecar": "Sidecar lyrics",
+        "network": "Online lyrics",
+        "user": "User lyrics"
+      },
+      "empty": "None",
+      "active": "In use",
+      "use": "Use",
+      "useHint": "Copy these lyrics as user lyrics",
+      "preview": "Preview lyrics",
+      "upload": "Upload user lyrics",
+      "uploadHint": "Choose a UTF-8 .lrc or .txt file (up to 256 KiB).",
+      "replaceHint": "Uploading or clicking Use replaces the existing user lyrics.",
+      "saved": "Saved as user lyrics. These lyrics take priority during playback.",
+      "refreshFailed": "Lyrics were saved, but the player could not refresh them.",
+      "slotInvalid": "Lyrics are empty, invalid, or exceed the size limit",
+      "slotReadFailed": "Could not read this source",
+      "retry": "Retry"
+    },
     "changeCoverArt": "Change cover art",
     "viewMetadata": "View Metadata"
   },
@@ -503,7 +525,9 @@
       "NOT_FOUND_IN_SOURCE": "Not found in source",
       "UPDATE_ALBUM_YEAR_GENRE_FAILED": "Failed to update album year/genre",
       "LYRICS_TRACK_ID_REQUIRED": "Track ID is required",
-      "LYRICS_UPDATE_OFFSET_FAILED": "Failed to update lyrics offset"
+      "LYRICS_UPDATE_OFFSET_FAILED": "Failed to update lyrics offset",
+      "LYRICS_INVALID_CONTENT": "Lyrics must be non-empty text of at most 256 KiB",
+      "LYRICS_SOURCE_MISSING": "Lyrics are no longer available from this source"
     },
     "jukebox": {
       "DEVICE_NOT_FOUND": "Device config not found",

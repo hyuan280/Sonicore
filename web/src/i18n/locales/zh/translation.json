@@ -55,6 +55,7 @@
     "lyrics": "歌词",
     "desktopLyrics": "桌面歌词",
     "noLyrics": "无歌词",
+    "lyricsOffsetSaveFailed": "歌词偏移保存失败，已恢复上次保存的值。",
     "notPlaying": "未播放",
     "nowPlaying": "正在播放",
     "push": "推送",
@@ -394,6 +395,27 @@
     "networkError": "网络错误",
     "searchFailed": "搜索失败",
     "editLyrics": "编辑歌词",
+    "lyrics": {
+      "sources": {
+        "embedded": "内嵌歌词",
+        "sidecar": "外挂歌词",
+        "network": "网络歌词",
+        "user": "用户歌词"
+      },
+      "empty": "无",
+      "active": "当前使用",
+      "use": "使用",
+      "useHint": "将此歌词复制为用户歌词",
+      "preview": "查看歌词",
+      "upload": "上传用户歌词",
+      "uploadHint": "请选择 UTF-8 编码的 .lrc 或 .txt 文件（最多 256 KiB）。",
+      "replaceHint": "上传或点击「使用」会替换现有用户歌词。",
+      "saved": "已保存为用户歌词，播放时优先使用。",
+      "refreshFailed": "歌词已保存，但播放器刷新失败。",
+      "slotInvalid": "歌词为空、格式无效或超出大小限制",
+      "slotReadFailed": "无法读取此来源",
+      "retry": "重试"
+    },
     "changeCoverArt": "更换封面",
     "viewMetadata": "查看元数据"
   },
@@ -503,7 +525,9 @@
       "NOT_FOUND_IN_SOURCE": "在来源中未找到",
       "UPDATE_ALBUM_YEAR_GENRE_FAILED": "更新专辑年份/流派失败",
       "LYRICS_TRACK_ID_REQUIRED": "缺少曲目 ID",
-      "LYRICS_UPDATE_OFFSET_FAILED": "更新歌词偏移失败"
+      "LYRICS_UPDATE_OFFSET_FAILED": "更新歌词偏移失败",
+      "LYRICS_INVALID_CONTENT": "歌词不能为空，且不得超过 256 KiB",
+      "LYRICS_SOURCE_MISSING": "该来源的歌词已不可用"
     },
     "jukebox": {
       "DEVICE_NOT_FOUND": "未找到设备配置",

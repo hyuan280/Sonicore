@@ -135,9 +135,9 @@ func TestMetadataIdentifySuccess(t *testing.T) {
 	mock.ExpectExec(regexp.QuoteMeta(`UPDATE tracks SET title=$1, cover_image_id=$2,
 		 duration=$3, bit_rate=$4, sample_rate=$5, channels=$6,
 		 file_path=$7, file_size=$8, file_format=$9, audio_codec=$10, external_id=$11, metadata_source=$12, external_ids=$13, acoust_id=$14,
-		 hash=$15, lyrics_mask=$16, lyrics_offset=$17, heat=$18, play_count=$19,
-		 last_played_at=$20, metadata=$21, version=$22, version_label=$23, updated_at=NOW()
-		 WHERE id=$24`)).
+		 hash=$15, lyrics_mask=($16::smallint & ~$24::smallint) | (lyrics_mask & $24::smallint), heat=$17, play_count=$18,
+		 last_played_at=$19, metadata=$20, version=$21, version_label=$22, updated_at=NOW()
+		 WHERE id=$23`)).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectQuery(regexp.QuoteMeta(`SELECT album_id FROM track_albums WHERE track_id = $1`)).
 		WithArgs("t-001").

@@ -71,6 +71,11 @@ func expectUserFindByUsername(mock sqlmock.Sqlmock, username, email, hash string
 		WillReturnRows(rows)
 }
 
+func expectAuthState(mock sqlmock.Sqlmock, role string, version int64) {
+	mock.ExpectQuery(regexp.QuoteMeta(`SELECT id, username, email, role, auth_version FROM users WHERE id=$1`)).
+		WithArgs("u-001").WillReturnRows(sqlmock.NewRows([]string{"id", "username", "email", "role", "auth_version"}).AddRow("u-001", "alice", "a@b.c", role, version))
+}
+
 func TestAuthRegisterSuccess(t *testing.T) {
 	handler, _, mock, mr := newAuthHandler(t)
 
@@ -204,6 +209,7 @@ func TestAuthLoginSuccess(t *testing.T) {
 	hash, err := auth.HashPassword("secret1")
 	require.NoError(t, err)
 	expectUserFindByUsername(mock, "alice", "alice@example.com", hash, "user")
+	expectAuthState(mock, "user", 1)
 
 	rec := doJSONRequest(handler.Login, http.MethodPost, "/api/auth/login",
 		`{"username":"alice","password":"secret1"}`)
@@ -256,10 +262,7 @@ func TestAuthRefreshSuccess(t *testing.T) {
 	refreshToken := ts.Generate()
 	require.NoError(t, ts.Store(ctx, "u-001", refreshToken, time.Hour))
 
-	mock.ExpectQuery(`SELECT id, username, email, password_hash, role, avatar_format, created_at, updated_at FROM users WHERE id = \$1`).
-		WithArgs("u-001").
-		WillReturnRows(sqlmock.NewRows([]string{"id", "username", "email", "password_hash", "role", "avatar_format", "created_at", "updated_at"}).
-			AddRow("u-001", "alice", "a@b.c", "h", "user", "", time.Now(), time.Now()))
+	expectAuthState(mock, "user", 2)
 
 	rec := doJSONRequest(handler.Refresh, http.MethodPost, "/api/auth/refresh",
 		`{"refresh_token":"`+refreshToken+`"}`)
@@ -276,6 +279,19 @@ func TestAuthRefreshMissingToken(t *testing.T) {
 	rec := doJSONRequest(handler.Refresh, http.MethodPost, "/api/auth/refresh", `{}`)
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
 	assert.Contains(t, rec.Body.String(), `"code":106`)
+}
+
+func TestAuthRefreshDatabaseFailurePreservesToken(t *testing.T) {
+	handler, _, mock, _ := newAuthHandler(t)
+	token := handler.tokenStore.Generate()
+	require.NoError(t, handler.tokenStore.Store(t.Context(), "u-001", token, time.Hour))
+	mock.ExpectQuery(regexp.QuoteMeta(`SELECT id, username, email, role, auth_version FROM users WHERE id=$1`)).
+		WithArgs("u-001").WillReturnError(sql.ErrConnDone)
+	rec := doJSONRequest(handler.Refresh, http.MethodPost, "/api/auth/refresh", `{"refresh_token":"`+token+`"}`)
+	require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+	owner, err := handler.tokenStore.Validate(t.Context(), token)
+	require.NoError(t, err)
+	assert.Equal(t, "u-001", owner)
 }
 
 func TestAuthRefreshInvalidToken(t *testing.T) {
@@ -316,4 +332,19 @@ func TestAuthLogoutNoUser(t *testing.T) {
 
 	assert.Equal(t, http.StatusUnauthorized, rec.Code)
 	assert.Contains(t, rec.Body.String(), `"code":1`)
+}
+
+func TestAuthLogoutWithRefreshCredential(t *testing.T) {
+	handler, _, _, _ := newAuthHandler(t)
+	token := handler.tokenStore.Generate()
+	otherDevice := handler.tokenStore.Generate()
+	for _, raw := range []string{token, otherDevice} {
+		require.NoError(t, handler.tokenStore.Store(t.Context(), "u-001", raw, time.Hour))
+	}
+	rec := doJSONRequest(handler.Logout, http.MethodPost, "/api/auth/logout", `{"refresh_token":"`+token+`"}`)
+	require.Equal(t, http.StatusOK, rec.Code)
+	for _, raw := range []string{token, otherDevice} {
+		_, err := handler.tokenStore.Validate(t.Context(), raw)
+		require.ErrorIs(t, err, cache.ErrRefreshTokenInvalid)
+	}
 }

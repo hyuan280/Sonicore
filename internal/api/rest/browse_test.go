@@ -74,6 +74,37 @@ func TestDataTracksForbidden(t *testing.T) {
 	assert.Contains(t, rec.Body.String(), "Access denied")
 }
 
+func TestDataTracksManagementUsesSitePermission(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	t.Cleanup(func() { db.Close() })
+	h := NewDataHandler(db)
+	req := httptest.NewRequest(http.MethodGet, "/api/data/tracks?libId=lib-001&manage=1", nil)
+	ctx := contextWithUserID(req.Context(), "not-a-member")
+	rec := httptest.NewRecorder()
+	h.Tracks(rec, req.WithContext(contextWithRole(ctx, "user")))
+	require.Equal(t, http.StatusForbidden, rec.Code)
+
+	now := time.Now()
+	mock.ExpectQuery(regexp.QuoteMeta(`FROM tracks WHERE library_id = ANY($1)`)).
+		WithArgs(sqlmock.AnyArg()).WillReturnRows(sqlmock.NewRows([]string{"id", "library_id", "title", "cover_image_id",
+		"duration", "bit_rate", "sample_rate", "channels", "file_path", "file_size", "file_format", "audio_codec",
+		"external_id", "metadata_source", "external_ids", "acoust_id", "hash", "lyrics_mask", "lyrics_offset",
+		"heat", "play_count", "last_played_at", "metadata", "version", "version_label", "created_at", "updated_at"}).
+		AddRow("t-001", "lib-001", "Song A", nil, 200, 128000, 44100, 2, "/m/a.mp3", 8, "mp3", "mp3",
+			"", "musicbrainz", "{}", "", "h", 0, 0, 17, 5, now, nil, 1, "", now, now))
+	rec = httptest.NewRecorder()
+	h.Tracks(rec, req.WithContext(contextWithRole(ctx, "admin")))
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Contains(t, rec.Body.String(), `"title":"Song A"`)
+	assert.Contains(t, rec.Body.String(), `"file_name":"a.mp3"`)
+	assert.NotContains(t, rec.Body.String(), "/m/a.mp3")
+	for _, field := range []string{`"heat"`, `"play_count"`, `"last_played_at"`} {
+		assert.NotContains(t, rec.Body.String(), field)
+	}
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
 func TestDataTracksByLibrary(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	require.NoError(t, err)

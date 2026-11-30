@@ -1,10 +1,13 @@
 package auth
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -17,7 +20,12 @@ type Claims struct {
 	Username string      `json:"username"`
 	Role     domain.Role `json:"role"`
 	Exp      int64       `json:"exp"`
+	Version  int64       `json:"ver"`
 }
+
+var ErrInvalidAccessToken = errors.New("invalid or revoked access token")
+
+type AccessStateLookup func(context.Context, string) (domain.Role, int64, error)
 
 type JWTService struct {
 	secret     []byte
@@ -35,13 +43,14 @@ func NewJWTService(secret string, expirationStr string) *JWTService {
 	}
 }
 
-func (s *JWTService) Generate(userID, username string, role domain.Role) (string, error) {
+func (s *JWTService) Generate(userID, username string, role domain.Role, version int64) (string, error) {
 	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
 
 	claims := Claims{
 		UserID:   userID,
 		Username: username,
 		Role:     role,
+		Version:  version,
 		Exp:      time.Now().Add(s.expiration).Unix(),
 	}
 	payloadBytes, _ := json.Marshal(claims)
@@ -51,6 +60,26 @@ func (s *JWTService) Generate(userID, username string, role domain.Role) (string
 	signature := s.sign(signingInput)
 
 	return signingInput + "." + signature, nil
+}
+
+func (s *JWTService) ValidateAccess(ctx context.Context, token string, lookup AccessStateLookup) (*Claims, error) {
+	claims, err := s.Validate(token)
+	if err != nil || claims.Version < 1 {
+		return nil, ErrInvalidAccessToken
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	role, version, err := lookup(lookupCtx, claims.UserID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrInvalidAccessToken
+	}
+	if err != nil {
+		return nil, err
+	}
+	if claims.Version != version || claims.Role != role {
+		return nil, ErrInvalidAccessToken
+	}
+	return claims, nil
 }
 
 func (s *JWTService) Validate(tokenStr string) (*Claims, error) {

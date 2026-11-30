@@ -145,6 +145,35 @@ func TestLibraryListEmpty(t *testing.T) {
 	assert.Equal(t, "[]", strings.TrimSpace(rec.Body.String()), "nil slice normalized to []")
 }
 
+func TestLibraryManagementListRequiresSitePermission(t *testing.T) {
+	h, mock := newLibraryHandler(t)
+	req := httptest.NewRequest(http.MethodGet, "/api/libraries?manage=1", nil)
+	ctx := contextWithUserID(req.Context(), "not-the-owner")
+	rec := httptest.NewRecorder()
+	h.List(rec, req.WithContext(contextWithRole(ctx, "user")))
+	require.Equal(t, http.StatusForbidden, rec.Code)
+
+	mock.ExpectQuery(regexp.QuoteMeta(`FROM libraries ORDER BY name, id`)).WillReturnRows(libRow())
+	mock.ExpectQuery(regexp.QuoteMeta(`SELECT library_id, role FROM library_members WHERE user_id=$1`)).
+		WithArgs("not-the-owner").WillReturnRows(sqlmock.NewRows([]string{"library_id", "role"}).AddRow("lib-001", "viewer"))
+	rec = httptest.NewRecorder()
+	h.List(rec, req.WithContext(contextWithRole(ctx, "admin")))
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Contains(t, rec.Body.String(), `"id":"lib-001"`)
+	assert.Contains(t, rec.Body.String(), `"can_scan":false`)
+	assert.Contains(t, rec.Body.String(), `"path":`)
+
+	mock.ExpectQuery(regexp.QuoteMeta(`FROM libraries ORDER BY name, id`)).WillReturnRows(libRow())
+	mock.ExpectQuery(regexp.QuoteMeta(`SELECT library_id, role FROM library_members WHERE user_id=$1`)).
+		WithArgs("not-the-owner").WillReturnRows(sqlmock.NewRows([]string{"library_id", "role"}))
+	rec = httptest.NewRecorder()
+	h.List(rec, req.WithContext(contextWithRole(ctx, "admin")))
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Contains(t, rec.Body.String(), `"id":"lib-001"`)
+	assert.NotContains(t, rec.Body.String(), `"path":`)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
 func TestLibraryGetForbidden(t *testing.T) {
 	h, mock := newLibraryHandler(t)
 

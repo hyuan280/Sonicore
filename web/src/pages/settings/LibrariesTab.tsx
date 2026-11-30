@@ -5,13 +5,14 @@ import { Link } from "react-router-dom";
 import { ROUTES } from "../../lib/constants";
 import { translateApiError } from "../../i18n/errorCodes";
 import { useLibrary } from "../../stores/library";
+import { useAuth } from "../../stores/auth";
 import { useScan } from "../../stores/scan";
 import { usePlayer, type PlayerTrack } from "../../stores/player";
 import { Button } from "../../components/ui/button";
 import { Input } from "../../components/ui/input";
 import { Card } from "../../components/ui/card";
 import { Modal } from "../../components/ui/modal";
-import { api } from "../../api/client";
+import { api, type LyricsSlots, type ManagedLibrary, type UserLyricsInput } from "../../api/client";
 import {
   Music,
   ScanSearch,
@@ -39,11 +40,14 @@ import ArtistSelector, { type SelectedArtist } from "../../components/ArtistSele
 import ExtIDEditor from "../../components/ExtIDEditor";
 import DirectoryPicker from "../../components/DirectoryPicker";
 import { usePerPage } from "../../hooks/usePerPage";
-import type { Library } from "../../types";
 
 export default function LibrariesTab() {
   const { t } = useTranslation();
-  const { libraries, load: reloadLibs, error: libraryError } = useLibrary();
+  const { libraries: memberLibraries, load: reloadLibs } = useLibrary();
+  const userId = useAuth((s) => s.user?.id);
+  const [libraries, setLibraries] = useState<ManagedLibrary[]>([]);
+  const [libraryError, setLibraryError] = useState<unknown>(null);
+  const [libraryRevision, setLibraryRevision] = useState(0);
   const [showForm, setShowForm] = useState(false);
   const [name, setName] = useState("");
   const [path, setPath] = useState("");
@@ -53,6 +57,20 @@ export default function LibrariesTab() {
   // unmounts (switching pages) and completion can refresh other views.
   const scanning = useScan((s) => s.scans);
   const scanRevision = useScan((s) => s.revision);
+  useEffect(() => {
+    const controller = new AbortController();
+    void api.libraries.listForManagement(controller.signal).then(
+      (data) => {
+        if (controller.signal.aborted) return;
+        setLibraries(data);
+        setLibraryError(null);
+      },
+      (err: unknown) => {
+        if (!controller.signal.aborted) setLibraryError(err);
+      },
+    );
+    return () => controller.abort();
+  }, [userId, libraryRevision, scanRevision]);
   const scanFailed = useScan((s) => s.failed);
   const startScan = useScan((s) => s.start);
   const recoverScan = useScan((s) => s.recover);
@@ -63,7 +81,7 @@ export default function LibrariesTab() {
 
   const [scanDialogLib, setScanDialogLib] = useState<string | null>(null);
   const [scanOverwrite, setScanOverwrite] = useState(false);
-  const [manageLib, setManageLib] = useState<Library | null>(null);
+  const [manageLib, setManageLib] = useState<ManagedLibrary | null>(null);
   const [manageTracks, setManageTracks] = useState<ManageTrack[]>([]);
   const [availableSources, setAvailableSources] = useState<{ name: string; label: string }[]>([]);
   const [managePage, setManagePage] = useState(1);
@@ -76,11 +94,12 @@ export default function LibrariesTab() {
   const [managePerPageOpen, setManagePerPageOpen] = useState(false);
   const [manageError, setManageError] = useState("");
   const [listError, setListError] = useState("");
-  const [deleteTarget, setDeleteTarget] = useState<Library | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<ManagedLibrary | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [deleteError, setDeleteError] = useState("");
   const [searching, setSearching] = useState("");
   const [searchModal, setSearchModal] = useState<SearchResultData | null>(null);
+  const [lyricsTrack, setLyricsTrack] = useState<ManageTrack | null>(null);
   const loadSeqRef = useRef(0);
   const searchSeqRef = useRef(0);
 
@@ -137,6 +156,7 @@ export default function LibrariesTab() {
         page: String(pageOverride ?? managePage),
         per_page: String(managePerPage),
         all: "1",
+        manage: "1",
       };
       const q = searchRef.current.trim();
       if (q) params.q = q;
@@ -202,17 +222,21 @@ export default function LibrariesTab() {
   // The seq + cancelled guard makes stale responses from a previous pass (or a
   // deleted library) harmless.
   useEffect(() => {
-    if (libraries.length === 0) return;
+    const libraryIds = new Set(memberLibraries.map((lib) => lib.id));
+    for (const lib of libraries) {
+      if (lib.can_scan) libraryIds.add(lib.id);
+    }
+    if (libraryIds.size === 0) return;
     let cancelled = false;
     const seq = ++statusCheckSeqRef.current;
     setListError("");
     Promise.all(
-      libraries.map((lib) =>
-        api.libraries.scanStatus(lib.id).then((status) => {
+      Array.from(libraryIds, (id) =>
+        api.libraries.scanStatus(id).then((status) => {
           if (cancelled || seq !== statusCheckSeqRef.current) return;
           // Reconciling a successful read clears any give-up flag and either
           // resumes progress or refreshes data if the scan ended meanwhile.
-          recoverScan(lib.id, status);
+          recoverScan(id, status);
         }),
       ),
     ).catch((err) => {
@@ -224,7 +248,7 @@ export default function LibrariesTab() {
       statusCheckSeqRef.current++;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [libraries, recoverScan]);
+  }, [memberLibraries, libraries, recoverScan]);
 
   const beginScan = useCallback(
     async (id: string, mode?: string) => {
@@ -246,6 +270,7 @@ export default function LibrariesTab() {
       setPath("");
       setShowForm(false);
       reloadLibs();
+      setLibraryRevision((n) => n + 1);
     } catch (err) {
       setCreateError(translateApiError(t, err));
     }
@@ -273,6 +298,7 @@ export default function LibrariesTab() {
     setDeletingId(null);
     setDeleteTarget((cur) => (cur && cur.id === id ? null : cur));
     reloadLibs();
+    setLibraryRevision((n) => n + 1);
     api.user
       .getQueue()
       .then((data: UserQueue) => {
@@ -300,6 +326,8 @@ export default function LibrariesTab() {
       )}
       {libraries.map((lib) => {
         const prog = scanning[lib.id];
+        const ownsLibrary = lib.owner_id === userId;
+        const canAccessScan = lib.can_scan;
         return (
           <Card key={lib.id} className="p-4">
             <div className="flex items-center justify-between">
@@ -327,7 +355,7 @@ export default function LibrariesTab() {
                     )}
                   </p>
                   <p className="text-xs text-zinc-500 truncate">
-                    {lib.track_count} tracks · {lib.path}
+                    {lib.track_count} tracks{lib.path && ` · ${lib.path}`}
                   </p>
                 </div>
               </div>
@@ -353,27 +381,30 @@ export default function LibrariesTab() {
                 >
                   <ColumnsSettings className="w-4 h-4" />
                 </Button>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => {
-                    setScanDialogLib(lib.id);
-                    setScanOverwrite(false);
-                  }}
-                  disabled={!!prog || deletingId === lib.id}
-                >
-                  {prog ? (
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                  ) : (
-                    <ScanSearch className="w-4 h-4" />
-                  )}
-                </Button>
-                {deletingId === lib.id ? (
+                {canAccessScan && (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => {
+                      setScanDialogLib(lib.id);
+                      setScanOverwrite(false);
+                    }}
+                    disabled={!!prog || deletingId === lib.id}
+                  >
+                    {prog ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <ScanSearch className="w-4 h-4" />
+                    )}
+                  </Button>
+                )}
+                {deletingId === lib.id && (
                   <span className="flex items-center gap-1.5 px-1 text-xs text-zinc-400 whitespace-nowrap">
                     <Loader2 className="w-4 h-4 animate-spin" />
                     {t("settings.deleting")}
                   </span>
-                ) : (
+                )}
+                {ownsLibrary && deletingId !== lib.id && (
                   <Button
                     variant="ghost"
                     size="sm"
@@ -627,6 +658,7 @@ export default function LibrariesTab() {
             <button
               onClick={() => {
                 setManageLib(null);
+                setLyricsTrack(null);
                 setManageTracks([]);
                 setManageSearch("");
                 setManagePage(1);
@@ -808,7 +840,7 @@ export default function LibrariesTab() {
                     <span className="w-16 shrink-0 text-center text-zinc-400">
                       {formatDuration(trk.duration)}
                     </span>
-                    <span className="w-36 shrink-0 flex items-center justify-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+                    <span className="w-36 shrink-0 flex items-center justify-center gap-1 pointer-fine:opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity">
                       <button
                         onClick={async () => {
                           // Sequence guard: closing the modal or scanning
@@ -839,8 +871,11 @@ export default function LibrariesTab() {
                         )}
                       </button>
                       <button
+                        type="button"
+                        onClick={() => setLyricsTrack(trk)}
                         className="p-1 rounded text-zinc-500 hover:text-blue-400 cursor-pointer"
                         title={t("metadata.editLyrics")}
+                        aria-label={t("metadata.editLyrics")}
                       >
                         <FileText className="w-4 h-4" />
                       </button>
@@ -860,6 +895,13 @@ export default function LibrariesTab() {
             )}
           </div>
         </div>
+      )}
+      {manageLib && lyricsTrack && (
+        <LyricsModal
+          key={lyricsTrack.id}
+          track={lyricsTrack}
+          onClose={() => setLyricsTrack(null)}
+        />
       )}
       {searchModal && (
         <SearchResultModal
@@ -966,6 +1008,225 @@ function apiErrorText(t: TFunction, err: unknown): string {
     return translateApiError(t, err);
   }
   return t("settings.networkError");
+}
+
+// The server limits UTF-8 lyrics content to 256 KiB after stripping a BOM.
+const MAX_LYRICS_BYTES = 256 * 1024;
+const UTF8_BOM_BYTES = 3;
+const LYRICS_FILE_FORMATS = ["lrc", "txt"] as const;
+const LYRICS_FILE_ACCEPT = LYRICS_FILE_FORMATS.map((format) => `.${format}`).join(",");
+
+function LyricsModal({ track, onClose }: { track: ManageTrack; onClose: () => void }) {
+  const { t } = useTranslation();
+  const [slots, setSlots] = useState<LyricsSlots | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const [loadError, setLoadError] = useState<{ cause: unknown } | null>(null);
+  const [saved, setSaved] = useState(false);
+  const [refreshFailed, setRefreshFailed] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const refreshAttempt = useRef(0);
+  const [revision, setRevision] = useState(0);
+  const lyricsFileInput = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    api.data
+      .lyricsSlots(track.id, controller.signal)
+      .then((data) => {
+        if (controller.signal.aborted) return;
+        setSlots(data);
+        setLoadError(null);
+      })
+      .catch((err) => {
+        if (!controller.signal.aborted) setLoadError({ cause: err });
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
+    return () => controller.abort();
+  }, [track.id, revision]);
+
+  function reload() {
+    setSlots(null);
+    setLoadError(null);
+    setLoading(true);
+    setRevision((n) => n + 1);
+  }
+
+  async function refreshPlayer() {
+    const attempt = ++refreshAttempt.current;
+    const player = usePlayer.getState();
+    if (player.track?.id !== track.id) {
+      setRefreshFailed(false);
+      setRefreshing(false);
+      return;
+    }
+    setRefreshing(true);
+    const result = await player.fetchLyrics(track.id, "refresh");
+    if (attempt !== refreshAttempt.current) return;
+    setRefreshing(false);
+    setRefreshFailed(result === "failed");
+  }
+
+  async function save(input: UserLyricsInput | File) {
+    setSaving(true);
+    setError("");
+    setSaved(false);
+    setRefreshFailed(false);
+    try {
+      let payload: UserLyricsInput;
+      if (input instanceof File) {
+        const format = LYRICS_FILE_FORMATS.find((ext) =>
+          input.name.toLowerCase().endsWith(`.${ext}`),
+        );
+        if (!format || input.size > MAX_LYRICS_BYTES + UTF8_BOM_BYTES) {
+          setError(t("metadata.lyrics.uploadHint"));
+          return;
+        }
+        try {
+          const lyrics = new TextDecoder("utf-8", { fatal: true }).decode(
+            await input.arrayBuffer(),
+          );
+          if (new TextEncoder().encode(lyrics).byteLength > MAX_LYRICS_BYTES) {
+            setError(t("metadata.lyrics.uploadHint"));
+            return;
+          }
+          payload = { lyrics, format };
+        } catch {
+          setError(t("metadata.lyrics.uploadHint"));
+          return;
+        }
+      } else {
+        payload = input;
+      }
+      await api.data.saveUserLyrics(track.id, payload);
+      setSaved(true);
+      reload();
+      void refreshPlayer();
+    } catch (err) {
+      setError(apiErrorText(t, err));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <Modal title={t("metadata.editLyrics")} onClose={() => !saving && onClose()}>
+      <p className="mb-3 break-words text-sm text-zinc-400">{track.title}</p>
+      {error && (
+        <p role="alert" className="mb-3 text-sm text-red-400">
+          {error}
+        </p>
+      )}
+      {loadError && (
+        <p role="alert" className="mb-3 text-sm text-red-400">
+          {apiErrorText(t, loadError.cause)}
+        </p>
+      )}
+      {saved && (
+        <p role="status" className="mb-3 text-sm text-green-400">
+          {t("metadata.lyrics.saved")}
+        </p>
+      )}
+      {refreshFailed && (
+        <div role="alert" className="mb-3 flex items-center gap-2 text-sm text-yellow-400">
+          {t("metadata.lyrics.refreshFailed")}
+          <Button
+            size="sm"
+            variant="ghost"
+            disabled={refreshing}
+            onClick={() => void refreshPlayer()}
+          >
+            {t("metadata.lyrics.retry")}
+          </Button>
+        </div>
+      )}
+      {slots?.can_write && slots.active_source === "user" && (
+        <p className="mb-3 text-xs text-zinc-400">{t("metadata.lyrics.replaceHint")}</p>
+      )}
+      {loading && (
+        <p role="status" className="text-sm text-zinc-400">
+          {t("common.loading")}
+        </p>
+      )}
+      {!loading && slots && (
+        <ul className="space-y-2">
+          {slots.slots.map(({ source, lyrics, format, error: slotError }) => (
+            <li key={source} className="rounded-lg border border-zinc-800 p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-sm">
+                  <span>{t(`metadata.lyrics.sources.${source}`)}</span>
+                  <span className="text-zinc-400">
+                    {!slotError && (lyrics ? format.toUpperCase() : t("metadata.lyrics.empty"))}
+                    {slotError === "invalid_content" && t("metadata.lyrics.slotInvalid")}
+                    {slotError === "read_failed" && t("metadata.lyrics.slotReadFailed")}
+                  </span>
+                  {slots.active_source === source && (
+                    <span className="text-green-400">{t("metadata.lyrics.active")}</span>
+                  )}
+                </div>
+                {source !== "user" && slots.can_write && lyrics && !slotError && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    title={t("metadata.lyrics.useHint")}
+                    disabled={saving}
+                    onClick={() => void save({ source })}
+                  >
+                    {t("metadata.lyrics.use")}
+                  </Button>
+                )}
+                {source === "user" && slots.can_write && (
+                  <>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      disabled={saving}
+                      onClick={() => lyricsFileInput.current?.click()}
+                    >
+                      {t("metadata.lyrics.upload")}
+                    </Button>
+                    <input
+                      ref={lyricsFileInput}
+                      type="file"
+                      accept={LYRICS_FILE_ACCEPT}
+                      hidden
+                      disabled={saving}
+                      onChange={(e) => {
+                        const file = e.currentTarget.files?.[0];
+                        e.currentTarget.value = "";
+                        if (file) void save(file);
+                      }}
+                    />
+                  </>
+                )}
+              </div>
+              {lyrics && (
+                <details className="mt-2 text-xs text-zinc-400">
+                  <summary className="cursor-pointer">{t("metadata.lyrics.preview")}</summary>
+                  <pre
+                    tabIndex={0}
+                    className="mt-2 max-h-36 overflow-auto whitespace-pre-wrap break-words"
+                  >
+                    {lyrics}
+                  </pre>
+                </details>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      {!loading && !slots && (
+        <Button size="sm" variant="ghost" onClick={reload}>
+          {t("metadata.lyrics.retry")}
+        </Button>
+      )}
+    </Modal>
+  );
 }
 
 function SearchResultModal({

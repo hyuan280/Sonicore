@@ -29,7 +29,13 @@ const AUTH_RESPONSE = {
 describe("useAuth", () => {
   beforeEach(() => {
     localStorage.clear();
-    useAuth.setState({ user: null, token: null, loading: false, allowRegistration: true });
+    useAuth.setState({
+      user: null,
+      token: null,
+      loginSession: null,
+      loading: false,
+      allowRegistration: true,
+    });
     vi.clearAllMocks();
   });
 
@@ -56,6 +62,21 @@ describe("useAuth", () => {
     await useAuth.getState().register("bob", "b@x.io", "pw");
     expect(useAuth.getState().user?.email).toBe("b@x.io");
     expect(localStorage.getItem("token")).toBe("tok");
+  });
+
+  it("updates the token and role without changing the login session on refresh", async () => {
+    mocked.login.mockResolvedValue(AUTH_RESPONSE);
+    await useAuth.getState().login("alice", "pw");
+    const { loginSession } = useAuth.getState();
+    expect(loginSession).toBeTruthy();
+    localStorage.setItem("token", "renewed");
+    localStorage.setItem("role", "user");
+    window.dispatchEvent(new Event("sonicore:auth-refreshed"));
+    expect(useAuth.getState()).toMatchObject({
+      loginSession,
+      token: "renewed",
+      user: { role: "user" },
+    });
   });
 
   it("logout clears storage and state", async () => {

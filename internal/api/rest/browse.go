@@ -82,12 +82,22 @@ func (h *DataHandler) Tracks(w http.ResponseWriter, r *http.Request) {
 
 	var allTracks []domain.Track
 	var err error
+	manage := r.URL.Query().Get("manage") == "1"
 	if libID := r.URL.Query().Get("libId"); libID != "" {
-		if !h.perm.IsMember(r.Context(), libID, userID) {
+		allowed := false
+		if manage {
+			allowed = middleware.CanManageTrackMetadata(r.Context())
+		} else {
+			allowed = h.perm.IsMember(r.Context(), libID, userID)
+		}
+		if !allowed {
 			writeCodedError(w, http.StatusForbidden, domain.ErrLibAccessDenied)
 			return
 		}
 		allTracks, err = h.trackRepo.FindByLibraryID(r.Context(), libID)
+	} else if manage {
+		writeCodedError(w, http.StatusBadRequest, domain.ErrInvalidBody)
+		return
 	} else {
 		libs, _ := h.libraryRepo.FindByUserID(r.Context(), userID)
 		var ids []string
@@ -116,7 +126,18 @@ func (h *DataHandler) Tracks(w http.ResponseWriter, r *http.Request) {
 		filtered = append(filtered, t)
 	}
 
-	switch r.URL.Query().Get("sort") {
+	sortBy := r.URL.Query().Get("sort")
+	if manage {
+		sortBy = "title"
+	}
+	switch sortBy {
+	case "title":
+		sort.Slice(filtered, func(i, j int) bool {
+			if filtered[i].Title == filtered[j].Title {
+				return filtered[i].ID < filtered[j].ID
+			}
+			return filtered[i].Title < filtered[j].Title
+		})
 	case "heat":
 		sort.SliceStable(filtered, func(i, j int) bool {
 			if filtered[i].Heat != filtered[j].Heat {
@@ -160,6 +181,21 @@ func (h *DataHandler) Tracks(w http.ResponseWriter, r *http.Request) {
 	}
 
 	items := filtered[start:end]
+	if manage {
+		result := make([]map[string]interface{}, 0, len(items))
+		for _, track := range items {
+			result = append(result, map[string]interface{}{
+				"id": track.ID, "title": track.Title, "cover_image_id": track.CoverImageID,
+				"duration": track.Duration, "suffix": track.FileFormat, "version": track.Version,
+				"file_name":     filepath.Base(track.FilePath),
+				"version_label": track.VersionLabel, "albums": h.buildTrackAlbums(r.Context(), track.ID),
+				"artists": h.buildTrackArtists(r.Context(), track.ID),
+			})
+		}
+		w.Header().Set("Cache-Control", "private, no-store")
+		writeJSON(w, http.StatusOK, map[string]interface{}{"items": result, "page": page, "per_page": perPage, "total": total})
+		return
+	}
 
 	// Version lookup keys are deduped (metadata_source, external_id) pairs:
 	// a bare external_id repeated across tracks or reused by another source

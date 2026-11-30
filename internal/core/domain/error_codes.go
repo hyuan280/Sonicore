@@ -119,6 +119,8 @@ const (
 	ErrMetaUpdateAlbumYearGenre ErrorCode = 416
 	ErrLyricsTrackIDRequired    ErrorCode = 417
 	ErrLyricsUpdateOffsetFailed ErrorCode = 418
+	ErrLyricsInvalidContent     ErrorCode = 419
+	ErrLyricsSourceMissing      ErrorCode = 420
 )
 
 // ---- jukebox (500-599) ----
@@ -353,6 +355,8 @@ var errorCodeKeys = map[ErrorCode]string{
 	ErrMetaUpdateAlbumYearGenre: "UPDATE_ALBUM_YEAR_GENRE_FAILED",
 	ErrLyricsTrackIDRequired:    "LYRICS_TRACK_ID_REQUIRED",
 	ErrLyricsUpdateOffsetFailed: "LYRICS_UPDATE_OFFSET_FAILED",
+	ErrLyricsInvalidContent:     "LYRICS_INVALID_CONTENT",
+	ErrLyricsSourceMissing:      "LYRICS_SOURCE_MISSING",
 	ErrAdminListUsers:           "ADMIN_LIST_USERS_FAILED",
 	ErrAdminInvalidRole:         "ADMIN_INVALID_ROLE",
 	ErrAdminActorNotFound:       "ADMIN_ACTOR_NOT_FOUND",
@@ -480,6 +484,8 @@ var errorCodeMessages = map[ErrorCode]string{
 	ErrMetaUpdateAlbumYearGenre: "Failed to update album year/genre",
 	ErrLyricsTrackIDRequired:    "Track ID is required",
 	ErrLyricsUpdateOffsetFailed: "Failed to update lyrics offset",
+	ErrLyricsInvalidContent:     "Lyrics must be non-empty text of at most 256 KiB",
+	ErrLyricsSourceMissing:      "Lyrics are no longer available from this source",
 	ErrAdminListUsers:           "Failed to list users",
 	ErrAdminInvalidRole:         "Invalid role, must be admin or user",
 	ErrAdminActorNotFound:       "Actor not found",

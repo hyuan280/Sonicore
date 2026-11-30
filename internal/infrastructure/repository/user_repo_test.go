@@ -67,8 +67,8 @@ func TestUserRepoUpdate(t *testing.T) {
 	user := testUser()
 	user.Username = "bob"
 
-	mock.ExpectExec(regexp.QuoteMeta(`UPDATE users SET username=$2, email=$3, password_hash=$4, role=$5, updated_at=$6 WHERE id=$1`)).
-		WithArgs(user.ID, user.Username, user.Email, user.PasswordHash, user.Role, user.UpdatedAt).
+	mock.ExpectExec(regexp.QuoteMeta(`UPDATE users SET username=$2, email=$3, password_hash=$4, updated_at=$5 WHERE id=$1`)).
+		WithArgs(user.ID, user.Username, user.Email, user.PasswordHash, user.UpdatedAt).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 
 	require.NoError(t, repo.Update(context.Background(), user))

@@ -25,10 +25,49 @@ func (r *UserRepo) Create(ctx context.Context, user *domain.User) error {
 }
 
 func (r *UserRepo) Update(ctx context.Context, user *domain.User) error {
-	query := `UPDATE users SET username=$2, email=$3, password_hash=$4, role=$5, updated_at=$6 WHERE id=$1`
+	query := `UPDATE users SET username=$2, email=$3, password_hash=$4, updated_at=$5 WHERE id=$1`
 	_, err := r.db.ExecContext(ctx, query,
 		user.ID, user.Username, user.Email, user.PasswordHash,
-		user.Role, user.UpdatedAt)
+		user.UpdatedAt)
+	return err
+}
+
+func (r *UserRepo) UpdateRole(ctx context.Context, id string, role domain.Role) error {
+	_, err := r.db.ExecContext(ctx, `UPDATE users SET role=$2, auth_version=auth_version+1, updated_at=NOW()
+		WHERE id=$1 AND role IS DISTINCT FROM $2`, id, role)
+	return err
+}
+
+func (r *UserRepo) AuthState(ctx context.Context, id string) (domain.Role, int64, error) {
+	var role domain.Role
+	var version int64
+	err := r.db.QueryRowContext(ctx, `SELECT role, auth_version FROM users WHERE id=$1`, id).Scan(&role, &version)
+	return role, version, err
+}
+
+func (r *UserRepo) FindAuthUser(ctx context.Context, id string) (domain.User, int64, error) {
+	var user domain.User
+	var version int64
+	err := r.db.QueryRowContext(ctx, `SELECT id, username, email, role, auth_version FROM users WHERE id=$1`, id).
+		Scan(&user.ID, &user.Username, &user.Email, &user.Role, &version)
+	return user, version, err
+}
+
+// UpdateProfileAndRole applies the optional changes together. A database
+// constraint failure leaves both the role and token version untouched.
+func (r *UserRepo) UpdateProfileAndRole(ctx context.Context, id, email string, role domain.Role, actorRole domain.Role) error {
+	result, err := r.db.ExecContext(ctx, `UPDATE users SET
+		email=COALESCE(NULLIF($2, ''), email), role=COALESCE(NULLIF($3, ''), role),
+		auth_version=auth_version+CASE WHEN $3 <> '' AND role IS DISTINCT FROM $3 THEN 1 ELSE 0 END,
+		updated_at=NOW()
+		WHERE id=$1 AND role <> 'super_admin' AND (role <> 'admin' OR $4 = 'super_admin')`, id, email, role, actorRole)
+	if err != nil {
+		return err
+	}
+	count, err := result.RowsAffected()
+	if err == nil && count == 0 {
+		return sql.ErrNoRows
+	}
 	return err
 }
 

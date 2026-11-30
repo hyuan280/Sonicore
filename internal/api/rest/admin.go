@@ -12,7 +12,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/gorilla/mux"
 
@@ -188,9 +187,7 @@ func (h *AdminHandler) UpdateUserRole(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	target.Role = newRole
-	target.UpdatedAt = time.Now()
-	if err := h.userRepo.Update(r.Context(), target); err != nil {
+	if err := h.userRepo.UpdateRole(r.Context(), target.ID, newRole); err != nil {
 		writeCodedError(w, http.StatusInternalServerError, domain.ErrAdminUpdateRole)
 		return
 	}
@@ -198,7 +195,7 @@ func (h *AdminHandler) UpdateUserRole(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"id":       target.ID,
 		"username": target.Username,
-		"role":     target.Role,
+		"role":     newRole,
 	})
 }
 

@@ -10,6 +10,7 @@ import (
 	"github.com/lib/pq"
 
 	"github.com/sonicore/server/internal/core/domain"
+	"github.com/sonicore/server/internal/infrastructure/lyrics"
 )
 
 type TrackRepo struct {
@@ -497,18 +498,20 @@ func (r *TrackRepo) Update(ctx context.Context, track *domain.Track) error {
 	if err != nil {
 		return err
 	}
+	// Scanner/metadata snapshots must not clear a saved user slot or overwrite
+	// the offset edited through UpdateLyricsOffset.
 	_, err = tx.ExecContext(ctx,
 		`UPDATE tracks SET title=$1, cover_image_id=$2,
 		 duration=$3, bit_rate=$4, sample_rate=$5, channels=$6,
 		 file_path=$7, file_size=$8, file_format=$9, audio_codec=$10, external_id=$11, metadata_source=$12, external_ids=$13, acoust_id=$14,
-		 hash=$15, lyrics_mask=$16, lyrics_offset=$17, heat=$18, play_count=$19,
-		 last_played_at=$20, metadata=$21, version=$22, version_label=$23, updated_at=NOW()
-		 WHERE id=$24`,
+		 hash=$15, lyrics_mask=($16::smallint & ~$24::smallint) | (lyrics_mask & $24::smallint), heat=$17, play_count=$18,
+		 last_played_at=$19, metadata=$20, version=$21, version_label=$22, updated_at=NOW()
+		 WHERE id=$23`,
 		track.Title, track.CoverImageID,
 		track.Duration, track.BitRate, track.SampleRate, track.Channels,
 		track.FilePath, track.FileSize, track.FileFormat, track.AudioCodec, track.ExternalID, sourceOrDefault(track.MetadataSource), ext, track.AcoustID,
-		track.Hash, track.LyricsMask, track.LyricsOffset, track.Heat, track.PlayCount,
-		track.LastPlayedAt, track.Metadata, track.Version, track.VersionLabel, track.ID)
+		track.Hash, track.LyricsMask, track.Heat, track.PlayCount,
+		track.LastPlayedAt, track.Metadata, track.Version, track.VersionLabel, track.ID, lyrics.PriorityBit(lyrics.PriorityUser))
 	if err != nil {
 		return err
 	}
@@ -581,6 +584,46 @@ func (r *TrackRepo) UpdateLyricsOffset(ctx context.Context, trackID string, offs
 	_, err := r.db.ExecContext(ctx,
 		`UPDATE tracks SET lyrics_offset=$1, updated_at=NOW() WHERE id=$2`,
 		offset, trackID)
+	return err
+}
+
+type TrackLyrics struct {
+	ID, LibraryID string
+	Mask          int
+	Offset        float64
+}
+
+func (r *TrackRepo) FindLyrics(ctx context.Context, trackID string) (TrackLyrics, error) {
+	var state TrackLyrics
+	err := r.db.QueryRowContext(ctx, `SELECT id, library_id, lyrics_mask, lyrics_offset
+		FROM tracks WHERE id=$1`, trackID).
+		Scan(&state.ID, &state.LibraryID, &state.Mask, &state.Offset)
+	return state, err
+}
+
+// MarkUserLyrics registers the source before the staged file is published.
+func (r *TrackRepo) MarkUserLyrics(ctx context.Context, trackID string) (bool, error) {
+	result, err := r.db.ExecContext(ctx,
+		`UPDATE tracks SET lyrics_mask=lyrics_mask | $1::smallint WHERE id=$2 AND (lyrics_mask & $1::smallint)=0`,
+		lyrics.PriorityBit(lyrics.PriorityUser), trackID)
+	if err != nil {
+		return false, err
+	}
+	count, err := result.RowsAffected()
+	if err != nil || count != 0 {
+		return count != 0, err
+	}
+	return false, r.CheckLyricsTrack(ctx, trackID)
+}
+
+func (r *TrackRepo) CheckLyricsTrack(ctx context.Context, trackID string) error {
+	var exists int
+	return r.db.QueryRowContext(ctx, `SELECT 1 FROM tracks WHERE id=$1`, trackID).Scan(&exists)
+}
+
+func (r *TrackRepo) UnmarkUserLyrics(ctx context.Context, trackID string) error {
+	_, err := r.db.ExecContext(ctx, `UPDATE tracks SET lyrics_mask=lyrics_mask & ~$1::smallint WHERE id=$2`,
+		lyrics.PriorityBit(lyrics.PriorityUser), trackID)
 	return err
 }
 

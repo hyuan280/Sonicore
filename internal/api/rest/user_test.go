@@ -105,8 +105,8 @@ func TestUserChangePasswordSuccess(t *testing.T) {
 		WithArgs("u-001").
 		WillReturnRows(sqlmock.NewRows([]string{"id", "username", "email", "password_hash", "role", "avatar_format", "created_at", "updated_at"}).
 			AddRow("u-001", "alice", "a@b.c", hash, "user", "", time.Now(), time.Now()))
-	mock.ExpectExec(regexp.QuoteMeta(`UPDATE users SET username=$2, email=$3, password_hash=$4, role=$5, updated_at=$6 WHERE id=$1`)).
-		WithArgs("u-001", "alice", "a@b.c", sqlmock.AnyArg(), "user", sqlmock.AnyArg()).
+	mock.ExpectExec(regexp.QuoteMeta(`UPDATE users SET username=$2, email=$3, password_hash=$4, updated_at=$5 WHERE id=$1`)).
+		WithArgs("u-001", "alice", "a@b.c", sqlmock.AnyArg(), sqlmock.AnyArg()).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 
 	rec := httptest.NewRecorder()
@@ -152,7 +152,7 @@ func TestUserChangePasswordUpdateError(t *testing.T) {
 		WithArgs("u-001").
 		WillReturnRows(sqlmock.NewRows([]string{"id", "username", "email", "password_hash", "role", "avatar_format", "created_at", "updated_at"}).
 			AddRow("u-001", "alice", "a@b.c", hash, "user", "", time.Now(), time.Now()))
-	mock.ExpectExec(regexp.QuoteMeta(`UPDATE users SET username=$2, email=$3, password_hash=$4, role=$5, updated_at=$6 WHERE id=$1`)).
+	mock.ExpectExec(regexp.QuoteMeta(`UPDATE users SET username=$2, email=$3, password_hash=$4, updated_at=$5 WHERE id=$1`)).
 		WillReturnError(sql.ErrConnDone)
 
 	rec := httptest.NewRecorder()

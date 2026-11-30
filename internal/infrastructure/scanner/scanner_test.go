@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/sonicore/server/internal/core/domain"
 	"github.com/sonicore/server/internal/core/port"
 	"github.com/sonicore/server/internal/infrastructure/lyrics"
 	"github.com/sonicore/server/internal/infrastructure/metadata"
@@ -409,6 +410,24 @@ func TestMergeExternalIDs(t *testing.T) {
 	)
 	assert.Equal(t, map[string]string{"musicbrainz": "mb-1", "netease": "ne-1"}, got)
 	assert.Equal(t, map[string]string{}, mergeExternalIDs(nil, nil))
+}
+
+func TestNetworkLyricsBackfillIgnoresMissingFileBits(t *testing.T) {
+	store := lyrics.NewStore(t.TempDir())
+	engine := &Engine{lyricsStore: store}
+	track := &domain.Track{ID: "track", LyricsMask: lyrics.PriorityBit(lyrics.PriorityUser) | lyrics.PriorityBit(lyrics.PriorityNetwork)}
+	enrichment := &metadata.EnrichmentResult{Lyrics: "network lyrics"}
+	require.True(t, engine.applyNetworkLyrics(t.Context(), "lib", track, enrichment))
+	text, _, err := store.ReadSlot("lib", track.ID, lyrics.PriorityNetwork)
+	require.NoError(t, err)
+	assert.Equal(t, "network lyrics", text)
+	assert.False(t, engine.applyNetworkLyrics(t.Context(), "lib", track, enrichment))
+	path := filepath.Join(store.Dir(), "lib", "track_p2.lyrics")
+	require.NoError(t, os.WriteFile(path, []byte("lr"), 0600))
+	require.True(t, engine.applyNetworkLyrics(t.Context(), "lib", track, enrichment))
+	text, _, err = store.ReadSlot("lib", track.ID, lyrics.PriorityNetwork)
+	require.NoError(t, err)
+	assert.Equal(t, "network lyrics", text)
 }
 
 func TestSweepOrphanLyrics(t *testing.T) {

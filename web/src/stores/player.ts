@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { api } from "../api/client";
+import { getLoginSession } from "../api/loginSession";
 
 export interface PlayerTrack {
   id: string;
@@ -47,6 +48,8 @@ interface PlayerState {
   lyrics: string;
   lyricsFormat: string;
   lyricsOffset: number;
+  lyricsOffsetReady: boolean;
+  lyricsOffsetError: boolean;
 
   setQueue: (tracks: PlayerTrack[], startIdx?: number, playlistId?: string) => void;
   play: (track: PlayerTrack) => void;
@@ -63,7 +66,10 @@ interface PlayerState {
   removeFromQueue: (index: number) => void;
   clearQueue: () => void;
   setCurrentPlaylistId: (id: string | null) => void;
-  fetchLyrics: (trackId: string) => Promise<void>;
+  fetchLyrics: (
+    trackId: string,
+    mode?: "load" | "refresh",
+  ) => Promise<"applied" | "failed" | "skipped">;
   adjustLyricsOffset: (delta: number) => void;
 }
 
@@ -156,6 +162,7 @@ export async function saveQueue(): Promise<boolean> {
 }
 
 export async function restorePlayerState() {
+  const session = getLoginSession();
   // Fast path: restore from localStorage for instant display
   try {
     const local = localStorage.getItem("playerState");
@@ -185,6 +192,7 @@ export async function restorePlayerState() {
   // Authoritative: load from server
   try {
     const queueRes: any = await api.user.getQueue();
+    if (getLoginSession() !== session) return;
     if (queueRes && queueRes.tracks) {
       usePlayer.setState({
         queue: queueRes.tracks.map(unserializeTrack),
@@ -196,6 +204,7 @@ export async function restorePlayerState() {
     }
 
     const res: any = await api.user.getSettings();
+    if (getLoginSession() !== session) return;
     const raw = res?.settings?.[SYNC_KEY];
     if (raw) {
       const data = JSON.parse(raw);
@@ -209,10 +218,41 @@ export async function restorePlayerState() {
     }
   } catch {}
 
+  if (getLoginSession() !== session) return;
   const st = usePlayer.getState();
   if (st.track) {
     st.fetchLyrics(st.track.id);
   }
+}
+
+let lyricsRequest = 0;
+let appliedLyricsRequest = 0;
+let appliedLyricsGeneration = -1;
+let latestLyricsRefresh = 0;
+let lyricsTrackGeneration = 0;
+type OffsetState = {
+  session: string | null;
+  confirmed?: number;
+  desired?: number;
+  revision: number;
+  writesSettled: number;
+  saving: boolean;
+};
+const offsetByTrack = new Map<string, OffsetState>();
+
+function offsetState(trackId: string): OffsetState {
+  const session = getLoginSession();
+  let state = offsetByTrack.get(trackId);
+  if (!state || state.session !== session) {
+    state = { session, revision: 0, writesSettled: 0, saving: false };
+    offsetByTrack.set(trackId, state);
+  }
+  return state;
+}
+
+function clearLyricsOnSwitch(currentId: string | undefined, nextId: string | undefined) {
+  if (currentId === nextId) return {};
+  return { lyrics: "", lyricsFormat: "", lyricsOffset: 0 };
 }
 
 export const usePlayer = create<PlayerState>((set, get) => ({
@@ -230,6 +270,8 @@ export const usePlayer = create<PlayerState>((set, get) => ({
   lyrics: "",
   lyricsFormat: "",
   lyricsOffset: 0,
+  lyricsOffsetReady: false,
+  lyricsOffsetError: false,
 
   setQueue: (tracks, startIdx = 0, playlistId) => {
     const { mode } = get();
@@ -237,9 +279,6 @@ export const usePlayer = create<PlayerState>((set, get) => ({
       queue: [...tracks],
       playing: true,
       position: 0,
-      lyrics: "",
-      lyricsFormat: "",
-      lyricsOffset: 0,
       playEpoch: get().playEpoch + 1,
       currentPlaylistId: playlistId ?? null,
     };
@@ -255,7 +294,7 @@ export const usePlayer = create<PlayerState>((set, get) => ({
       update.track = tracks[startIdx] || null;
     }
 
-    set(update);
+    set({ ...update, ...clearLyricsOnSwitch(get().track?.id, update.track?.id) });
     savePlayerState();
     saveQueue();
 
@@ -270,9 +309,7 @@ export const usePlayer = create<PlayerState>((set, get) => ({
       track,
       playing: true,
       position: 0,
-      lyrics: "",
-      lyricsFormat: "",
-      lyricsOffset: 0,
+      ...clearLyricsOnSwitch(get().track?.id, track.id),
       playEpoch: get().playEpoch + 1,
     });
     savePlayerState();
@@ -288,9 +325,7 @@ export const usePlayer = create<PlayerState>((set, get) => ({
       track,
       playing: true,
       position: 0,
-      lyrics: "",
-      lyricsFormat: "",
-      lyricsOffset: 0,
+      ...clearLyricsOnSwitch(get().track?.id, track.id),
       playEpoch: get().playEpoch + 1,
     };
     if (mode === "shuffle" && shuffleOrder.length > 0) {
@@ -323,8 +358,7 @@ export const usePlayer = create<PlayerState>((set, get) => ({
         track,
         playing: true,
         position: 0,
-        lyrics: "",
-        lyricsFormat: "",
+        ...clearLyricsOnSwitch(get().track?.id, track.id),
         playEpoch: get().playEpoch + 1,
       });
       savePlayerState();
@@ -335,7 +369,7 @@ export const usePlayer = create<PlayerState>((set, get) => ({
 
     if (mode === "normal") {
       if (queueIdx >= queue.length - 1) {
-        set({ playing: false, position: 0, lyrics: "", lyricsFormat: "", lyricsOffset: 0 });
+        set({ playing: false, position: 0 });
         savePlayerState();
         return;
       }
@@ -346,9 +380,7 @@ export const usePlayer = create<PlayerState>((set, get) => ({
         track,
         playing: true,
         position: 0,
-        lyrics: "",
-        lyricsFormat: "",
-        lyricsOffset: 0,
+        ...clearLyricsOnSwitch(get().track?.id, track.id),
         playEpoch: get().playEpoch + 1,
       });
       savePlayerState();
@@ -364,9 +396,7 @@ export const usePlayer = create<PlayerState>((set, get) => ({
       track,
       playing: true,
       position: 0,
-      lyrics: "",
-      lyricsFormat: "",
-      lyricsOffset: 0,
+      ...clearLyricsOnSwitch(get().track?.id, track.id),
       playEpoch: get().playEpoch + 1,
     });
     savePlayerState();
@@ -388,8 +418,7 @@ export const usePlayer = create<PlayerState>((set, get) => ({
         track,
         playing: true,
         position: 0,
-        lyrics: "",
-        lyricsFormat: "",
+        ...clearLyricsOnSwitch(get().track?.id, track.id),
         playEpoch: get().playEpoch + 1,
       });
       savePlayerState();
@@ -405,9 +434,7 @@ export const usePlayer = create<PlayerState>((set, get) => ({
       track,
       playing: true,
       position: 0,
-      lyrics: "",
-      lyricsFormat: "",
-      lyricsOffset: 0,
+      ...clearLyricsOnSwitch(get().track?.id, track.id),
       playEpoch: get().playEpoch + 1,
     });
     savePlayerState();
@@ -429,8 +456,7 @@ export const usePlayer = create<PlayerState>((set, get) => ({
         track,
         playing: true,
         position: 0,
-        lyrics: "",
-        lyricsFormat: "",
+        ...clearLyricsOnSwitch(get().track?.id, track.id),
         playEpoch: get().playEpoch + 1,
       });
       savePlayerState();
@@ -446,9 +472,7 @@ export const usePlayer = create<PlayerState>((set, get) => ({
       track,
       playing: true,
       position: 0,
-      lyrics: "",
-      lyricsFormat: "",
-      lyricsOffset: 0,
+      ...clearLyricsOnSwitch(get().track?.id, track.id),
       playEpoch: get().playEpoch + 1,
     });
     savePlayerState();
@@ -567,9 +591,10 @@ export const usePlayer = create<PlayerState>((set, get) => ({
       update.queueIdx = 0;
       update.lyrics = "";
       update.lyricsFormat = "";
+      update.lyricsOffset = 0;
     } else if (isCurrent) {
-      const nextTrack = newQueue[Math.min(newIdx, newQueue.length - 1)];
-      update.track = nextTrack;
+      update.queueIdx = Math.min(newIdx, newQueue.length - 1);
+      update.track = newQueue[update.queueIdx];
       update.position = 0;
       update.playEpoch = playEpoch + 1;
       if (playing) update.playing = true;
@@ -579,8 +604,17 @@ export const usePlayer = create<PlayerState>((set, get) => ({
       update.shuffleOrder = shuffleOrder
         .filter((i) => i !== index)
         .map((i) => (i > index ? i - 1 : i));
+      const currentPosition = update.shuffleOrder.indexOf(update.queueIdx);
+      update.shuffleIdx = Math.max(0, currentPosition);
+    }
+    const switchedTrack = update.track && update.track.id !== track?.id;
+    if (switchedTrack) {
+      update.lyrics = "";
+      update.lyricsFormat = "";
+      update.lyricsOffset = 0;
     }
     set(update);
+    if (switchedTrack) void get().fetchLyrics(update.track.id);
     saveQueue();
     savePlayerState();
   },
@@ -605,28 +639,98 @@ export const usePlayer = create<PlayerState>((set, get) => ({
 
   setCurrentPlaylistId: (id) => set({ currentPlaylistId: id }),
 
-  fetchLyrics: async (trackId) => {
+  fetchLyrics: async (trackId, mode = "load") => {
+    if (!trackId || get().track?.id !== trackId) return "skipped";
+    const request = ++lyricsRequest;
+    const generation = lyricsTrackGeneration;
+    if (mode === "refresh") latestLyricsRefresh = request;
+    const offset = offsetState(trackId);
+    const settled = offset.writesSettled;
+    const currentOffset = offset.desired ?? offset.confirmed;
+    if (currentOffset !== undefined) set({ lyricsOffset: currentOffset, lyricsOffsetReady: true });
+    const isCurrent = () =>
+      generation === lyricsTrackGeneration &&
+      offset.session === getLoginSession() &&
+      request > appliedLyricsRequest &&
+      (mode !== "refresh" || request === latestLyricsRefresh);
     try {
       const res = await api.data.lyrics(trackId);
+      if (!isCurrent()) return "skipped";
+      appliedLyricsRequest = request;
+      appliedLyricsGeneration = generation;
+      if (settled === offset.writesSettled) offset.confirmed = res.lyrics_offset ?? 0;
+      const currentOffset = offset.desired ?? offset.confirmed;
       set({
         lyrics: res.lyrics || "",
         lyricsFormat: res.format || "",
-        lyricsOffset: res.lyrics_offset ?? 0,
+        ...(currentOffset !== undefined
+          ? { lyricsOffset: currentOffset, lyricsOffsetReady: true }
+          : {}),
       });
+      return "applied";
     } catch {
-      set({ lyrics: "", lyricsFormat: "" });
+      if (!isCurrent()) return "skipped";
+      if (mode === "load" && appliedLyricsGeneration !== generation)
+        set({ lyrics: "", lyricsFormat: "" });
+      return "failed";
     }
   },
 
   adjustLyricsOffset: async (delta) => {
-    const { track, lyricsOffset } = get();
+    const { track, lyricsOffsetReady } = get();
     if (!track) return;
-    const newOffset = Math.round((lyricsOffset + delta) * 10) / 10;
-    set({ lyricsOffset: newOffset });
-    try {
-      await api.data.updateLyricsOffset(track.id, newOffset);
-    } catch {
-      set({ lyricsOffset });
+    const offset = offsetState(track.id);
+    const base = offset.desired ?? offset.confirmed;
+    if (!lyricsOffsetReady || base === undefined) return;
+    const session = getLoginSession();
+    offset.desired = Math.round((base + delta) * 10) / 10;
+    offset.revision++;
+    set({ lyricsOffset: offset.desired, lyricsOffsetError: false });
+    if (offset.saving) return;
+
+    offset.saving = true;
+    while (offset.desired !== undefined && getLoginSession() === session) {
+      const revision = offset.revision;
+      const value: number = offset.desired;
+      let saved = false;
+      try {
+        await api.data.updateLyricsOffset(track.id, value);
+        offset.confirmed = value;
+        offset.writesSettled++;
+        saved = true;
+      } catch {
+        // A failed edit must never become the rollback baseline.
+      }
+      if (getLoginSession() !== session) break;
+      if (revision !== offset.revision) continue;
+      offset.desired = undefined;
+      if (get().track?.id === track.id) {
+        set({ lyricsOffset: offset.confirmed ?? 0, lyricsOffsetError: !saved });
+      }
+    }
+    offset.saving = false;
+    if (
+      offsetByTrack.get(track.id) === offset &&
+      (get().track?.id !== track.id || getLoginSession() !== session)
+    ) {
+      offsetByTrack.delete(track.id);
     }
   },
 }));
+
+usePlayer.subscribe((state, previous) => {
+  if (state.track?.id === previous.track?.id) return;
+  lyricsTrackGeneration++;
+  const previousId = previous.track?.id;
+  if (previousId && !offsetByTrack.get(previousId)?.saving) offsetByTrack.delete(previousId);
+  const pending = state.track && offsetByTrack.get(state.track.id);
+  const visibleOffset =
+    pending && pending.session === getLoginSession()
+      ? (pending.desired ?? pending.confirmed)
+      : undefined;
+  usePlayer.setState({
+    lyricsOffsetReady: visibleOffset !== undefined,
+    lyricsOffsetError: false,
+    ...(visibleOffset !== undefined ? { lyricsOffset: visibleOffset } : {}),
+  });
+});

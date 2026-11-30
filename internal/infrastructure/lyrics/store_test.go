@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -172,5 +173,146 @@ func TestStoreFilesArePidIsolated(t *testing.T) {
 	files, err := os.ReadDir(filepath.Join(dir, "lib-1"))
 	require.NoError(t, err)
 	assert.Len(t, files, 1, "same priority should leave only one file")
-	assert.Equal(t, "track-1_p3.lrc", files[0].Name())
+	assert.Equal(t, "track-1_p3.lyrics", files[0].Name())
+}
+
+func TestPublishedLyricsWinsOverStaleExtensions(t *testing.T) {
+	store := NewStore(t.TempDir())
+	for _, tc := range []struct{ text, format, staleExt string }{
+		{"[00:01.00]timed", "lrc", "txt"},
+		{"plain", "txt", "lrc"},
+	} {
+		require.NoError(t, store.Save(t.Context(), "lib", "track", PrioritySidecar, tc.text))
+		// Simulate a legacy file that could not be removed during publication.
+		require.NoError(t, os.WriteFile(filepath.Join(store.Dir(), "lib", "track_p1."+tc.staleExt), []byte("stale"), 0600))
+		text, format, err := store.ReadSlot("lib", "track", PrioritySidecar)
+		require.NoError(t, err)
+		assert.Equal(t, tc.text, text)
+		assert.Equal(t, tc.format, format)
+	}
+}
+
+func TestSaveUserCancellationAfterRegistrationDoesNotPublish(t *testing.T) {
+	store := NewStore(t.TempDir())
+	require.NoError(t, store.Save(t.Context(), "lib", "track", PriorityUser, "old"))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	err := store.SaveUser(ctx, "lib", "track", "[00:12.34]literal text", "txt", UserPublication{Register: func() error {
+		text, _, err := store.ReadSlot("lib", "track", PriorityUser)
+		require.NoError(t, err)
+		require.Equal(t, "old", text)
+		cancel()
+		return nil
+	}})
+	require.ErrorIs(t, err, context.Canceled)
+	text, format, err := store.ReadSlot("lib", "track", PriorityUser)
+	require.NoError(t, err)
+	assert.Equal(t, "old", text)
+	assert.Equal(t, "txt", format)
+	files, err := os.ReadDir(filepath.Join(store.Dir(), "lib"))
+	require.NoError(t, err)
+	assert.Len(t, files, 1)
+}
+
+func TestCleanStaleLyricsTempsDuringRegistration(t *testing.T) {
+	store := NewStore(t.TempDir())
+	require.NoError(t, store.SaveUser(t.Context(), "lib", "track", "text", "txt", UserPublication{Register: func() error {
+		// Force even the active temp to qualify by age.
+		require.NoError(t, store.CleanStaleTemps("lib", time.Now().Add(time.Hour)))
+		return nil
+	}}))
+	text, _, err := store.ReadSlot("lib", "track", PriorityUser)
+	require.NoError(t, err)
+	assert.Equal(t, "text", text)
+}
+
+func TestLyricsLockWaitCanBeCanceled(t *testing.T) {
+	store := NewStore(t.TempDir())
+	for _, holdLibrary := range []bool{true, false} {
+		var unlock func()
+		var err error
+		if holdLibrary {
+			unlock, err = store.LockLibrary(t.Context(), "lib")
+		} else {
+			unlock, err = store.LockTrack(t.Context(), "lib", "track")
+		}
+		require.NoError(t, err)
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+		_, err = store.LockTrack(ctx, "lib", "track")
+		cancel()
+		unlock()
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		unlock, err = store.LockLibrary(t.Context(), "lib")
+		require.NoError(t, err)
+		unlock()
+	}
+}
+
+func TestSaveUserRollsBackRegistrationWhenRenameFails(t *testing.T) {
+	store := NewStore(t.TempDir())
+	target := filepath.Join(store.Dir(), "lib", "track_p3.lyrics")
+	require.NoError(t, os.MkdirAll(target, 0755))
+	registered := false
+	err := store.SaveUser(t.Context(), "lib", "track", "lyrics", "txt", UserPublication{
+		Register: func() error { registered = true; return nil },
+		Rollback: func() error { registered = false; return nil },
+	})
+	require.Error(t, err)
+	assert.False(t, registered)
+}
+
+func TestTrackDeletionWaitsForLyricsPublication(t *testing.T) {
+	store := NewStore(t.TempDir())
+	otherInstance := NewStore(store.Dir())
+	registering := make(chan struct{})
+	proceed := make(chan struct{})
+	saved := make(chan error, 1)
+	go func() {
+		saved <- store.SaveUser(t.Context(), "lib", "track", "user lyrics", "txt", UserPublication{Register: func() error {
+			close(registering)
+			<-proceed
+			return nil
+		}})
+	}()
+	defer func() {
+		select {
+		case <-proceed:
+		default:
+			close(proceed)
+		}
+	}()
+	<-registering
+	deleted := make(chan error, 1)
+	go func() {
+		unlock, err := otherInstance.LockTrack(t.Context(), "lib", "track")
+		if err != nil {
+			deleted <- err
+			return
+		}
+		defer unlock()
+		deleted <- otherInstance.DeleteAll("lib", "track")
+	}()
+	// Other tracks can still save while this registration waits.
+	require.NoError(t, store.Save(t.Context(), "lib", "other", PriorityNetwork, "other lyrics"))
+	close(proceed)
+	require.NoError(t, <-saved)
+	require.NoError(t, <-deleted)
+	_, _, err := store.ReadSlot("lib", "track", PriorityUser)
+	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestCleanStaleLyricsTempsKeepsRecentFiles(t *testing.T) {
+	store := NewStore(t.TempDir())
+	dir := filepath.Join(store.Dir(), "lib")
+	require.NoError(t, os.MkdirAll(dir, 0755))
+	old := filepath.Join(dir, ".lyrics-abandoned")
+	recent := filepath.Join(dir, ".lyrics-recent")
+	for _, path := range []string{old, recent} {
+		require.NoError(t, os.WriteFile(path, nil, 0600))
+	}
+	now := time.Now()
+	require.NoError(t, os.Chtimes(old, now.Add(-48*time.Hour), now.Add(-48*time.Hour)))
+	require.NoError(t, store.CleanStaleTemps("lib", now.Add(-24*time.Hour)))
+	assert.NoFileExists(t, old)
+	assert.FileExists(t, recent)
 }

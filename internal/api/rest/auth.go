@@ -3,7 +3,9 @@ package rest
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/sonicore/server/internal/api/middleware"
@@ -122,7 +124,7 @@ func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	h.writeAuthResponse(w, r, http.StatusCreated, user)
+	h.writeAuthResponse(w, r, http.StatusCreated, *user, 1, "")
 }
 
 func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
@@ -148,7 +150,12 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	h.writeAuthResponse(w, r, http.StatusOK, user)
+	current, version, err := h.userRepo.FindAuthUser(r.Context(), user.ID)
+	if err != nil {
+		writeCodedError(w, http.StatusServiceUnavailable, domain.ErrInternal)
+		return
+	}
+	h.writeAuthResponse(w, r, http.StatusOK, current, version, "")
 }
 
 func (h *AuthHandler) Refresh(w http.ResponseWriter, r *http.Request) {
@@ -165,26 +172,49 @@ func (h *AuthHandler) Refresh(w http.ResponseWriter, r *http.Request) {
 
 	userID, err := h.tokenStore.Validate(r.Context(), req.RefreshToken)
 	if err != nil {
-		writeCodedError(w, http.StatusUnauthorized, domain.ErrAuthInvalidRefresh)
+		if errors.Is(err, cache.ErrRefreshTokenInvalid) {
+			writeCodedError(w, http.StatusUnauthorized, domain.ErrAuthInvalidRefresh)
+		} else {
+			writeCodedError(w, http.StatusServiceUnavailable, domain.ErrInternal)
+		}
 		return
 	}
 
-	if err := h.tokenStore.Revoke(r.Context(), req.RefreshToken); err != nil {
-		writeCodedError(w, http.StatusInternalServerError, domain.ErrAuthRevokeTokens)
-		return
-	}
-
-	user, err := h.userRepo.FindByID(r.Context(), userID)
+	user, version, err := h.userRepo.FindAuthUser(r.Context(), userID)
 	if err != nil {
-		writeCodedError(w, http.StatusUnauthorized, domain.ErrAuthUserNotFound)
+		if errors.Is(err, sql.ErrNoRows) {
+			writeCodedError(w, http.StatusUnauthorized, domain.ErrAuthUserNotFound)
+		} else {
+			writeCodedError(w, http.StatusServiceUnavailable, domain.ErrInternal)
+		}
 		return
 	}
 
-	h.writeAuthResponse(w, r, http.StatusOK, user)
+	h.writeAuthResponse(w, r, http.StatusOK, user, version, req.RefreshToken)
 }
 
 func (h *AuthHandler) Logout(w http.ResponseWriter, r *http.Request) {
 	userID := middleware.GetUserID(r.Context())
+	if userID == "" {
+		var req refreshRequest
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err == nil && req.RefreshToken != "" {
+			if err := h.tokenStore.RevokeAllForToken(r.Context(), req.RefreshToken); err != nil {
+				writeCodedError(w, http.StatusInternalServerError, domain.ErrAuthRevokeTokens)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]string{"status": "logged out"})
+			return
+		}
+		if token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok {
+			claims, err := h.jwtService.ValidateAccess(r.Context(), token, h.userRepo.AuthState)
+			if err == nil {
+				userID = claims.UserID
+			} else if !errors.Is(err, auth.ErrInvalidAccessToken) {
+				writeCodedError(w, http.StatusServiceUnavailable, domain.ErrInternal)
+				return
+			}
+		}
+	}
 	if userID == "" {
 		writeCodedError(w, http.StatusUnauthorized, domain.ErrUnauthorized)
 		return
@@ -198,8 +228,8 @@ func (h *AuthHandler) Logout(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "logged out"})
 }
 
-func (h *AuthHandler) writeAuthResponse(w http.ResponseWriter, r *http.Request, status int, user *domain.User) {
-	accessToken, err := h.jwtService.Generate(user.ID, user.Username, user.Role)
+func (h *AuthHandler) writeAuthResponse(w http.ResponseWriter, r *http.Request, status int, user domain.User, version int64, previousRefresh string) {
+	accessToken, err := h.jwtService.Generate(user.ID, user.Username, user.Role, version)
 	if err != nil {
 		writeCodedError(w, http.StatusInternalServerError, domain.ErrAuthGenerateToken)
 		return
@@ -208,14 +238,22 @@ func (h *AuthHandler) writeAuthResponse(w http.ResponseWriter, r *http.Request, 
 	raw := h.tokenStore.Generate()
 	ctx := r.Context()
 
-	if err := h.tokenStore.Store(ctx, user.ID, raw, h.refreshExp); err != nil {
-		writeCodedError(w, http.StatusInternalServerError, domain.ErrAuthStoreToken)
-		return
-	}
-
 	sessToken, err := h.sessionStore.Generate(ctx, user.ID, r.UserAgent())
 	if err != nil {
 		writeCodedError(w, http.StatusInternalServerError, domain.ErrAuthGenerateSession)
+		return
+	}
+	if previousRefresh == "" {
+		err = h.tokenStore.Store(ctx, user.ID, raw, h.refreshExp)
+	} else {
+		err = h.tokenStore.Rotate(ctx, user.ID, previousRefresh, raw, h.refreshExp)
+	}
+	if errors.Is(err, cache.ErrRefreshTokenInvalid) {
+		writeCodedError(w, http.StatusUnauthorized, domain.ErrAuthInvalidRefresh)
+		return
+	}
+	if err != nil {
+		writeCodedError(w, http.StatusInternalServerError, domain.ErrAuthStoreToken)
 		return
 	}
 

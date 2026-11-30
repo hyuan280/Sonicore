@@ -39,7 +39,7 @@ func TestJWTGenerateValidateRoundTrip(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			token, err := svc.Generate(tt.userID, tt.username, tt.role)
+			token, err := svc.Generate(tt.userID, tt.username, tt.role, 1)
 			require.NoError(t, err)
 			assert.NotEmpty(t, token)
 
@@ -65,7 +65,7 @@ func TestJWTExpiration(t *testing.T) {
 func TestJWTInvalidSignature(t *testing.T) {
 	svc := NewJWTService("test-secret", "1h")
 
-	token, err := svc.Generate("u-001", "alice", domain.RoleAdmin)
+	token, err := svc.Generate("u-001", "alice", domain.RoleAdmin, 1)
 	require.NoError(t, err)
 
 	tampered := token[:len(token)-4] + "AAAA"
@@ -78,7 +78,7 @@ func TestJWTDifferentSecret(t *testing.T) {
 	issuer := NewJWTService("secret-a", "1h")
 	verifier := NewJWTService("secret-b", "1h")
 
-	token, err := issuer.Generate("u-001", "alice", domain.RoleAdmin)
+	token, err := issuer.Generate("u-001", "alice", domain.RoleAdmin, 1)
 	require.NoError(t, err)
 
 	_, err = verifier.Validate(token)
@@ -88,7 +88,7 @@ func TestJWTDifferentSecret(t *testing.T) {
 func TestJWTMalformedFormat(t *testing.T) {
 	svc := NewJWTService("test-secret", "1h")
 
-	valid, err := svc.Generate("u-001", "alice", domain.RoleAdmin)
+	valid, err := svc.Generate("u-001", "alice", domain.RoleAdmin, 1)
 	require.NoError(t, err)
 
 	tests := []struct {

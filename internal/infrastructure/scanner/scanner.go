@@ -196,7 +196,8 @@ func (e *Engine) ScanLibrary(ctx context.Context, lib *domain.Library, opts Scan
 		// record already looks complete (the user source resolves by
 		// (owner, hash), which only runs inside the identify block). The
 		// lookup is short-circuited whenever the block already triggers.
-		if e.registry != nil && (opts.Mode == "overwrite" || !e.metaComplete(ctx, existing) || coverMissing || e.hasUserCache(ctx, lib.OwnerID, fileHash)) {
+		storedLyricsMissing := existing != nil && existing.LyricsMask != 0 && !e.hasStoredLyrics(lib.ID, existing)
+		if e.registry != nil && (opts.Mode == "overwrite" || storedLyricsMissing || !e.metaComplete(ctx, existing) || coverMissing || e.hasUserCache(ctx, lib.OwnerID, fileHash)) {
 			// The user metadata cache (userSource, priority 0) resolves by
 			// (owner, file hash); the field-completion chain then fills
 			// cover/lyrics from platform sources without touching the user's
@@ -347,13 +348,23 @@ func (e *Engine) ScanLibrary(ctx context.Context, lib *domain.Library, opts Scan
 					changed = true
 				}
 			}
+			if meta.Lyrics != "" && !e.hasStoredSlot(lib.ID, existing, lyrics.PriorityEmbedded) {
+				if err := e.lyricsStore.Save(ctx, lib.ID, existing.ID, lyrics.PriorityEmbedded, meta.Lyrics); err != nil {
+					logger.Info("[scan] restore embedded lyrics for %s: %v", existing.ID, err)
+				} else {
+					existing.LyricsMask |= lyrics.PriorityBit(lyrics.PriorityEmbedded)
+					changed = true
+				}
+			}
 
 			if e.applyNetworkLyrics(ctx, lib.ID, existing, enrichment) {
 				changed = true
 			}
 
 			if changed {
-				e.trackRepo.Update(ctx, existing)
+				if err := e.trackRepo.Update(ctx, existing); err != nil {
+					stats.Errors = append(stats.Errors, fmt.Sprintf("update error %s: %v", path, err))
+				}
 			}
 			// The track is persisted; align to any existing (source,
 			// external id) group so re-scans keep the primary source
@@ -694,12 +705,22 @@ func (e *Engine) ScanLibrary(ctx context.Context, lib *domain.Library, opts Scan
 				stats.Errors = append(stats.Errors, fmt.Sprintf("cover cleanup error %s: %v (track row kept)", trackID, err))
 				continue
 			}
-			// Lyrics are plain files (no DB rows), so cleanup is best-effort
-			// and never blocks the track deletion.
-			if err := e.lyricsStore.DeleteAll(lib.ID, trackID); err != nil {
-				logger.Error("[scan] lyrics cleanup error for %s: %v", trackID, err)
-			}
-			if err := e.trackRepo.DeleteByID(ctx, trackID); err != nil {
+			if err := func() error {
+				unlock, err := e.lyricsStore.LockTrack(ctx, lib.ID, trackID)
+				if err != nil {
+					return err
+				}
+				defer unlock()
+				deleteCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				defer cancel()
+				if err := e.trackRepo.DeleteByID(deleteCtx, trackID); err != nil {
+					return err
+				}
+				if err := e.lyricsStore.DeleteAll(lib.ID, trackID); err != nil {
+					logger.Error("[scan] lyrics cleanup error for %s: %v", trackID, err)
+				}
+				return nil
+			}(); err != nil {
 				stats.Errors = append(stats.Errors, fmt.Sprintf("delete error %s: %v", trackID, err))
 				continue
 			}
@@ -799,6 +820,10 @@ func (e *Engine) ScanLibrary(ctx context.Context, lib *domain.Library, opts Scan
 	// this maintenance work.
 	if err := ctx.Err(); err != nil {
 		return stats, err
+	}
+	// This library's writes are finished even for incremental scans.
+	if err := e.lyricsStore.CleanStaleTemps(lib.ID, time.Now().Add(-24*time.Hour)); err != nil {
+		logger.Info("[scan] remove stale lyrics temp files: %v", err)
 	}
 	if opts.Mode == "overwrite" {
 		if err := e.covers.SweepOrphanCovers(ctx); err != nil {

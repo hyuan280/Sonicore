@@ -8,7 +8,16 @@ import {
   performerNames,
   parseLRC,
   findCurrentLine,
+  getLyricsDisplaySlots,
 } from "./utils";
+
+it("previews the first lyric without highlighting it, then alternates active slots", () => {
+  const [first, second, third] = parseLRC("[00:23.020]first\n[00:25.00]second\n[00:30.00]third");
+  const lines = [first, second, third];
+  expect(getLyricsDisplaySlots(lines, -1)).toEqual({ left: first, right: undefined, active: null });
+  expect(getLyricsDisplaySlots(lines, 0)).toEqual({ left: first, right: second, active: "left" });
+  expect(getLyricsDisplaySlots(lines, 1)).toEqual({ left: third, right: second, active: "right" });
+});
 
 describe("cn", () => {
   it("merges class names", () => {

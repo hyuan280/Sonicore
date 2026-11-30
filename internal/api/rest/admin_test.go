@@ -132,8 +132,8 @@ func TestAdminUpdateUserRoleSuccess(t *testing.T) {
 	mock.ExpectQuery(`SELECT id, username, email, password_hash, role, avatar_format, created_at, updated_at FROM users WHERE id = \$1`).
 		WithArgs("u-2").
 		WillReturnRows(adminUserRow("u-2", "bob", "user"))
-	mock.ExpectExec(regexp.QuoteMeta(`UPDATE users SET username=$2, email=$3, password_hash=$4, role=$5, updated_at=$6 WHERE id=$1`)).
-		WithArgs("u-2", "bob", "bob@example.com", "h", "admin", sqlmock.AnyArg()).
+	mock.ExpectExec(regexp.QuoteMeta(`UPDATE users SET role=$2, auth_version=auth_version+1, updated_at=NOW() WHERE id=$1 AND role IS DISTINCT FROM $2`)).
+		WithArgs("u-2", "admin").
 		WillReturnResult(sqlmock.NewResult(0, 1))
 
 	req := mux.SetURLVars(httptest.NewRequest(http.MethodPut, "/api/admin/users/u-2/role",

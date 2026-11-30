@@ -77,6 +77,35 @@ func (r *LibraryRepo) FindByUserID(ctx context.Context, userID string) ([]domain
 		 JOIN library_members lm ON lm.library_id = l.id
 		 WHERE lm.user_id = $1
 		 ORDER BY l.name`, userID)
+	return collectLibraries(rows, err)
+}
+
+func (r *LibraryRepo) FindAll(ctx context.Context) ([]domain.Library, error) {
+	rows, err := r.db.QueryContext(ctx,
+		`SELECT id, name, path, owner_id, metadata_storage_mode, scan_interval,
+		 last_scanned_at, last_scan_errors, track_count, duration, created_at, updated_at
+		 FROM libraries ORDER BY name, id`)
+	return collectLibraries(rows, err)
+}
+
+func (r *LibraryRepo) MemberRoles(ctx context.Context, userID string) (map[string]string, error) {
+	rows, err := r.db.QueryContext(ctx, `SELECT library_id, role FROM library_members WHERE user_id=$1`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	roles := make(map[string]string)
+	for rows.Next() {
+		var id, role string
+		if err := rows.Scan(&id, &role); err != nil {
+			return nil, err
+		}
+		roles[id] = role
+	}
+	return roles, rows.Err()
+}
+
+func collectLibraries(rows *sql.Rows, err error) ([]domain.Library, error) {
 	if err != nil {
 		return nil, err
 	}

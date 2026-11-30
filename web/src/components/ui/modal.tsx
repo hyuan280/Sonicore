@@ -50,9 +50,27 @@ export function Modal({
     const focusables = () =>
       Array.from(
         dialog?.querySelectorAll<HTMLElement>(
-          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+          "button, [href], input, select, textarea, summary, [tabindex]",
         ) || [],
-      );
+      ).filter((el) => {
+        if (el.matches(':disabled, input[type="hidden"]')) return false;
+        if (el.hasAttribute("tabindex") && el.tabIndex < 0) return false;
+        for (
+          let node: HTMLElement | null = el;
+          node && node !== dialog;
+          node = node.parentElement
+        ) {
+          if (node.matches("[hidden], [inert]") || getComputedStyle(node).display === "none")
+            return false;
+          const parent: HTMLElement | null = node.parentElement;
+          if (
+            parent?.matches("details:not([open])") &&
+            parent.querySelector(":scope > summary") !== node
+          )
+            return false;
+        }
+        return getComputedStyle(el).visibility !== "hidden";
+      });
     focusables()[0]?.focus();
 
     const onKey = (e: KeyboardEvent) => {

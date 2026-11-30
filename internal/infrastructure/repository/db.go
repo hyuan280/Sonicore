@@ -40,6 +40,7 @@ func RunMigrations(db *sql.DB) error {
 		created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 		updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
 	);
+	ALTER TABLE users ADD COLUMN IF NOT EXISTS auth_version BIGINT NOT NULL DEFAULT 1;
 	CREATE TABLE IF NOT EXISTS libraries (
 		id         VARCHAR(26) PRIMARY KEY,
 		name       VARCHAR(128) NOT NULL,

@@ -41,6 +41,8 @@ const initialState = {
   lyrics: "",
   lyricsFormat: "",
   lyricsOffset: 0,
+  lyricsOffsetReady: false,
+  lyricsOffsetError: false,
 };
 
 function isPermutation(order: number[], length: number): boolean {
@@ -53,7 +55,7 @@ describe("player store", () => {
   beforeEach(() => {
     usePlayer.setState(initialState);
     localStorage.clear();
-    vi.clearAllMocks();
+    vi.resetAllMocks();
     mockedUser.updateSettings.mockResolvedValue(null);
     mockedUser.saveQueue.mockResolvedValue(null);
     mockedData.lyrics.mockResolvedValue({ lyrics: "", format: "lrc", lyrics_offset: 0 });
@@ -375,6 +377,43 @@ describe("player store", () => {
       expect(s.playEpoch).toBe(3);
     });
 
+    it("clears old lyrics and loads the replacement while ignoring a late old response", async () => {
+      let completeOld!: (value: object) => void;
+      mockedData.lyrics.mockImplementationOnce(
+        () => new Promise((resolve) => (completeOld = resolve)),
+      );
+      mockedData.lyrics.mockResolvedValueOnce({
+        lyrics: "next",
+        format: "txt",
+        lyrics_offset: 0.2,
+      });
+      usePlayer.setState({
+        track: track("b"),
+        queue: [track("a"), track("b")],
+        queueIdx: 1,
+        lyrics: "old",
+        lyricsFormat: "lrc",
+        lyricsOffset: 0.5,
+      });
+      const oldRequest = usePlayer.getState().fetchLyrics("b");
+      usePlayer.getState().removeFromQueue(1);
+
+      expect(usePlayer.getState()).toMatchObject({
+        queueIdx: 0,
+        lyrics: "",
+        lyricsFormat: "",
+        lyricsOffset: 0,
+      });
+      expect(mockedData.lyrics).toHaveBeenLastCalledWith("a");
+      completeOld({ lyrics: "stale", lyrics_offset: 2 });
+      await oldRequest;
+      expect(usePlayer.getState()).toMatchObject({
+        lyrics: "next",
+        lyricsFormat: "txt",
+        lyricsOffset: 0.2,
+      });
+    });
+
     it("resets state when removing the last track", () => {
       usePlayer.getState().setQueue([track("a")]);
       usePlayer.getState().removeFromQueue(0);
@@ -403,6 +442,21 @@ describe("player store", () => {
       usePlayer.getState().removeFromQueue(0);
       expect(usePlayer.getState().shuffleOrder).toEqual([0, 1]);
     });
+
+    it("aligns the shuffle cursor after removing the current track", () => {
+      usePlayer.setState({
+        mode: "shuffle",
+        shuffleOrder: [2, 0, 1],
+        shuffleIdx: 0,
+        queue: [track("a"), track("b"), track("c")],
+        queueIdx: 2,
+        track: track("c"),
+      });
+      usePlayer.getState().removeFromQueue(2);
+      expect(usePlayer.getState()).toMatchObject({ track: { id: "b" }, shuffleIdx: 1 });
+      usePlayer.getState().next();
+      expect(usePlayer.getState().track?.id).toBe("a");
+    });
   });
 
   describe("clearQueue", () => {
@@ -420,6 +474,7 @@ describe("player store", () => {
 
   describe("lyrics", () => {
     it("fetchLyrics stores result", async () => {
+      usePlayer.setState({ track: track("a") });
       mockedData.lyrics.mockResolvedValue({
         lyrics: "[00:00.00]hi",
         format: "lrc",
@@ -434,14 +489,58 @@ describe("player store", () => {
 
     it("fetchLyrics clears state on failure", async () => {
       mockedData.lyrics.mockRejectedValue(new Error("boom"));
-      usePlayer.setState({ lyrics: "old", lyricsFormat: "lrc" });
+      usePlayer.setState({ track: track("a"), lyrics: "old", lyricsFormat: "lrc" });
       await usePlayer.getState().fetchLyrics("a");
       expect(usePlayer.getState().lyrics).toBe("");
       expect(usePlayer.getState().lyricsFormat).toBe("");
     });
 
+    it("preserves lyrics on a failed refresh and allows retrying", async () => {
+      mockedData.lyrics.mockRejectedValueOnce(new Error("offline"));
+      mockedData.lyrics.mockResolvedValueOnce({ lyrics: "new", format: "lrc", lyrics_offset: 1 });
+      usePlayer.setState({
+        track: track("a"),
+        lyrics: "old",
+        lyricsFormat: "txt",
+        lyricsOffset: 0.5,
+      });
+      await expect(usePlayer.getState().fetchLyrics("a", "refresh")).resolves.toBe("failed");
+      expect(usePlayer.getState()).toMatchObject({
+        lyrics: "old",
+        lyricsFormat: "txt",
+        lyricsOffset: 0.5,
+      });
+      await expect(usePlayer.getState().fetchLyrics("a", "refresh")).resolves.toBe("applied");
+      expect(usePlayer.getState()).toMatchObject({
+        lyrics: "new",
+        lyricsFormat: "lrc",
+        lyricsOffset: 1,
+      });
+    });
+
+    it("applies refreshed lyrics without undoing a newer offset edit", async () => {
+      usePlayer.setState({ track: track("a") });
+      mockedData.lyrics.mockResolvedValueOnce({ lyrics_offset: 0.5 });
+      await usePlayer.getState().fetchLyrics("a");
+      let completeRefresh!: (value: object) => void;
+      mockedData.lyrics.mockImplementationOnce(
+        () => new Promise((resolve) => (completeRefresh = resolve)),
+      );
+      const refresh = usePlayer.getState().fetchLyrics("a", "refresh");
+      await usePlayer.getState().adjustLyricsOffset(0.3);
+      completeRefresh({ lyrics: "new", format: "lrc", lyrics_offset: 0.5 });
+      await refresh;
+      expect(usePlayer.getState()).toMatchObject({
+        lyrics: "new",
+        lyricsFormat: "lrc",
+        lyricsOffset: 0.8,
+      });
+    });
+
     it("adjustLyricsOffset rounds to one decimal and persists", async () => {
-      usePlayer.setState({ track: track("a"), lyricsOffset: 0.5 });
+      usePlayer.setState({ track: track("a") });
+      mockedData.lyrics.mockResolvedValueOnce({ lyrics_offset: 0.5 });
+      await usePlayer.getState().fetchLyrics("a");
       await usePlayer.getState().adjustLyricsOffset(0.3);
       expect(usePlayer.getState().lyricsOffset).toBe(0.8);
       expect(mockedData.updateLyricsOffset).toHaveBeenCalledWith("a", 0.8);
@@ -454,8 +553,93 @@ describe("player store", () => {
 
     it("adjustLyricsOffset rolls back on server failure", async () => {
       mockedData.updateLyricsOffset.mockRejectedValue(new Error("net"));
-      usePlayer.setState({ track: track("a"), lyricsOffset: 0.5 });
+      mockedData.lyrics.mockResolvedValue({ lyrics_offset: 0.5 });
+      usePlayer.setState({ track: track("a") });
+      await usePlayer.getState().fetchLyrics("a");
       await usePlayer.getState().adjustLyricsOffset(0.3);
+      expect(usePlayer.getState().lyricsOffset).toBe(0.5);
+      expect(usePlayer.getState().lyricsOffsetError).toBe(true);
+    });
+
+    it("skips lyrics loading without an active track", async () => {
+      await expect(usePlayer.getState().fetchLyrics("a")).resolves.toBe("skipped");
+      expect(mockedData.lyrics).not.toHaveBeenCalled();
+    });
+
+    it("applies the initial load after a newer refresh fails", async () => {
+      let completeLoad!: (value: object) => void;
+      mockedData.lyrics.mockImplementationOnce(
+        () => new Promise((resolve) => (completeLoad = resolve)),
+      );
+      mockedData.lyrics.mockRejectedValueOnce(new Error("offline"));
+      usePlayer.setState({ track: track("a") });
+      const load = usePlayer.getState().fetchLyrics("a");
+      await expect(usePlayer.getState().fetchLyrics("a", "refresh")).resolves.toBe("failed");
+      completeLoad({ lyrics: "initial", lyrics_offset: 0.5 });
+      await expect(load).resolves.toBe("applied");
+      expect(usePlayer.getState().lyrics).toBe("initial");
+    });
+
+    it("ignores an older refresh after a newer refresh fails", async () => {
+      let completeRefresh!: (value: object) => void;
+      mockedData.lyrics.mockImplementationOnce(
+        () => new Promise((resolve) => (completeRefresh = resolve)),
+      );
+      mockedData.lyrics.mockRejectedValueOnce(new Error("offline"));
+      usePlayer.setState({ track: track("a"), lyrics: "existing" });
+      const older = usePlayer.getState().fetchLyrics("a", "refresh");
+      await expect(usePlayer.getState().fetchLyrics("a", "refresh")).resolves.toBe("failed");
+      completeRefresh({ lyrics: "stale" });
+      await expect(older).resolves.toBe("skipped");
+      expect(usePlayer.getState().lyrics).toBe("existing");
+    });
+
+    it("keeps applied lyrics when a later same-track load fails", async () => {
+      usePlayer.setState({ track: track("a") });
+      mockedData.lyrics.mockResolvedValueOnce({ lyrics: "updated", lyrics_offset: 0.5 });
+      await usePlayer.getState().fetchLyrics("a", "refresh");
+      mockedData.lyrics.mockRejectedValueOnce(new Error("offline"));
+      usePlayer.getState().play(track("a"));
+      await Promise.resolve();
+      expect(usePlayer.getState().lyrics).toBe("updated");
+    });
+
+    it("does not submit an offset adjustment before the first load", async () => {
+      let completeLoad!: (value: object) => void;
+      mockedData.lyrics.mockImplementationOnce(
+        () => new Promise((resolve) => (completeLoad = resolve)),
+      );
+      usePlayer.setState({ track: track("a") });
+      const load = usePlayer.getState().fetchLyrics("a");
+      await usePlayer.getState().adjustLyricsOffset(0.1);
+      expect(mockedData.updateLyricsOffset).not.toHaveBeenCalled();
+      completeLoad({ lyrics: "initial", lyrics_offset: 0.5 });
+      await expect(load).resolves.toBe("applied");
+      expect(usePlayer.getState().lyricsOffset).toBe(0.5);
+    });
+
+    it("serializes offset writes, restores pending edits when switching back and rolls back both failures", async () => {
+      let failFirst!: (error: Error) => void;
+      mockedData.lyrics.mockResolvedValue({ lyrics_offset: 0.5 });
+      mockedData.updateLyricsOffset.mockImplementationOnce(
+        () => new Promise((_, reject) => (failFirst = reject)),
+      );
+      mockedData.updateLyricsOffset.mockRejectedValueOnce(new Error("offline"));
+      usePlayer.setState({ track: track("a") });
+      await usePlayer.getState().fetchLyrics("a");
+      const writing = usePlayer.getState().adjustLyricsOffset(0.1);
+      await usePlayer.getState().adjustLyricsOffset(0.1);
+      expect(mockedData.updateLyricsOffset.mock.calls).toEqual([["a", 0.6]]);
+      usePlayer.setState({ track: track("b"), lyricsOffset: 0 });
+      usePlayer.setState({ track: track("a"), lyricsOffset: 0 });
+      await usePlayer.getState().fetchLyrics("a");
+      expect(usePlayer.getState().lyricsOffset).toBe(0.7);
+      failFirst(new Error("offline"));
+      await writing;
+      expect(mockedData.updateLyricsOffset.mock.calls).toEqual([
+        ["a", 0.6],
+        ["a", 0.7],
+      ]);
       expect(usePlayer.getState().lyricsOffset).toBe(0.5);
     });
   });

@@ -2,7 +2,7 @@ import { useRef, useEffect, useMemo, useCallback, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { usePlayer } from "../stores/player";
 import { X, Settings, ChevronLeft, ChevronRight } from "lucide-react";
-import { parseLRC, findCurrentLine } from "../lib/utils";
+import { parseLRC, findCurrentLine, getLyricsDisplaySlots } from "../lib/utils";
 import {
   type LyricsSettings,
   loadLyricsSettings,
@@ -47,7 +47,16 @@ type ResizeDir = "e";
 
 export default function LyricsPanel({ onClose }: Props) {
   const { t } = useTranslation();
-  const { lyrics, lyricsFormat, position, track, lyricsOffset, adjustLyricsOffset } = usePlayer();
+  const {
+    lyrics,
+    lyricsFormat,
+    position,
+    track,
+    lyricsOffset,
+    lyricsOffsetReady,
+    lyricsOffsetError,
+    adjustLyricsOffset,
+  } = usePlayer();
   const [settings, setSettings] = useState<LyricsSettings>(loadLyricsSettings);
   const [showSettings, setShowSettings] = useState(false);
   const [pos, setPos] = useState(loadPos);
@@ -84,12 +93,8 @@ export default function LyricsPanel({ onClose }: Props) {
 
   // Two fixed slots (left/right). The current line sits on the left when its
   // index is even, on the right when odd — so the highlighted line alternates
-  // sides, and the other slot always previews the next line.
-  const current = currentIdx >= 0 ? lines[currentIdx] : null;
-  const next = currentIdx >= 0 && currentIdx + 1 < lines.length ? lines[currentIdx + 1] : null;
-  const currentOnLeft = currentIdx < 0 || currentIdx % 2 === 0;
-  const leftLine = currentOnLeft ? current : next;
-  const rightLine = currentOnLeft ? next : current;
+  // sides. Before the first timestamp, preview the first line without highlighting it.
+  const { left, right, active } = getLyricsDisplaySlots(lines, currentIdx);
 
   useEffect(() => {
     const handleKey = (e: KeyboardEvent) => {
@@ -197,6 +202,7 @@ export default function LyricsPanel({ onClose }: Props) {
         </button>
         <button
           onClick={() => adjustLyricsOffset(-0.1)}
+          disabled={!lyricsOffsetReady}
           className="p-1 rounded text-zinc-400 hover:text-white hover:bg-zinc-800/80 cursor-pointer"
           title="Delay -0.1s"
           aria-label="Delay lyrics by 0.1s"
@@ -209,6 +215,7 @@ export default function LyricsPanel({ onClose }: Props) {
         </span>
         <button
           onClick={() => adjustLyricsOffset(0.1)}
+          disabled={!lyricsOffsetReady}
           className="p-1 rounded text-zinc-400 hover:text-white hover:bg-zinc-800/80 cursor-pointer"
           title="Ahead +0.1s"
           aria-label="Advance lyrics by 0.1s"
@@ -231,6 +238,11 @@ export default function LyricsPanel({ onClose }: Props) {
         </button>
       </div>
 
+      {lyricsOffsetError && (
+        <p role="alert" className="pt-5 text-xs text-red-400">
+          {t("player.lyricsOffsetSaveFailed")}
+        </p>
+      )}
       {showSettings && (
         <div
           className="absolute right-2 top-9 w-56 bg-zinc-800 border border-zinc-700 rounded-xl shadow-xl p-4 space-y-3 z-30"
@@ -277,27 +289,27 @@ export default function LyricsPanel({ onClose }: Props) {
               style={{
                 fontSize: settings.fontSize,
                 textAlign: "left",
-                color: currentOnLeft ? settings.activeColor : DIM_COLOR,
-                fontWeight: currentOnLeft ? 600 : 400,
+                color: active === "left" ? settings.activeColor : DIM_COLOR,
+                fontWeight: active === "left" ? 600 : 400,
               }}
             >
-              {leftLine ? leftLine.text : "\u00A0"}
+              {left?.text ?? "\u00A0"}
             </div>
             <div
               className="leading-tight break-words"
               style={{
                 fontSize: settings.fontSize,
                 textAlign: "right",
-                color: currentOnLeft ? DIM_COLOR : settings.activeColor,
-                fontWeight: currentOnLeft ? 400 : 600,
+                color: active === "right" ? settings.activeColor : DIM_COLOR,
+                fontWeight: active === "right" ? 600 : 400,
               }}
             >
-              {rightLine ? rightLine.text : "\u00A0"}
+              {right?.text ?? "\u00A0"}
             </div>
           </div>
         ) : lyrics ? (
           <div
-            className="leading-relaxed break-words pt-5 overflow-y-auto"
+            className="leading-relaxed whitespace-pre-wrap break-words pt-5 overflow-y-auto"
             style={{ fontSize: settings.fontSize, color: settings.activeColor, maxHeight: 320 }}
           >
             {lyrics}

@@ -34,6 +34,8 @@ import (
 )
 
 var errTokenNotSupported = errors.New("token auth not supported")
+var errAuthUnavailable = errors.New("authentication service unavailable")
+var errUserUpdateForbidden = errors.New("user update forbidden")
 
 type Handler struct {
 	db            *sql.DB
@@ -84,6 +86,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, errTokenNotSupported) {
 			code = 41
 			message = "Token authentication not supported for this user"
+		} else if errors.Is(err, errAuthUnavailable) {
+			code = 0
+			message = "Authentication service unavailable"
 		}
 		h.respond(w, r, "failed", map[string]interface{}{
 			"error": map[string]interface{}{
@@ -190,7 +195,16 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "createUser":
 		body = h.createUser(ctx, user, q)
 	case "updateUser":
-		body = h.updateUser(ctx, user, q)
+		if err := h.updateUser(ctx, user, q); err != nil {
+			code, message := 0, "Failed to update user"
+			if errors.Is(err, errUserUpdateForbidden) {
+				code, message = 50, "not authorized"
+			} else {
+				logger.Error("[subsonic] update user: %v", err)
+			}
+			h.respond(w, r, "failed", map[string]interface{}{"error": map[string]interface{}{"code": code, "message": message}})
+			return
+		}
 	case "deleteUser":
 		body = h.deleteUser(ctx, user, q)
 	case "changePassword":
@@ -245,10 +259,19 @@ func (h *Handler) authenticate(r *http.Request, q url.Values) (*domain.User, err
 	authHeader := r.Header.Get("Authorization")
 	if strings.HasPrefix(authHeader, "Bearer ") {
 		tokenStr := strings.TrimPrefix(authHeader, "Bearer ")
-		claims, err := h.jwt.Validate(tokenStr)
-		if err == nil {
-			return h.userRepo.FindByID(r.Context(), claims.UserID)
+		var user domain.User
+		_, err := h.jwt.ValidateAccess(r.Context(), tokenStr, func(ctx context.Context, id string) (domain.Role, int64, error) {
+			current, version, err := h.userRepo.FindAuthUser(ctx, id)
+			user = current
+			return user.Role, version, err
+		})
+		if err != nil {
+			if !errors.Is(err, auth.ErrInvalidAccessToken) {
+				return nil, fmt.Errorf("%w: %w", errAuthUnavailable, err)
+			}
+			return nil, err
 		}
+		return &user, nil
 	}
 
 	u := q.Get("u")
@@ -257,16 +280,21 @@ func (h *Handler) authenticate(r *http.Request, q url.Values) (*domain.User, err
 	s := q.Get("s")
 
 	if u == "" {
-		return nil, fmt.Errorf("missing username")
-	}
-
-	user, err := h.userRepo.FindByUsername(r.Context(), u)
-	if err != nil {
-		return nil, err
+		return nil, errors.New("missing username")
 	}
 
 	if t != "" && s != "" && p == "" {
 		return nil, errTokenNotSupported
+	}
+	if p == "" {
+		return nil, errors.New("missing password")
+	}
+	user, err := h.userRepo.FindByUsername(r.Context(), u)
+	if err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("%w: %w", errAuthUnavailable, err)
+		}
+		return nil, err
 	}
 
 	if strings.HasPrefix(p, "enc:") {
@@ -1069,31 +1097,30 @@ func (h *Handler) createUser(ctx context.Context, actor *domain.User, q url.Valu
 	return nil
 }
 
-func (h *Handler) updateUser(ctx context.Context, actor *domain.User, q url.Values) map[string]interface{} {
+func (h *Handler) updateUser(ctx context.Context, actor *domain.User, q url.Values) error {
 	if !isAdmin(actor) {
-		return nil
+		return errUserUpdateForbidden
 	}
 	username := q.Get("username")
 	target, err := h.userRepo.FindByUsername(ctx, username)
 	if err != nil {
-		return nil
+		return err
 	}
-	if target.Role == domain.RoleSuperAdmin {
-		return nil
+	if target.Role == domain.RoleSuperAdmin || (target.Role == domain.RoleAdmin && actor.Role != domain.RoleSuperAdmin) {
+		return errUserUpdateForbidden
 	}
-	if email := q.Get("email"); email != "" {
-		target.Email = email
-	}
+	var role domain.Role
 	if admin := q.Get("admin"); admin != "" {
+		role = domain.RoleUser
 		if admin == "true" {
-			target.Role = domain.RoleAdmin
-		} else {
-			target.Role = domain.RoleUser
+			role = domain.RoleAdmin
 		}
 	}
-	target.UpdatedAt = time.Now()
-	if err := h.userRepo.Update(ctx, target); err != nil {
-		return nil
+	if err := h.userRepo.UpdateProfileAndRole(ctx, target.ID, q.Get("email"), role, actor.Role); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return errUserUpdateForbidden
+		}
+		return err
 	}
 	return nil
 }

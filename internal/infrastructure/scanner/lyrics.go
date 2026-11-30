@@ -2,6 +2,7 @@ package scanner
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,14 +13,26 @@ import (
 	"github.com/sonicore/server/internal/infrastructure/metadata"
 )
 
-func (e *Engine) applyNetworkLyrics(ctx context.Context, libraryID string, track *domain.Track, enrichment *metadata.EnrichmentResult) bool {
-	if enrichment == nil || enrichment.Lyrics == "" {
+func (e *Engine) hasStoredLyrics(libraryID string, track *domain.Track) bool {
+	for _, priority := range []int{lyrics.PriorityUser, lyrics.PriorityNetwork, lyrics.PrioritySidecar, lyrics.PriorityEmbedded} {
+		if e.hasStoredSlot(libraryID, track, priority) {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) hasStoredSlot(libraryID string, track *domain.Track, priority int) bool {
+	if track.LyricsMask&lyrics.PriorityBit(priority) == 0 {
 		return false
 	}
-	lower := lyrics.PriorityBit(lyrics.PriorityEmbedded) |
-		lyrics.PriorityBit(lyrics.PrioritySidecar) |
-		lyrics.PriorityBit(lyrics.PriorityUser)
-	if track.LyricsMask&lyrics.PriorityBit(lyrics.PriorityNetwork) != 0 || track.LyricsMask&lower != 0 {
+	_, _, err := e.lyricsStore.ReadSlotBounded(libraryID, track.ID, priority, 1)
+	// Preserve temporarily unreadable files, but allow rebuilding a corrupt slot.
+	return !os.IsNotExist(err) && !errors.Is(err, lyrics.ErrCorruptSlot)
+}
+
+func (e *Engine) applyNetworkLyrics(ctx context.Context, libraryID string, track *domain.Track, enrichment *metadata.EnrichmentResult) bool {
+	if enrichment == nil || enrichment.Lyrics == "" || e.hasStoredLyrics(libraryID, track) {
 		return false
 	}
 	if err := e.lyricsStore.Save(ctx, libraryID, track.ID, lyrics.PriorityNetwork, enrichment.Lyrics); err != nil {
@@ -79,12 +92,12 @@ func (e *Engine) sweepOrphanLyrics(ctx context.Context, libraryID string) {
 	}
 
 	for _, f := range matches {
-		if !strings.HasSuffix(f, ".txt") && !strings.HasSuffix(f, ".lrc") {
+		if !strings.HasSuffix(f, ".txt") && !strings.HasSuffix(f, ".lrc") && !strings.HasSuffix(f, ".lyrics") {
 			continue
 		}
 		base := filepath.Base(f)
 		// Only files matching the store's own layout are candidates:
-		// "{trackID}_p{0-3}.{txt|lrc}". The "_p" must be the LAST one and
+		// "{trackID}_p{0-3}.{lyrics|txt|lrc}". The "_p" must be the LAST one and
 		// followed by a single priority digit, and the prefix must be a
 		// valid track id, so a hand-made file like "my_song_playlist.lrc"
 		// is never deleted.
