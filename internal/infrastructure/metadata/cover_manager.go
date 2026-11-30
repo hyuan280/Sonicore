@@ -56,7 +56,7 @@ type CoverManager struct {
 
 	// extractMu serializes re-extraction so concurrent cover requests for
 	// the same missing file cannot race on file writes and row replacement.
-	extractMu sync.Mutex
+	extractMu coverLock
 
 	// recentFails memoizes failed extractions (keyed by track/album id) so a
 	// broken track (e.g. its audio file was deleted) is not re-attempted by
@@ -66,6 +66,28 @@ type CoverManager struct {
 }
 
 const coverFailCooldown = 60 * time.Second
+
+type coverLock struct {
+	once sync.Once
+	gate chan struct{}
+}
+
+func (l *coverLock) LockContext(ctx context.Context) error {
+	l.once.Do(func() { l.gate = make(chan struct{}, 1) })
+	select {
+	case l.gate <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			l.Unlock()
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (l *coverLock) Lock()   { _ = l.LockContext(context.Background()) }
+func (l *coverLock) Unlock() { <-l.gate }
 
 // maxNetworkCoverBytes caps downloaded cover payloads (e.g. NetEase picUrl)
 // so a hostile or misconfigured upstream cannot exhaust memory.
@@ -166,22 +188,26 @@ func fetchImageWithClient(ctx context.Context, url string, client *http.Client) 
 		return nil, fmt.Errorf("cover read: %w", err)
 	}
 	if len(data) > maxNetworkCoverBytes {
-		return nil, fmt.Errorf("cover download: payload exceeds %d bytes", maxNetworkCoverBytes)
+		return nil, fmt.Errorf("cover download: %w", ErrCoverTooLarge)
 	}
 	// Check the canvas size from the header before a full decode so a tiny
 	// payload declaring a huge image cannot exhaust memory.
 	cfg, format, cerr := image.DecodeConfig(bytes.NewReader(data))
 	if cerr != nil {
-		return nil, fmt.Errorf("cover download: not a decodable image: %w", cerr)
+		return nil, fmt.Errorf("cover download: %w: not a decodable image: %v", ErrInvalidCover, cerr)
 	} else if cfg.Width > maxCoverDimension || cfg.Height > maxCoverDimension {
-		return nil, fmt.Errorf("cover download: image %dx%d exceeds %dpx limit", cfg.Width, cfg.Height, maxCoverDimension)
+		return nil, fmt.Errorf("cover download: %w: image %dx%d exceeds %dpx limit", ErrCoverTooLarge, cfg.Width, cfg.Height, maxCoverDimension)
 	}
 	// Full-decode validate only JPEG payloads: non-JPEG covers are re-encoded
 	// by ensureJPEG right after this, which full-decodes them anyway, so a
 	// second decode here would double the peak memory of large covers.
 	if format == "jpeg" {
+		if err := coverPixels.LockContext(ctx); err != nil {
+			return nil, err
+		}
+		defer coverPixels.Unlock()
 		if _, _, err := image.Decode(bytes.NewReader(data)); err != nil {
-			return nil, fmt.Errorf("cover download: not a decodable image: %w", err)
+			return nil, fmt.Errorf("cover download: %w: not a decodable image: %v", ErrInvalidCover, err)
 		}
 	}
 	return data, nil
@@ -240,9 +266,8 @@ func (m *CoverManager) clearFail(key string) {
 
 // TrackCoverComplete reports whether the track's cover is present. In
 // non-overwrite mode the DB pointer alone is authoritative; in overwrite
-// mode the stored original must also exist on disk. The original path is
-// derived from the fixed layout, avoiding an images-row lookup per track
-// during overwrite scans.
+// mode the stored automatic original must also exist on disk. A manually
+// selected cover is left alone even if its original is missing.
 func (m *CoverManager) TrackCoverComplete(ctx context.Context, track *domain.Track, overwrite bool) bool {
 	if track == nil || track.CoverImageID == nil {
 		return false
@@ -250,8 +275,14 @@ func (m *CoverManager) TrackCoverComplete(ctx context.Context, track *domain.Tra
 	if !overwrite {
 		return true
 	}
-	p := CoverPath(m.imagesDir, track.LibraryID, "track", track.ID, "jpg")
-	return CoverFileExists(p)
+	img, err := m.images.FindByID(ctx, *track.CoverImageID)
+	if err != nil {
+		return false
+	}
+	if isEditedTrackCover(img) {
+		return true
+	}
+	return CoverFileExists(img.Path)
 }
 
 // AlbumCoverComplete mirrors TrackCoverComplete for albums.
@@ -290,7 +321,7 @@ func (m *CoverManager) ExtractTrackCover(ctx context.Context, libraryID string, 
 	// if a previous request already restored every file (original and
 	// variants), nothing to do.
 	if !force && track.CoverImageID != nil {
-		if img, err := m.images.FindByID(ctx, *track.CoverImageID); err == nil && imageFilesIntact(img) {
+		if img, err := m.images.FindByID(ctx, *track.CoverImageID); err == nil && (isEditedTrackCover(img) || imageFilesIntact(img)) {
 			return nil
 		}
 	}
@@ -301,12 +332,12 @@ func (m *CoverManager) ExtractTrackCover(ctx context.Context, libraryID string, 
 		return err
 	}
 	// Originals are stored as JPEG regardless of the embedded format.
-	data, err = ensureJPEG(data)
+	data, err = encodeCoverJPEG(ctx, data)
 	if err != nil {
 		m.noteFail(track.ID)
 		return err
 	}
-	return m.importTrackCoverLocked(ctx, libraryID, track, album, data, "embedded")
+	return m.importTrackCoverLocked(ctx, libraryID, track, album, data, "embedded", false)
 }
 
 // EnsureTrackCover makes sure the track has a cover, following the unified
@@ -324,8 +355,31 @@ func (m *CoverManager) ExtractTrackCover(ctx context.Context, libraryID string, 
 // restores pass true (no recognition context available). Failures of either
 // stage are memoized for the cooldown window.
 func (m *CoverManager) EnsureTrackCover(ctx context.Context, libraryID string, track *domain.Track, album *domain.Album, force, searchPlatform bool) error {
+	return m.ensureTrackCover(ctx, libraryID, track, album, force, searchPlatform, false)
+}
+
+// EnsureNewTrackCover is for the scanner before the track row is inserted.
+func (m *CoverManager) EnsureNewTrackCover(ctx context.Context, libraryID string, track *domain.Track, album *domain.Album, searchPlatform bool) error {
+	return m.ensureTrackCover(ctx, libraryID, track, album, true, searchPlatform, true)
+}
+
+func (m *CoverManager) ensureTrackCover(ctx context.Context, libraryID string, track *domain.Track, album *domain.Album, force, searchPlatform, newTrack bool) error {
 	// ---- Embedded extraction runs under the lock (short critical section) ----
-	m.extractMu.Lock()
+	if err := m.extractMu.LockContext(ctx); err != nil {
+		return err
+	}
+	current, err := m.currentImportCover(ctx, track, newTrack)
+	if err != nil {
+		m.extractMu.Unlock()
+		return err
+	}
+	if current != nil && isEditedTrackCover(current) {
+		defer m.extractMu.Unlock()
+		if force && !CoverFileExists(current.Path) {
+			return nil
+		}
+		return restoreTrackCoverVariants(ctx, current)
+	}
 	if !force && m.recentFail(track.ID) {
 		m.extractMu.Unlock()
 		return fmt.Errorf("cover extraction recently failed for %s", track.ID)
@@ -333,18 +387,16 @@ func (m *CoverManager) EnsureTrackCover(ctx context.Context, libraryID string, t
 	// Concurrent requests for the same missing cover serialize on the lock;
 	// if a previous request already restored every file (original and
 	// variants), nothing to do.
-	if !force && track.CoverImageID != nil {
-		if img, err := m.images.FindByID(ctx, *track.CoverImageID); err == nil && imageFilesIntact(img) {
-			m.extractMu.Unlock()
-			return nil
-		}
+	if !force && current != nil && imageFilesIntact(current) {
+		m.extractMu.Unlock()
+		return nil
 	}
 
 	data, _, err := m.extractor.ExtractFromFile(ctx, track.FilePath)
 	if err == nil {
-		data, err = ensureJPEG(data)
+		data, err = encodeCoverJPEG(ctx, data)
 		if err == nil {
-			err = m.importTrackCoverLocked(ctx, libraryID, track, album, data, "embedded")
+			err = m.importTrackCoverLocked(ctx, libraryID, track, album, data, "embedded", newTrack)
 			if err == nil {
 				m.clearFail(track.ID)
 				m.extractMu.Unlock()
@@ -359,46 +411,11 @@ func (m *CoverManager) EnsureTrackCover(ctx context.Context, libraryID string, t
 	var platformErr error
 	var networkData []byte
 	if searchPlatform && m.newRegistry != nil && track.Title != "" {
-		q := port.MetadataQuery{Title: track.Title}
-		if album != nil && album.Title != "" {
-			q.Album = album.Title
-		}
-		candidates, rerr := m.newRegistry().SearchCandidates(ctx, q)
-		if rerr == nil {
-			// Bound how many downloads a slow/hung upstream can stall the
-			// whole scan: a single candidate download can take up to 30s, so
-			// at most the first few plausible hits are attempted.
-			attempts := 0
-			for _, c := range candidates {
-				// The cover URL is only trusted when the candidate clears
-				// the source's confidence threshold; otherwise unrelated
-				// search hits (e.g. any track carrying a picUrl) would
-				// attach a random image to an unidentified song.
-				if c.CoverArtURL == "" || c.Score < identifyThreshold {
-					continue
-				}
-				if attempts >= maxCoverCandidateAttempts {
-					break
-				}
-				attempts++
-				d, derr := fetchImage(ctx, c.CoverArtURL)
-				if derr != nil {
-					err = derr
-					continue
-				}
-				d, derr = ensureJPEG(d)
-				if derr != nil {
-					err = derr
-					continue
-				}
-				networkData = d
-				break
-			}
-		} else {
-			// Surface the platform failure so callers can distinguish a
-			// source outage from a genuinely coverless track.
-			platformErr = rerr
-			logger.Error("[cover] platform lookup error for %s: %v", track.ID, rerr)
+		networkData, platformErr = m.findNetworkCover(ctx, trackCoverQuery(track, album))
+		if errors.Is(platformErr, ErrNoCover) {
+			platformErr = nil
+		} else if platformErr != nil {
+			logger.Error("[cover] platform lookup error for %s: %v", track.ID, platformErr)
 		}
 	}
 
@@ -406,15 +423,22 @@ func (m *CoverManager) EnsureTrackCover(ctx context.Context, libraryID string, t
 	// cover while we were downloading. Query the CURRENT database state by
 	// owner: the caller's track pointer is a stale snapshot and cannot see a
 	// cover a concurrent request imported during the download window.
-	m.extractMu.Lock()
+	if err := m.extractMu.LockContext(ctx); err != nil {
+		return err
+	}
 	defer m.extractMu.Unlock()
-	if !force {
-		if img, err := m.images.FindByOwner(ctx, "track", track.ID); err == nil && imageFilesIntact(img) {
-			return nil
-		}
+	current, checkErr := m.currentImportCover(ctx, track, newTrack)
+	if checkErr != nil {
+		return checkErr
+	}
+	if current != nil && isEditedTrackCover(current) {
+		return nil
+	}
+	if !force && current != nil && imageFilesIntact(current) {
+		return nil
 	}
 	if networkData != nil {
-		if ierr := m.importTrackCoverLocked(ctx, libraryID, track, album, networkData, "network"); ierr == nil {
+		if ierr := m.importTrackCoverLocked(ctx, libraryID, track, album, networkData, "network", newTrack); ierr == nil {
 			m.clearFail(track.ID)
 			return nil
 		} else {
@@ -441,6 +465,82 @@ func (m *CoverManager) EnsureTrackCover(ctx context.Context, libraryID string, t
 	return err
 }
 
+func trackCoverQuery(track *domain.Track, album *domain.Album) port.MetadataQuery {
+	query := port.MetadataQuery{Title: track.Title}
+	for _, artist := range track.Artists {
+		if artist != nil && artist.Artist != nil && artist.Role == "performer" && artist.Artist.Name != "" {
+			query.Artist = artist.Artist.Name
+			break
+		}
+	}
+	if query.Artist == "" && track.Artist != nil {
+		query.Artist = track.Artist.Name
+	}
+	if query.Artist == domain.UnknownArtistName {
+		query.Artist = ""
+	}
+	if album != nil {
+		query.Album = album.Title
+	}
+	return query
+}
+
+// findNetworkCover is the network fallback shared by scans and manual previews.
+func (m *CoverManager) findNetworkCover(ctx context.Context, query port.MetadataQuery) ([]byte, error) {
+	if m.newRegistry == nil || query.Title == "" {
+		return nil, ErrNoCover
+	}
+	var candidates []port.MetadataCandidate
+	var searchErr error
+	for _, source := range m.newRegistry().Sources() {
+		if source.Capabilities()&port.FieldCoverURL == 0 {
+			continue
+		}
+		matches, err := source.SearchCandidates(ctx, query)
+		if err != nil {
+			searchErr = err
+			continue
+		}
+		candidates = append(candidates, matches...)
+	}
+	data, err := firstNetworkCover(ctx, candidates, fetchImage)
+	if errors.Is(err, ErrNoCover) && searchErr != nil {
+		return nil, searchErr
+	}
+	return data, err
+}
+
+func firstNetworkCover(ctx context.Context, candidates []port.MetadataCandidate, download func(context.Context, string) ([]byte, error)) ([]byte, error) {
+	lastErr := ErrNoCover
+	attempts := 0
+	for _, candidate := range candidates {
+		if candidate.CoverArtURL == "" || candidate.Score < identifyThreshold {
+			continue
+		}
+		if attempts >= maxCoverCandidateAttempts {
+			break
+		}
+		attempts++
+		data, err := download(ctx, candidate.CoverArtURL)
+		if err == nil {
+			if jpegOrientation(data) != 1 {
+				data, err = prepareCover(ctx, data)
+			} else {
+				data, err = encodeCoverJPEG(ctx, data)
+			}
+			if err == nil {
+				return data, nil
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			err = fmt.Errorf("cover conversion: %w: %v", ErrInvalidCover, err)
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
 // ImportTrackCoverURL downloads a cover from a platform-provided URL and
 // imports it as the track's cover with the "network" source, through the
 // same hash-split / atomic-commit pipeline as embedded extraction. Used by
@@ -450,10 +550,21 @@ func (m *CoverManager) EnsureTrackCover(ctx context.Context, libraryID string, t
 // slow upstream cannot stall other covers; failures are memoized for the
 // cooldown window.
 func (m *CoverManager) ImportTrackCoverURL(ctx context.Context, libraryID string, track *domain.Track, album *domain.Album, coverURL string) error {
+	return m.importTrackCoverURL(ctx, libraryID, track, album, coverURL, false)
+}
+
+// ImportNewTrackCoverURL is for the scanner before the track row is inserted.
+func (m *CoverManager) ImportNewTrackCoverURL(ctx context.Context, libraryID string, track *domain.Track, album *domain.Album, coverURL string) error {
+	return m.importTrackCoverURL(ctx, libraryID, track, album, coverURL, true)
+}
+
+func (m *CoverManager) importTrackCoverURL(ctx context.Context, libraryID string, track *domain.Track, album *domain.Album, coverURL string, newTrack bool) error {
 	if m.recentFail(track.ID) {
 		return fmt.Errorf("cover import recently failed for %s", track.ID)
 	}
-	m.extractMu.Lock()
+	if err := m.extractMu.LockContext(ctx); err != nil {
+		return err
+	}
 	if track.CoverImageID != nil {
 		if img, err := m.images.FindByID(ctx, *track.CoverImageID); err == nil && imageFilesIntact(img) {
 			m.extractMu.Unlock()
@@ -467,21 +578,27 @@ func (m *CoverManager) ImportTrackCoverURL(ctx context.Context, libraryID string
 		m.noteFail(track.ID)
 		return err
 	}
-	data, err = ensureJPEG(data)
+	data, err = encodeCoverJPEG(ctx, data)
 	if err != nil {
 		m.noteFail(track.ID)
 		return err
 	}
 
-	m.extractMu.Lock()
+	if err := m.extractMu.LockContext(ctx); err != nil {
+		return err
+	}
 	defer m.extractMu.Unlock()
 	// Re-check the current DB state by owner: a concurrent request may have
 	// imported the cover during the download window, which the caller's stale
 	// track pointer cannot see.
-	if img, err := m.images.FindByOwner(ctx, "track", track.ID); err == nil && imageFilesIntact(img) {
+	img, err := m.currentImportCover(ctx, track, newTrack)
+	if err != nil {
+		return err
+	}
+	if img != nil && (isEditedTrackCover(img) || imageFilesIntact(img)) {
 		return nil
 	}
-	if err := m.importTrackCoverLocked(ctx, libraryID, track, album, data, "network"); err != nil {
+	if err := m.importTrackCoverLocked(ctx, libraryID, track, album, data, "network", newTrack); err != nil {
 		m.noteFail(track.ID)
 		return err
 	}
@@ -520,7 +637,7 @@ func (m *CoverManager) ImportArtistCoverURL(ctx context.Context, artist *domain.
 		m.noteFail(key)
 		return err
 	}
-	data, err = ensureJPEG(data)
+	data, err = encodeCoverJPEG(ctx, data)
 	if err != nil {
 		m.noteFail(key)
 		return err
@@ -566,11 +683,11 @@ func (m *CoverManager) importArtistCoverLocked(ctx context.Context, artist *doma
 	// only the files are (re)written.
 	if artist.CoverImageID != nil {
 		if old, err := m.images.FindByID(ctx, *artist.CoverImageID); err == nil && old.Hash == hash {
-			if err := os.WriteFile(mainPath, data, 0644); err != nil {
+			if err := writeCoverFile(mainPath, data); err != nil {
 				return err
 			}
 			if w > 256 || h > 256 {
-				if err := ResizeToThumbnail(data, thumbPath, 256); err != nil {
+				if err := resizeCoverThumbnail(ctx, data, thumbPath, 256); err != nil {
 					logger.Error("[cover] artist thumbnail resize error for %s: %v", artist.ID, err)
 				}
 			} else {
@@ -593,7 +710,7 @@ func (m *CoverManager) importArtistCoverLocked(ctx context.Context, artist *doma
 	thumbWritten := false
 	if w > 256 || h > 256 {
 		tmpThumb := thumbPath + ".tmp"
-		if err := ResizeToThumbnail(data, tmpThumb, 256); err != nil {
+		if err := resizeCoverThumbnail(ctx, data, tmpThumb, 256); err != nil {
 			cleanupTmp()
 			return err
 		}
@@ -690,7 +807,37 @@ func (m *CoverManager) importArtistCoverLocked(ctx context.Context, artist *doma
 // create → repoint → rename → retire ordering), and the album cover
 // backfill when the album has none. Caller must hold extractMu and pass
 // JPEG-encoded cover bytes.
-func (m *CoverManager) importTrackCoverLocked(ctx context.Context, libraryID string, track *domain.Track, album *domain.Album, data []byte, source string) error {
+func (m *CoverManager) currentImportCover(ctx context.Context, track *domain.Track, newTrack bool) (*domain.Image, error) {
+	current, err := m.images.FindTrackCover(ctx, track.ID)
+	if err == nil {
+		track.CoverImageID = &current.ID
+		return current, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	if !newTrack {
+		exists, err := m.tracks.Exists(ctx, track.ID)
+		if err != nil {
+			return nil, err
+		}
+		if !exists {
+			return nil, sql.ErrNoRows
+		}
+		track.CoverImageID = nil
+	}
+	return nil, nil
+}
+
+func (m *CoverManager) importTrackCoverLocked(ctx context.Context, libraryID string, track *domain.Track, album *domain.Album, data []byte, source string, newTrack bool) error {
+	// A scan or restore may be using a snapshot from before a manual save.
+	current, err := m.currentImportCover(ctx, track, newTrack)
+	if err != nil {
+		return err
+	}
+	if current != nil && isEditedTrackCover(current) {
+		return nil
+	}
 
 	thumbDir := filepath.Join(m.imagesDir, libraryID)
 	if err := os.MkdirAll(thumbDir, 0755); err != nil {
@@ -728,7 +875,7 @@ func (m *CoverManager) importTrackCoverLocked(ctx context.Context, libraryID str
 	var tmpThumb string
 	if w > 64 || h > 64 {
 		tmpThumb = thumbPath + ".tmp"
-		if err := ResizeToThumbnail(data, tmpThumb, 64); err != nil {
+		if err := resizeCoverThumbnail(ctx, data, tmpThumb, 64); err != nil {
 			// A cover whose header decodes but whose pixel data is corrupt
 			// (e.g. an embedded JPEG with intact SOF but broken entropy data)
 			// fails here on the full decode. Treat the failure as fatal so the
@@ -864,7 +1011,9 @@ func (m *CoverManager) importTrackCoverLocked(ctx context.Context, libraryID str
 // track's original file without re-extracting the track. Non-destructive:
 // the previous album row is only removed after the replacement row exists.
 func (m *CoverManager) BackfillAlbumCover(ctx context.Context, album *domain.Album, force bool) error {
-	m.extractMu.Lock()
+	if err := m.extractMu.LockContext(ctx); err != nil {
+		return err
+	}
 	defer m.extractMu.Unlock()
 
 	key := "album:" + album.ID
@@ -873,9 +1022,42 @@ func (m *CoverManager) BackfillAlbumCover(ctx context.Context, album *domain.Alb
 	}
 	// Concurrent requests serialize on the lock; if a previous request
 	// already restored every file (original and variants), nothing to do.
-	if !force && album.CoverImageID != nil {
-		if img, err := m.images.FindByID(ctx, *album.CoverImageID); err == nil && imageFilesIntact(img) {
+	if album.CoverImageID != nil {
+		img, err := m.images.FindByID(ctx, *album.CoverImageID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		intact := img != nil && imageFilesIntact(img)
+		if intact && !force {
 			return nil
+		}
+		if img != nil && !intact {
+			data, err := os.ReadFile(img.Path)
+			if err == nil {
+				var files coverReplacement
+				defer files.clean()
+				thumb := CoverPathWithSuffix(m.imagesDir, "album", "album", album.ID, "_256", "jpg")
+				for _, variant := range img.Variants {
+					if variant.Path != "" && variant.Path != img.Path {
+						thumb = variant.Path
+						break
+					}
+				}
+				if err := files.stageVariant(ctx, img, data, thumb, 256); err != nil {
+					return err
+				}
+				if err := files.publish(); err != nil {
+					return errors.Join(err, files.restore())
+				}
+				if err := m.images.Update(ctx, img); err != nil {
+					return errors.Join(err, files.restore())
+				}
+				m.clearFail(key)
+				return nil
+			}
+			if !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
 		}
 	}
 
@@ -913,16 +1095,20 @@ func (m *CoverManager) BackfillAlbumCover(ctx context.Context, album *domain.Alb
 	// Content unchanged (a plain restore of deleted thumbnail files): keep
 	// the existing row and cover_image_id, only rewrite the 256px file so
 	// clients holding the current image id keep working.
-	newHash := contentHash(data)
+	var previous *domain.Image
 	if album.CoverImageID != nil {
-		if stale, serr := m.images.FindByID(ctx, *album.CoverImageID); serr == nil && stale.Hash == newHash {
+		previous, err = m.images.FindByID(ctx, *album.CoverImageID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if previous != nil && previous.Hash == contentHash(data) && (previous.Path == trackPath || CoverFileExists(previous.Path)) {
 			if w > 256 || h > 256 {
 				thumbDir := filepath.Join(m.imagesDir, "album")
 				if err := os.MkdirAll(thumbDir, 0755); err != nil {
 					logger.Error("[cover] album thumbnail dir create error for %s: %v", album.ID, err)
 				} else {
 					thumbPath := filepath.Join(thumbDir, fmt.Sprintf("album_%s_256.jpg", album.ID))
-					if err := ResizeToThumbnail(data, thumbPath, 256); err != nil {
+					if err := resizeCoverThumbnail(ctx, data, thumbPath, 256); err != nil {
 						logger.Error("[cover] album thumbnail resize error for %s: %v", album.ID, err)
 					}
 				}
@@ -935,10 +1121,7 @@ func (m *CoverManager) BackfillAlbumCover(ctx context.Context, album *domain.Alb
 	// Content changed: build the replacement first (the new 256px file
 	// overwrites the deterministic path — the old bytes are being replaced
 	// anyway), then repoint the album, and only then retire the stale row.
-	prevImageID := ""
-	if album.CoverImageID != nil {
-		prevImageID = *album.CoverImageID
-	}
+	previousID := album.CoverImageID
 	newID, err := m.createAlbumImage(ctx, album, trackPath, data, w, h, trackImgSource)
 	if err != nil {
 		m.noteFail(key)
@@ -952,14 +1135,15 @@ func (m *CoverManager) BackfillAlbumCover(ctx context.Context, album *domain.Alb
 		if derr := m.images.Delete(ctx, newID); derr != nil {
 			logger.Info("[cover] rollback album image row %s: %v", newID, derr)
 		}
+		album.CoverImageID = previousID
 		m.noteFail(key)
 		return err
 	}
 
-	// Album pointer persisted; retire the stale row (never the referenced
-	// track original).
-	if prevImageID != "" {
-		if err := m.images.Delete(ctx, prevImageID); err != nil {
+	// The new row is already visible, so even a reused thumbnail path is
+	// protected by the reference check when we retire the previous image.
+	if previous != nil {
+		if err := m.deleteAlbumImage(ctx, previous); err != nil {
 			logger.Info("[cover] delete stale album image row: %v", err)
 		}
 	}
@@ -982,7 +1166,7 @@ func (m *CoverManager) createAlbumImage(ctx context.Context, album *domain.Album
 		if err := os.MkdirAll(thumbDir, 0755); err != nil {
 			return "", err
 		}
-		if err := ResizeToThumbnail(data, thumbPath, 256); err != nil {
+		if err := resizeCoverThumbnail(ctx, data, thumbPath, 256); err != nil {
 			logger.Error("[cover] album thumbnail resize error for %s: %v", album.ID, err)
 		}
 		if fileSize(thumbPath) > 0 {
@@ -1039,7 +1223,7 @@ func (m *CoverManager) refreshAlbumsReferencing(ctx context.Context, path string
 		img.Variants = domain.ImageVariants{}
 		thumbPath := filepath.Join(m.imagesDir, "album", fmt.Sprintf("album_%s_256.jpg", img.OwnerID))
 		if w > 256 || h > 256 {
-			if err := ResizeToThumbnail(data, thumbPath, 256); err != nil {
+			if err := resizeCoverThumbnail(ctx, data, thumbPath, 256); err != nil {
 				logger.Error("[cover] refresh thumbnail resize error for %s: %v", img.OwnerID, err)
 			}
 			if fileSize(thumbPath) > 0 {
@@ -1067,6 +1251,19 @@ func (m *CoverManager) DeleteTrackCovers(ctx context.Context, libraryID, trackID
 	m.extractMu.Lock()
 	defer m.extractMu.Unlock()
 
+	img, err := m.images.FindTrackCover(ctx, trackID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	return m.deleteTrackCoversLocked(ctx, libraryID, trackID, img)
+}
+
+func (m *CoverManager) deleteTrackCoversLocked(ctx context.Context, libraryID, trackID string, img *domain.Image) error {
+	if img != nil && isEditedTrackCover(img) && img.Path != CoverPath(m.imagesDir, libraryID, "track", trackID, "jpg") {
+		if err := m.removeUnusedCoverFiles(ctx, img, img.ID); err != nil {
+			return err
+		}
+	}
 	for _, ext := range []string{"jpg", "png"} {
 		mainPath := CoverPath(m.imagesDir, libraryID, "track", trackID, ext)
 		if err := m.deleteAlbumsReferencing(ctx, mainPath); err != nil {
@@ -1087,11 +1284,24 @@ func (m *CoverManager) DeleteAlbumCovers(ctx context.Context, albumID string) er
 	m.extractMu.Lock()
 	defer m.extractMu.Unlock()
 
-	if err := m.images.DeleteByOwner(ctx, "album", albumID); err != nil {
+	images, err := m.images.ListByOwner(ctx, "album", albumID)
+	if err != nil {
 		return err
+	}
+	for i := range images {
+		if err := m.deleteAlbumImage(ctx, &images[i]); err != nil {
+			return err
+		}
 	}
 	RemoveAlbumCover(m.imagesDir, albumID)
 	return nil
+}
+
+func (m *CoverManager) deleteAlbumImage(ctx context.Context, img *domain.Image) error {
+	if err := m.removeUnusedCoverFiles(ctx, img, img.ID); err != nil {
+		return err
+	}
+	return m.images.Delete(ctx, img.ID)
 }
 
 // DeleteArtistCovers removes the artist's images row(s) and files, including
@@ -1188,7 +1398,9 @@ func (m *CoverManager) SweepOrphanCovers(ctx context.Context) error {
 // would leak the files permanently — FindOrphans can no longer see them.) Only
 // after every file was handled is the row dropped.
 func (m *CoverManager) sweepOrphan(ctx context.Context, img domain.Image, shared map[string]struct{}) error {
-	m.extractMu.Lock()
+	if err := m.extractMu.LockContext(ctx); err != nil {
+		return err
+	}
 	defer m.extractMu.Unlock()
 
 	if err := m.removeOrphanCoverFiles(ctx, img, shared); err != nil {
@@ -1237,12 +1449,10 @@ func (m *CoverManager) deleteAlbumsReferencing(ctx context.Context, path string)
 	if err != nil {
 		return err
 	}
-	for _, img := range imgs {
-		if err := m.images.Delete(ctx, img.ID); err != nil {
+	for i := range imgs {
+		if err := m.deleteAlbumImage(ctx, &imgs[i]); err != nil {
 			return err
 		}
-		// The albums.cover_image_id column clears via ON DELETE SET NULL.
-		RemoveAlbumCover(m.imagesDir, img.OwnerID)
 	}
 	return nil
 }
@@ -1302,7 +1512,7 @@ func ImageVariantPath(img *domain.Image, size int) string {
 // wrong content type. JPEG input is detected via the header only and returned
 // as-is — a full decode is only performed for formats that actually need
 // re-encoding, keeping the memory cost of a large cover bounded.
-func ensureJPEG(data []byte) ([]byte, error) {
+func encodeCoverJPEG(ctx context.Context, data []byte) ([]byte, error) {
 	cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil {
 		return nil, fmt.Errorf("decode cover image: %w", err)
@@ -1317,26 +1527,33 @@ func ensureJPEG(data []byte) ([]byte, error) {
 	if format == "jpeg" {
 		return data, nil
 	}
+	if err := coverPixels.LockContext(ctx); err != nil {
+		return nil, err
+	}
+	defer coverPixels.Unlock()
 	src, _, err := image.Decode(bytes.NewReader(data))
 	if err != nil {
 		return nil, fmt.Errorf("decode cover image: %w", err)
 	}
 	var buf bytes.Buffer
+	if format == "webp" {
+		src = orientedCover(src, webpOrientation(data))
+	}
 	if err := jpeg.Encode(&buf, src, &jpeg.Options{Quality: 90}); err != nil {
 		return nil, fmt.Errorf("encode cover as jpeg: %w", err)
 	}
 	return buf.Bytes(), nil
 }
 
-func scaledDims(w, h, max int) (int, int) {
-	if w <= max && h <= max {
+func scaledDims(w, h, limit int) (int, int) {
+	if w <= limit && h <= limit {
 		return w, h
 	}
-	scale := float64(max) / float64(w)
+	scale := float64(limit) / float64(w)
 	if h > w {
-		scale = float64(max) / float64(h)
+		scale = float64(limit) / float64(h)
 	}
-	return int(float64(w) * scale), int(float64(h) * scale)
+	return max(1, int(float64(w)*scale)), max(1, int(float64(h)*scale))
 }
 
 func fileSize(path string) int64 {

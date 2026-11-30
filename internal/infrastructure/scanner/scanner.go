@@ -587,13 +587,21 @@ func (e *Engine) ScanLibrary(ctx context.Context, lib *domain.Library, opts Scan
 		// Cover: reuse the recognition chain's cover URL, else the unified
 		// ensure flow (embedded extraction, then the platform chain through
 		// the track's metadata source).
+		importCover := e.covers.ImportTrackCoverURL
+		ensureCover := func(ctx context.Context, libID string, track *domain.Track, album *domain.Album, search bool) error {
+			return e.covers.EnsureTrackCover(ctx, libID, track, album, true, search)
+		}
+		if existing == nil {
+			importCover = e.covers.ImportNewTrackCoverURL
+			ensureCover = e.covers.EnsureNewTrackCover
+		}
 		if track.CoverImageID == nil && coverURL != "" {
-			if err := e.covers.ImportTrackCoverURL(ctx, lib.ID, track, album, coverURL); err != nil {
+			if err := importCover(ctx, lib.ID, track, album, coverURL); err != nil {
 				// Fall back to the unified ensure flow (embedded extraction,
 				// then the platform chain) so a network failure does not leave
 				// the track coverless for this scan.
 				logger.Error("[scan] cover import error for %s: %v", path, err)
-				if err := e.covers.EnsureTrackCover(ctx, lib.ID, track, album, true, identified); err != nil {
+				if err := ensureCover(ctx, lib.ID, track, album, identified); err != nil {
 					logger.Error("[scan] cover ensure error for %s: %v", path, err)
 				} else {
 					stats.CoversExtracted++
@@ -605,7 +613,7 @@ func (e *Engine) ScanLibrary(ctx context.Context, lib *domain.Library, opts Scan
 			// A track with neither an embedded cover nor a recognition hit can
 			// never gain one here — skip so scans do not spawn a failing
 			// ffmpeg extraction and log an error on every pass.
-			if err := e.covers.EnsureTrackCover(ctx, lib.ID, track, album, true, identified); err != nil {
+			if err := ensureCover(ctx, lib.ID, track, album, identified); err != nil {
 				logger.Error("[scan] cover ensure error for %s: %v", path, err)
 			} else {
 				stats.CoversExtracted++
@@ -698,22 +706,13 @@ func (e *Engine) ScanLibrary(ctx context.Context, lib *domain.Library, opts Scan
 			if trackID == "" {
 				continue
 			}
-			// Clean the cover first; only delete the track row when that
-			// succeeded, so a transient failure cannot orphan the images
-			// rows and files (owner_id has no FK to tracks).
-			if err := e.covers.DeleteTrackCovers(ctx, lib.ID, trackID); err != nil {
-				stats.Errors = append(stats.Errors, fmt.Sprintf("cover cleanup error %s: %v (track row kept)", trackID, err))
-				continue
-			}
 			if err := func() error {
 				unlock, err := e.lyricsStore.LockTrack(ctx, lib.ID, trackID)
 				if err != nil {
 					return err
 				}
 				defer unlock()
-				deleteCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-				defer cancel()
-				if err := e.trackRepo.DeleteByID(deleteCtx, trackID); err != nil {
+				if err := e.covers.DeleteMissingTrack(ctx, trackID); err != nil {
 					return err
 				}
 				if err := e.lyricsStore.DeleteAll(lib.ID, trackID); err != nil {

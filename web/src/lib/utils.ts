@@ -17,13 +17,46 @@ export function formatFileSize(bytes: number): string {
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
-// coverImageUrl builds the cover URL directly from a cover_image_id (an
-// images-table row id). Callers must only pass a non-empty id.
-export function coverImageUrl(imageID: string, size?: number): string {
+const coverRevisions = new Map<string, number>();
+
+export function rememberCoverRevision(imageID: string, revision: number) {
+  coverRevisions.set(imageID, revision);
+  try {
+    const revisions: [string, number][] = JSON.parse(
+      localStorage.getItem("coverRevisions") || "[]",
+    );
+    localStorage.setItem(
+      "coverRevisions",
+      JSON.stringify([
+        ...revisions.filter(([id]) => id !== imageID).slice(-499),
+        [imageID, revision],
+      ]),
+    );
+  } catch {
+    /* Storage is best effort. */
+  }
+}
+
+// Build a cover URL from a non-empty images-table ID.
+export function coverImageUrl(imageID: string, size?: number, revision?: number): string {
   const session = localStorage.getItem("session_token") || "";
-  let url = `/api/c/${session}/${imageID}`;
-  if (size) url += `?size=${size}`;
-  return url;
+  const params = new URLSearchParams();
+  if (size) params.set("size", String(size));
+  let latest = coverRevisions.get(imageID);
+  if (latest === undefined) {
+    try {
+      const revisions: [string, number][] = JSON.parse(
+        localStorage.getItem("coverRevisions") || "[]",
+      );
+      latest = revisions.find(([id]) => id === imageID)?.[1];
+    } catch {
+      /* Storage is best effort. */
+    }
+  }
+  const version = Math.max(revision ?? 0, latest ?? 0);
+  if (version) params.set("v", String(version));
+  const query = params.toString();
+  return `/api/c/${session}/${imageID}${query ? `?${query}` : ""}`;
 }
 
 // streamDownloadUrl builds the original-file download URL for a track. A

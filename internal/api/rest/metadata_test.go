@@ -132,12 +132,12 @@ func TestMetadataIdentifySuccess(t *testing.T) {
 
 	// trackRepo.Update (transaction) — also replaces track_albums
 	mock.ExpectBegin()
-	mock.ExpectExec(regexp.QuoteMeta(`UPDATE tracks SET title=$1, cover_image_id=$2,
-		 duration=$3, bit_rate=$4, sample_rate=$5, channels=$6,
-		 file_path=$7, file_size=$8, file_format=$9, audio_codec=$10, external_id=$11, metadata_source=$12, external_ids=$13, acoust_id=$14,
-		 hash=$15, lyrics_mask=($16::smallint & ~$24::smallint) | (lyrics_mask & $24::smallint), heat=$17, play_count=$18,
-		 last_played_at=$19, metadata=$20, version=$21, version_label=$22, updated_at=NOW()
-		 WHERE id=$23`)).
+	mock.ExpectExec(regexp.QuoteMeta(`UPDATE tracks SET title=$1,
+		 duration=$2, bit_rate=$3, sample_rate=$4, channels=$5,
+		 file_path=$6, file_size=$7, file_format=$8, audio_codec=$9, external_id=$10, metadata_source=$11, external_ids=$12, acoust_id=$13,
+		 hash=$14, lyrics_mask=($15::smallint & ~$23::smallint) | (lyrics_mask & $23::smallint), heat=$16, play_count=$17,
+		 last_played_at=$18, metadata=$19, version=$20, version_label=$21, updated_at=NOW()
+		 WHERE id=$22`)).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectQuery(regexp.QuoteMeta(`SELECT album_id FROM track_albums WHERE track_id = $1`)).
 		WithArgs("t-001").

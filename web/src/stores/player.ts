@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { api } from "../api/client";
+import { rememberCoverRevision } from "../lib/utils";
 import { getLoginSession } from "../api/loginSession";
 
 export interface PlayerTrack {
@@ -10,6 +11,7 @@ export interface PlayerTrack {
   duration: number;
   suffix: string;
   cover_image_id?: string;
+  coverRevision?: number;
   track?: number;
   disc_number?: number;
   artists?: { artist_id: string; name: string; role: string }[];
@@ -83,6 +85,15 @@ function shuffleArray<T>(arr: T[]): T[] {
 }
 
 const SYNC_KEY = "player_state";
+export type PlayerTrackQueueMode = PlayerState["mode"];
+
+type CoverEdit = { cover_image_id: string; coverRevision: number };
+const coverEdits = new Map<string, CoverEdit>();
+
+export function rememberTrackCover(id: string, imageId: string, revision: number) {
+  coverEdits.set(id, { cover_image_id: imageId, coverRevision: revision });
+  rememberCoverRevision(imageId, revision);
+}
 
 function serializeTrack(t: PlayerTrack) {
   return {
@@ -91,6 +102,7 @@ function serializeTrack(t: PlayerTrack) {
     duration: t.duration,
     suffix: t.suffix,
     cover_image_id: t.cover_image_id,
+    coverRevision: t.coverRevision,
     artists: t.artists,
     albums: t.albums,
     version: t.version,
@@ -99,13 +111,14 @@ function serializeTrack(t: PlayerTrack) {
   };
 }
 
-function unserializeTrack(t: any): PlayerTrack {
+function unserializeTrack(t: PlayerTrack): PlayerTrack {
   return {
     id: t.id,
     title: t.title,
     duration: t.duration,
     suffix: t.suffix,
     cover_image_id: t.cover_image_id,
+    coverRevision: t.coverRevision,
     artists: t.artists,
     albums: t.albums,
     version: t.version ?? 0,
@@ -129,11 +142,8 @@ export function savePlayerState() {
   } catch {}
 }
 
-// saveQueue persists the queue to localStorage (best effort) and to the
-// server. It resolves true on success and false when the server call fails, so
-// callers that care can surface the failure; fire-and-forget callers can just
-// ignore the returned promise (it never rejects).
-export async function saveQueue(): Promise<boolean> {
+// saveLocalQueue updates only the local fallback snapshot.
+export function saveLocalQueue() {
   const s = usePlayer.getState();
   try {
     localStorage.setItem(
@@ -147,6 +157,12 @@ export async function saveQueue(): Promise<boolean> {
       }),
     );
   } catch {}
+}
+
+// saveQueue persists locally and returns whether server synchronization succeeded.
+export async function saveQueue(): Promise<boolean> {
+  const s = usePlayer.getState();
+  saveLocalQueue();
   try {
     await api.user.saveQueue({
       track_ids: s.queue.map((t) => t.id),
@@ -191,11 +207,22 @@ export async function restorePlayerState() {
 
   // Authoritative: load from server
   try {
-    const queueRes: any = await api.user.getQueue();
+    const queueRequestTime = Date.now();
+    const queueRes = await api.user.getQueue();
     if (getLoginSession() !== session) return;
     if (queueRes && queueRes.tracks) {
+      const localTracks = new Map(usePlayer.getState().queue.map((track) => [track.id, track]));
       usePlayer.setState({
-        queue: queueRes.tracks.map(unserializeTrack),
+        queue: queueRes.tracks.map((raw) => {
+          const track = unserializeTrack(raw);
+          const local = localTracks.get(track.id);
+          const edit = coverEdits.get(track.id);
+          if (edit && edit.coverRevision >= queueRequestTime) return { ...track, ...edit };
+          if (track.coverRevision === undefined && local?.cover_image_id === track.cover_image_id) {
+            track.coverRevision = local?.coverRevision;
+          }
+          return track;
+        }),
         queueIdx: queueRes.queue_idx || 0,
         shuffleOrder: queueRes.shuffle_order || [],
         shuffleIdx: queueRes.shuffle_idx || 0,
@@ -208,8 +235,28 @@ export async function restorePlayerState() {
     const raw = res?.settings?.[SYNC_KEY];
     if (raw) {
       const data = JSON.parse(raw);
+      const track: PlayerTrack | null = data.track || data.lastTrack || null;
+      const state = usePlayer.getState();
+      const authoritative = track && state.queue.find((item) => item.id === track.id);
+      const local = track && state.track?.id === track.id ? state.track : null;
+      let latest = authoritative || null;
+      if (
+        local &&
+        (local.coverRevision ?? 0) > Math.max(latest?.coverRevision ?? 0, track?.coverRevision ?? 0)
+      ) {
+        latest = local;
+      }
+      const remembered = track && coverEdits.get(track.id);
+      const edit = remembered && remembered.coverRevision >= queueRequestTime ? remembered : null;
       usePlayer.setState({
-        track: data.track || data.lastTrack || null,
+        track: track && {
+          ...track,
+          ...(latest && {
+            cover_image_id: latest.cover_image_id,
+            coverRevision: latest.coverRevision,
+          }),
+          ...edit,
+        },
         volume: data.volume ?? 0.8,
         playing: false, // browser blocks autoplay
         position: data.position ?? 0,

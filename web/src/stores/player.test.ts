@@ -16,7 +16,7 @@ vi.mock("../api/client", () => ({
 }));
 
 import { api } from "../api/client";
-import { usePlayer } from "./player";
+import { rememberTrackCover, restorePlayerState, usePlayer } from "./player";
 import type { PlayerTrack } from "./player";
 
 const mockedUser = vi.mocked(api.user);
@@ -60,6 +60,25 @@ describe("player store", () => {
     mockedUser.saveQueue.mockResolvedValue(null);
     mockedData.lyrics.mockResolvedValue({ lyrics: "", format: "lrc", lyrics_offset: 0 });
     mockedData.updateLyricsOffset.mockResolvedValue(null);
+  });
+
+  it("keeps a first cover added while the queue and saved playback state are loading", async () => {
+    const song = track("cover-edited-during-restore");
+    let resolveQueue!: (queue: { tracks: PlayerTrack[] }) => void;
+    mockedUser.getQueue.mockReturnValue(
+      new Promise((resolve) => {
+        resolveQueue = resolve;
+      }),
+    );
+    mockedUser.getSettings.mockResolvedValue({
+      settings: { player_state: JSON.stringify({ track: song }) },
+    });
+    const restore = restorePlayerState();
+    rememberTrackCover(song.id, "new-image", Date.now());
+    resolveQueue({ tracks: [song] });
+    await restore;
+    expect(usePlayer.getState().queue[0].cover_image_id).toBe("new-image");
+    expect(usePlayer.getState().track?.cover_image_id).toBe("new-image");
   });
 
   describe("setQueue", () => {

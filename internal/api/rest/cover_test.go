@@ -33,7 +33,7 @@ func newCoverHandler(t *testing.T) (*CoverHandler, sqlmock.Sqlmock, *miniredis.M
 	t.Cleanup(func() { vk.Close() })
 
 	imagesDir := t.TempDir()
-	return NewCoverHandler(db, imagesDir, cache.NewSessionStore(vk), metadata.NewCoverManager(imagesDir, db, nil)), mock, mr, imagesDir
+	return NewCoverHandler(db, imagesDir, t.TempDir(), cache.NewSessionStore(vk), metadata.NewCoverManager(imagesDir, db, nil)), mock, mr, imagesDir
 }
 
 func coverSession(t *testing.T, h *CoverHandler) string {
@@ -51,8 +51,8 @@ func coverRequest(session, imageID string) *http.Request {
 
 func imageRows(imgID, libraryID, ownerType, ownerID, path, variants string) *sqlmock.Rows {
 	return sqlmock.NewRows([]string{"id", "library_id", "owner_type", "owner_id", "source", "path",
-		"format", "width", "height", "size", "hash", "variants", "created_at", "updated_at"}).
-		AddRow(imgID, libraryID, ownerType, ownerID, "embedded", path, "jpg", 800, 800, 1234, "h", variants, time.Now(), time.Now())
+		"format", "width", "height", "size", "hash", "variants", "created_at", "updated_at", "manually_selected"}).
+		AddRow(imgID, libraryID, ownerType, ownerID, "embedded", path, "jpg", 800, 800, 1234, "h", variants, time.Now(), time.Now(), false)
 }
 
 func TestCoverMissingSession(t *testing.T) {
@@ -151,6 +151,34 @@ func TestCoverServesTrackImage(t *testing.T) {
 
 	assert.Equal(t, http.StatusOK, rec.Code)
 	assert.Equal(t, "jpeg-data", rec.Body.String())
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestCoverETagTracksServedVariant(t *testing.T) {
+	h, mock, _, dir := newCoverHandler(t)
+	session := coverSession(t, h)
+	original := filepath.Join(dir, "original.jpg")
+	thumb := filepath.Join(dir, "thumbnail.jpg")
+	require.NoError(t, os.WriteFile(original, []byte("original"), 0600))
+	request := func(etag string) *httptest.ResponseRecorder {
+		mock.ExpectQuery(regexp.QuoteMeta(`FROM images WHERE id = $1`)).WithArgs("img").
+			WillReturnRows(imageRows("img", "", "artist", "artist", original, `[{"path":"`+thumb+`","width":64,"height":64}]`))
+		req := coverRequest(session, "img")
+		req.URL.RawQuery = "size=64"
+		req.Header.Set("If-None-Match", etag)
+		response := httptest.NewRecorder()
+		h.Serve(response, req)
+		return response
+	}
+	fallback := request("")
+	require.Equal(t, "original", fallback.Body.String())
+	require.NotEmpty(t, fallback.Header().Get("ETag"))
+	require.NoError(t, os.WriteFile(thumb, []byte("thumbnail"), 0600))
+	restored := request(fallback.Header().Get("ETag"))
+	require.Equal(t, http.StatusOK, restored.Code)
+	require.Equal(t, "thumbnail", restored.Body.String())
+	require.NotEqual(t, fallback.Header().Get("ETag"), restored.Header().Get("ETag"))
+	require.Equal(t, http.StatusNotModified, request(restored.Header().Get("ETag")).Code)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 

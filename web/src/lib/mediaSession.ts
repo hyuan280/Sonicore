@@ -14,7 +14,10 @@ export function setMediaSessionMetadata(track: PlayerTrack | null) {
   const artwork = track.cover_image_id
     ? [
         {
-          src: new URL(coverImageUrl(track.cover_image_id, 512), window.location.href).href,
+          src: new URL(
+            coverImageUrl(track.cover_image_id, 512, track.coverRevision),
+            window.location.href,
+          ).href,
           sizes: "512x512",
           type: "image/jpeg",
         },

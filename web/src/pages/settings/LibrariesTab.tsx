@@ -7,7 +7,14 @@ import { translateApiError } from "../../i18n/errorCodes";
 import { useLibrary } from "../../stores/library";
 import { useAuth } from "../../stores/auth";
 import { useScan } from "../../stores/scan";
-import { usePlayer, type PlayerTrack } from "../../stores/player";
+import {
+  rememberTrackCover,
+  saveLocalQueue,
+  savePlayerState,
+  usePlayer,
+  type PlayerTrack,
+} from "../../stores/player";
+import TrackCoverModal from "./TrackCoverModal";
 import { Button } from "../../components/ui/button";
 import { Input } from "../../components/ui/input";
 import { Card } from "../../components/ui/card";
@@ -100,6 +107,7 @@ export default function LibrariesTab() {
   const [searching, setSearching] = useState("");
   const [searchModal, setSearchModal] = useState<SearchResultData | null>(null);
   const [lyricsTrack, setLyricsTrack] = useState<ManageTrack | null>(null);
+  const [coverTrack, setCoverTrack] = useState<ManageTrack | null>(null);
   const loadSeqRef = useRef(0);
   const searchSeqRef = useRef(0);
 
@@ -659,6 +667,7 @@ export default function LibrariesTab() {
               onClick={() => {
                 setManageLib(null);
                 setLyricsTrack(null);
+                setCoverTrack(null);
                 setManageTracks([]);
                 setManageSearch("");
                 setManagePage(1);
@@ -880,11 +889,11 @@ export default function LibrariesTab() {
                         <FileText className="w-4 h-4" />
                       </button>
                       <button
-                        onClick={() => {
-                          /* TODO: edit cover art */
-                        }}
+                        type="button"
+                        onClick={() => setCoverTrack(trk)}
                         className="p-1 rounded text-zinc-500 hover:text-yellow-400 cursor-pointer"
                         title={t("metadata.changeCoverArt")}
+                        aria-label={t("metadata.changeCoverArt")}
                       >
                         <Image className="w-4 h-4" />
                       </button>
@@ -901,6 +910,27 @@ export default function LibrariesTab() {
           key={lyricsTrack.id}
           track={lyricsTrack}
           onClose={() => setLyricsTrack(null)}
+        />
+      )}
+      {manageLib && coverTrack && (
+        <TrackCoverModal
+          key={coverTrack.id}
+          track={coverTrack}
+          onClose={() => setCoverTrack(null)}
+          onSaved={(imageId) => {
+            const id = coverTrack.id;
+            const coverRevision = Date.now();
+            rememberTrackCover(id, imageId, coverRevision);
+            usePlayer.setState(({ track, queue }) => ({
+              track:
+                track?.id === id ? { ...track, cover_image_id: imageId, coverRevision } : track,
+              queue: queue.map((item) =>
+                item.id === id ? { ...item, cover_image_id: imageId, coverRevision } : item,
+              ),
+            }));
+            if (usePlayer.getState().track?.id === id) savePlayerState();
+            saveLocalQueue();
+          }}
         />
       )}
       {searchModal && (

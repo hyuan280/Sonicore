@@ -186,20 +186,21 @@ type MBMetadata struct {
 }
 
 type Image struct {
-	ID        string        `json:"id"`
-	LibraryID string        `json:"library_id"`
-	OwnerType string        `json:"owner_type"`
-	OwnerID   string        `json:"owner_id"`
-	Source    string        `json:"source"`
-	Path      string        `json:"path"`
-	Format    string        `json:"format"`
-	Width     int           `json:"width"`
-	Height    int           `json:"height"`
-	Size      int64         `json:"size"`
-	Hash      string        `json:"hash"`
-	Variants  ImageVariants `json:"variants,omitempty"`
-	CreatedAt time.Time     `json:"created_at"`
-	UpdatedAt time.Time     `json:"updated_at"`
+	ManuallySelected bool          `json:"-"`
+	ID               string        `json:"id"`
+	LibraryID        string        `json:"library_id"`
+	OwnerType        string        `json:"owner_type"`
+	OwnerID          string        `json:"owner_id"`
+	Source           string        `json:"source"`
+	Path             string        `json:"path"`
+	Format           string        `json:"format"`
+	Width            int           `json:"width"`
+	Height           int           `json:"height"`
+	Size             int64         `json:"size"`
+	Hash             string        `json:"hash"`
+	Variants         ImageVariants `json:"variants,omitempty"`
+	CreatedAt        time.Time     `json:"created_at"`
+	UpdatedAt        time.Time     `json:"updated_at"`
 }
 
 type ImageVariant struct {

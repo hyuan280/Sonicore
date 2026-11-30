@@ -3,11 +3,14 @@ package metadata
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	_ "image/gif"
 	"image/jpeg"
 	_ "image/png"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -31,6 +34,12 @@ func NewCoverExtractor(imagesDir string) *CoverExtractor {
 // cannot block the shared extraction lock indefinitely.
 const extractCoverTimeout = 30 * time.Second
 
+var ErrNoCover = errors.New("no cover art found")
+var ErrCoverTooLarge = errors.New("cover exceeds size limits")
+
+// Share one full-image decode slot across previews, uploads and thumbnails.
+var coverPixels coverLock
+
 // ExtractFromFile pulls the embedded cover bytes from an audio file. The
 // caller's context is honored (with a hard timeout) so a disconnected
 // client aborts the ffmpeg subprocess instead of holding the extraction
@@ -41,20 +50,78 @@ func (ce *CoverExtractor) ExtractFromFile(ctx context.Context, audioPath string)
 	}
 	ctx, cancel := context.WithTimeout(ctx, extractCoverTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "ffmpeg",
-		"-y",
-		"-i", audioPath,
+	return ce.extractStream(ctx, audioPath, nil)
+}
+
+// extractAttachedCover selects an attached picture explicitly, rather than
+// letting ffmpeg choose a video stream when a file contains both.
+func (ce *CoverExtractor) extractAttachedCover(ctx context.Context, audioPath string) ([]byte, string, error) {
+	ctx, cancel := context.WithTimeout(ctx, extractCoverTimeout)
+	defer cancel()
+	probe := exec.CommandContext(ctx, "ffprobe", "-v", "error", "-select_streams", "v",
+		"-show_entries", "stream=index:stream_disposition=attached_pic", "-of", "json", audioPath)
+	output, err := probe.Output()
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, "", ctx.Err()
+		}
+		return nil, "", fmt.Errorf("probe embedded cover: %w", err)
+	}
+	var result struct {
+		Streams []struct {
+			Index       int
+			Disposition struct {
+				AttachedPic int `json:"attached_pic"`
+			}
+		}
+	}
+	if err := json.Unmarshal(output, &result); err != nil {
+		return nil, "", fmt.Errorf("decode embedded cover probe: %w", err)
+	}
+	for _, stream := range result.Streams {
+		if stream.Disposition.AttachedPic != 0 {
+			return ce.extractStream(ctx, audioPath, []string{"-map", fmt.Sprintf("0:%d", stream.Index)})
+		}
+	}
+	return nil, "", ErrNoCover
+}
+
+func (ce *CoverExtractor) extractStream(ctx context.Context, audioPath string, mapping []string) ([]byte, string, error) {
+	args := append([]string{"-y", "-i", audioPath}, mapping...)
+	args = append(args,
 		"-an",
+		"-frames:v", "1",
 		"-vcodec", "copy",
 		"-f", "image2",
 		"pipe:1",
 	)
+	cmd := exec.CommandContext(ctx, "ffmpeg", args...)
 
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
+	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
-
-	if err := cmd.Run(); err != nil {
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, "", err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, "", err
+	}
+	data, readErr := io.ReadAll(io.LimitReader(stdout, MaxCoverUploadBytes+1))
+	if readErr != nil || len(data) > MaxCoverUploadBytes {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		if len(data) > MaxCoverUploadBytes {
+			return nil, "", ErrCoverTooLarge
+		}
+		return nil, "", readErr
+	}
+	if err := cmd.Wait(); err != nil {
+		if ctx.Err() != nil {
+			return nil, "", ctx.Err()
+		}
+		if strings.Contains(stderr.String(), "does not contain any stream") {
+			return nil, "", ErrNoCover
+		}
 		// The full stderr is verbose (banner, stream dump, per-packet noise),
 		// so it is logged at debug level only; the caller-facing error keeps a
 		// one-line root-cause summary to avoid flooding error-level logs.
@@ -62,9 +129,8 @@ func (ce *CoverExtractor) ExtractFromFile(ctx context.Context, audioPath string)
 		return nil, "", fmt.Errorf("ffmpeg extract cover: %w: %s", err, summarizeFFmpegError(stderr.String()))
 	}
 
-	data := stdout.Bytes()
 	if len(data) == 0 {
-		return nil, "", fmt.Errorf("no cover art found")
+		return nil, "", ErrNoCover
 	}
 
 	contentType := detectImageType(data)
@@ -137,7 +203,7 @@ func (ce *CoverExtractor) Save(libraryID, ownerType, ownerID string, data []byte
 	filename := fmt.Sprintf("%s_%s.%s", ownerType, ownerID, ext)
 	path := filepath.Join(dir, filename)
 
-	if err := os.WriteFile(path, data, 0644); err != nil {
+	if err := writeCoverFile(path, data); err != nil {
 		return "", err
 	}
 	if len(sizes) == 0 {
@@ -150,6 +216,25 @@ func (ce *CoverExtractor) Save(libraryID, ownerType, ownerID string, data []byte
 		}
 	}
 	return path, nil
+}
+
+func writeCoverFile(path string, data []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".cover-stage-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	defer f.Close()
+	if _, err := f.Write(data); err != nil {
+		return err
+	}
+	if err := f.Chmod(0644); err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
 }
 
 func detectImageType(data []byte) string {
@@ -168,6 +253,14 @@ func detectImageType(data []byte) string {
 // failure (decode, create, encode) returns an error and removes a partial
 // output file so callers never treat partial bytes as a valid thumbnail.
 func ResizeToThumbnail(data []byte, outputPath string, maxSize int) error {
+	return resizeCoverThumbnail(context.Background(), data, outputPath, maxSize)
+}
+
+func resizeCoverThumbnail(ctx context.Context, data []byte, outputPath string, maxSize int) error {
+	if err := coverPixels.LockContext(ctx); err != nil {
+		return err
+	}
+	defer coverPixels.Unlock()
 	src, _, err := image.Decode(bytes.NewReader(data))
 	if err != nil {
 		return fmt.Errorf("image.Decode: %w", err)
@@ -189,27 +282,28 @@ func ResizeToThumbnail(data []byte, outputPath string, maxSize int) error {
 		scale = float64(maxSize) / float64(h)
 	}
 
-	newW := int(float64(w) * scale)
-	newH := int(float64(h) * scale)
+	newW := max(1, int(float64(w)*scale))
+	newH := max(1, int(float64(h)*scale))
 
 	dst := image.NewRGBA(image.Rect(0, 0, newW, newH))
 	draw.BiLinear.Scale(dst, dst.Bounds(), src, src.Bounds(), draw.Over, nil)
 
-	out, err := os.Create(outputPath)
+	out, err := os.CreateTemp(filepath.Dir(outputPath), ".cover-stage-*")
 	if err != nil {
 		return fmt.Errorf("create thumbnail: %w", err)
 	}
+	defer os.Remove(out.Name())
 	defer out.Close()
 	if err := jpeg.Encode(out, dst, &jpeg.Options{Quality: 85}); err != nil {
-		// Close before removing so the partial file can be unlinked even on
-		// platforms that refuse to delete open files.
-		out.Close()
-		if rerr := os.Remove(outputPath); rerr != nil && !os.IsNotExist(rerr) {
-			logger.Info("[cover] remove partial thumbnail %s: %v", outputPath, rerr)
-		}
 		return fmt.Errorf("encode thumbnail: %w", err)
 	}
-	return nil
+	if err := out.Chmod(0644); err != nil {
+		return err
+	}
+	if err := out.Close(); err != nil {
+		return err
+	}
+	return os.Rename(out.Name(), outputPath)
 }
 
 func (ce *CoverExtractor) ImagesDir() string {

@@ -17,18 +17,23 @@ func TestImageRepoSharedPaths(t *testing.T) {
 	defer db.Close()
 
 	repo := NewImageRepo(db)
-	q := regexp.QuoteMeta(`SELECT DISTINCT path FROM images WHERE path = ANY($1) AND id != ALL($2)`)
+	q := regexp.QuoteMeta(`SELECT DISTINCT path FROM images WHERE path = ANY($1) AND id != ALL($2)
+		 UNION
+		 SELECT variant->>'path' FROM images
+		 CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(variants) = 'array' THEN variants ELSE '[]'::jsonb END) AS variant
+		 WHERE id != ALL($2) AND variant->>'path' = ANY($1)`)
 	mock.ExpectQuery(q).
 		WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg()).
 		WillReturnRows(sqlmock.NewRows([]string{"path"}).
-			AddRow("/img/lib-1/track_live-1.jpg"))
+			AddRow("/img/lib-1/track_live-1.jpg").AddRow("/img/album/album_live_256.jpg"))
 
 	got, err := repo.SharedPaths(context.Background(), []string{
 		"/img/lib-1/track_live-1.jpg",
 		"/img/lib-1/track_gone-1_64.jpg",
+		"/img/album/album_live_256.jpg",
 	}, []string{"img-orphan-1", "img-orphan-2"})
 	require.NoError(t, err)
-	assert.Equal(t, map[string]struct{}{"/img/lib-1/track_live-1.jpg": {}}, got)
+	assert.Equal(t, map[string]struct{}{"/img/lib-1/track_live-1.jpg": {}, "/img/album/album_live_256.jpg": {}}, got)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 

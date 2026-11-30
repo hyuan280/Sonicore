@@ -197,6 +197,18 @@ describe("api client", () => {
     expect((opts.headers as Record<string, string>).Authorization).toBe("Bearer t");
   });
 
+  it("preserves status and business code when downloading a cover preview", async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(
+      new Response(JSON.stringify({ code: 403 }), { status: 404 }),
+    );
+    await expect(api.data.coverPreview("track", "preview")).rejects.toMatchObject({
+      status: 404,
+      code: 403,
+    });
+    vi.mocked(fetch).mockResolvedValueOnce(new Response("not found", { status: 404 }));
+    await expect(api.data.coverPreview("track", "preview")).rejects.toMatchObject({ status: 404 });
+  });
+
   it("getAvatar returns null on 404", async () => {
     fetchMock.mockResolvedValue(new Response(null, { status: 404 }));
     await expect(api.user.getAvatar()).resolves.toBeNull();

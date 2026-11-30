@@ -6,6 +6,7 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -40,6 +41,47 @@ func TestDetectImageType(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			assert.Equal(t, tt.want, detectImageType(tt.data))
+		})
+	}
+}
+
+func TestDeleteAlbumCoversReclaimsOriginalOnlyAfterLastReference(t *testing.T) {
+	for _, stillShared := range []bool{false, true} {
+		t.Run(strconv.FormatBool(stillShared), func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			defer db.Close()
+			imagesDir := t.TempDir()
+			original := filepath.Join(imagesDir, "lib-1", "track_1.jpg")
+			thumb := filepath.Join(imagesDir, "album", "album_1_256.jpg")
+			for _, path := range []string{original, thumb} {
+				require.NoError(t, os.MkdirAll(filepath.Dir(path), 0755))
+				require.NoError(t, os.WriteFile(path, []byte("cover"), 0644))
+			}
+			mock.ExpectQuery(regexp.QuoteMeta(`FROM images WHERE owner_type = $1 AND owner_id = $2`)).
+				WithArgs("album", "1").WillReturnRows(sqlmock.NewRows([]string{
+				"id", "library_id", "owner_type", "owner_id", "source", "path",
+				"format", "width", "height", "size", "hash", "variants", "created_at", "updated_at",
+			}).AddRow("album-img", nil, "album", "1", "embedded", original, "jpg", 600, 600, 5, "hash",
+				`[{"path":"`+thumb+`","width":256,"height":256,"size":5}]`, time.Now(), time.Now()))
+			shared := sqlmock.NewRows([]string{"path"})
+			if stillShared {
+				shared.AddRow(original)
+			}
+			mock.ExpectQuery(regexp.QuoteMeta(`SELECT DISTINCT path FROM images WHERE path = ANY($1) AND id != ALL($2)`)).
+				WithArgs(sqlmock.AnyArg(), `{"album-img"}`).WillReturnRows(shared)
+			mock.ExpectExec(regexp.QuoteMeta(`DELETE FROM images WHERE id = $1`)).
+				WithArgs("album-img").WillReturnResult(sqlmock.NewResult(0, 1))
+
+			m := NewCoverManager(imagesDir, db, nil)
+			require.NoError(t, m.DeleteAlbumCovers(t.Context(), "1"))
+			require.NoFileExists(t, thumb)
+			if stillShared {
+				require.FileExists(t, original)
+			} else {
+				require.NoFileExists(t, original)
+			}
+			require.NoError(t, mock.ExpectationsWereMet())
 		})
 	}
 }
@@ -295,6 +337,21 @@ func TestResizeToThumbnailInvalidData(t *testing.T) {
 	require.Error(t, ResizeToThumbnail([]byte("not-an-image"), path, 64))
 	_, err := os.Stat(path)
 	assert.ErrorIs(t, err, os.ErrNotExist, "invalid data must not create a file")
+}
+
+func TestThumbnailReplacementKeepsOpenFileUnchanged(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "thumbnail.jpg")
+	require.NoError(t, os.WriteFile(path, []byte("old thumbnail"), 0644))
+	old, err := os.Open(path)
+	require.NoError(t, err)
+	defer old.Close()
+	require.NoError(t, ResizeToThumbnail(makePNG(t, 128), path, 64))
+	oldBytes, err := io.ReadAll(old)
+	require.NoError(t, err)
+	require.Equal(t, "old thumbnail", string(oldBytes))
+	newBytes, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.NotEqual(t, oldBytes, newBytes)
 }
 
 func TestCoverExtractorSave(t *testing.T) {

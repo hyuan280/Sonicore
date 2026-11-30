@@ -1,4 +1,5 @@
 import type { PluginConfigResponse } from "../types";
+import type { PlayerTrack, PlayerTrackQueueMode } from "../stores/player";
 import { clearLoginSession, getLoginSession } from "./loginSession";
 
 export type LyricsSource = "embedded" | "sidecar" | "network" | "user";
@@ -9,6 +10,12 @@ export interface LyricsSlots {
 }
 export type UserLyricsInput =
   { lyrics: string; format: "txt" | "lrc" } | { source: Exclude<LyricsSource, "user"> };
+
+export type CoverPreviewSource = "embedded" | "network";
+
+function trackCoverPath(trackId: string) {
+  return `/api/data/tracks/${encodeURIComponent(trackId)}/cover`;
+}
 
 export interface ManagedLibrary {
   id: string;
@@ -227,21 +234,25 @@ async function tryRefresh(session: string): Promise<boolean> {
 // requestBlob fetches a protected binary resource (e.g. avatar images).
 // Returns null for any non-2xx status or network error so callers can fall
 // back gracefully.
-async function requestBlob(path: string): Promise<Blob | null> {
+async function requestImage(path: string, signal?: AbortSignal): Promise<Blob> {
   const session = getLoginSession();
-  try {
-    const res = await fetchWithAuth(path, {}, { session });
-    if (res.status === 401) {
-      handleSessionExpiry(session);
-      return null;
-    }
-    if (!res.ok) return null;
-    const blob = await res.blob();
+  const res = await fetchWithAuth(path, { signal }, { session });
+  if (res.status === 401) handleSessionExpiry(session);
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
     assertLoginSession(session);
-    return blob;
-  } catch {
-    return null;
+    throw Object.assign(new Error(body.error || statusText(res)), {
+      status: res.status,
+      code: body.code,
+    });
   }
+  const blob = await res.blob();
+  assertLoginSession(session);
+  return blob;
+}
+
+function requestBlob(path: string, signal?: AbortSignal): Promise<Blob | null> {
+  return requestImage(path, signal).catch(() => null);
 }
 
 // Admin server settings are split by category. Request and response bodies are
@@ -347,6 +358,27 @@ export const api = {
     scanStatus: (id: string) => request(`/api/libraries/${id}/scan/status`),
   },
   data: {
+    coverState: (
+      trackId: string,
+      signal?: AbortSignal,
+    ): Promise<{ cover_image_id: string | null; has_network_cover_source: boolean }> =>
+      request(trackCoverPath(trackId), { signal }),
+    currentCover: (trackId: string, signal?: AbortSignal) =>
+      requestBlob(`${trackCoverPath(trackId)}/current`, signal),
+    createCoverPreview: (
+      trackId: string,
+      source: CoverPreviewSource,
+      signal?: AbortSignal,
+    ): Promise<{ id: string; ttl_ms: number }> =>
+      request(`${trackCoverPath(trackId)}/previews?source=${source}`, { method: "POST", signal }),
+    coverPreview: (trackId: string, id: string, signal?: AbortSignal) =>
+      requestImage(`${trackCoverPath(trackId)}/previews/${encodeURIComponent(id)}`, signal),
+    saveCover: (trackId: string, input: File | string): Promise<{ cover_image_id: string }> =>
+      typeof input === "string"
+        ? request(`${trackCoverPath(trackId)}?preview=${encodeURIComponent(input)}`, {
+            method: "PUT",
+          })
+        : request(trackCoverPath(trackId), { method: "PUT", body: input }),
     tracks: (libId?: string, page = 1, perPage = 50) =>
       request(
         `/api/data/tracks?page=${page}&per_page=${perPage}${libId ? `&libId=${encodeURIComponent(libId)}` : ""}`,
@@ -434,7 +466,13 @@ export const api = {
       shuffle_idx: number;
       mode: string;
     }) => request("/api/user/queue", { method: "PUT", body: JSON.stringify(q) }),
-    getQueue: () => request("/api/user/queue"),
+    getQueue: (): Promise<{
+      tracks?: PlayerTrack[];
+      queue_idx?: number;
+      shuffle_order?: number[];
+      shuffle_idx?: number;
+      mode?: PlayerTrackQueueMode;
+    }> => request("/api/user/queue"),
     getAvatar: () => requestBlob("/api/user/avatar"),
     updateAvatar: (file: Blob) => request("/api/user/avatar", { method: "PUT", body: file }),
   },

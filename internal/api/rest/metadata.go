@@ -619,12 +619,11 @@ func (h *MetadataHandler) Save(w http.ResponseWriter, r *http.Request) {
 		if h.covers != nil && (oldExtID != track.ExternalID || req.Title != "") {
 			if saved, err := h.trackRepo.FindByID(r.Context(), req.TrackID); err == nil {
 				if oldExtID != saved.ExternalID && saved.CoverImageID != nil {
-					if err := h.covers.DeleteTrackCovers(r.Context(), saved.LibraryID, saved.ID); err != nil {
+					if err := h.covers.ClearAutomaticTrackCover(r.Context(), saved); err != nil {
 						logger.Info("[metadata] save delete old cover for %s: %v", saved.ID, err)
 						writeCodedError(w, http.StatusInternalServerError, domain.ErrMetaDeleteCovers)
 						return
 					}
-					saved.CoverImageID = nil
 				}
 				if saved.CoverImageID == nil {
 					var album *domain.Album
@@ -1021,7 +1020,6 @@ func (h *MetadataHandler) Reidentify(w http.ResponseWriter, r *http.Request) {
 			track.MetadataSource = ""
 			track.Version = 0
 			track.VersionLabel = ""
-			track.CoverImageID = nil
 
 			// Re-apply artists from enrichment
 			var newArtists []*domain.TrackArtist
@@ -1113,14 +1111,13 @@ func (h *MetadataHandler) Reidentify(w http.ResponseWriter, r *http.Request) {
 
 			// Delete old covers before fetching new ones
 			if h.covers != nil {
-				if err := h.covers.DeleteTrackCovers(r.Context(), track.LibraryID, track.ID); err != nil {
+				if err := h.covers.ClearAutomaticTrackCover(r.Context(), track); err != nil {
 					logger.Info("[metadata] reidentify delete old covers for %s: %v", track.ID, err)
 					writeCodedError(w, http.StatusInternalServerError, domain.ErrMetaDeleteCovers)
 					return
 				}
 			}
 
-			// Fetch cover from platform
 			if h.covers != nil {
 				var album *domain.Album
 				if tals, err := h.trackRepo.LoadTrackAlbums(r.Context(), track.ID); err == nil && len(tals) > 0 {
@@ -1128,23 +1125,25 @@ func (h *MetadataHandler) Reidentify(w http.ResponseWriter, r *http.Request) {
 						album = a
 					}
 				}
-				q := port.MetadataQuery{Title: track.Title}
-				if album != nil && album.Title != "" {
-					q.Album = album.Title
-				}
-				if len(track.Artists) > 0 && track.Artists[0].Artist != nil {
-					q.Artist = track.Artists[0].Artist.Name
-				}
-				candidates, cerr := h.newRegistry(r.Context()).SearchCandidates(r.Context(), q)
-				if cerr != nil {
-					logger.Info("[metadata] reidentify cover search candidates for %s: %v", track.ID, cerr)
-				}
-				for _, c := range candidates {
-					if c.CoverArtURL != "" && c.Score >= 0.5 {
-						if err := h.covers.ImportTrackCoverURL(r.Context(), track.LibraryID, track, album, c.CoverArtURL); err != nil {
-							logger.Error("[metadata] reidentify cover import error for %s: %v", track.ID, err)
+				if track.CoverImageID == nil {
+					q := port.MetadataQuery{Title: track.Title}
+					if album != nil && album.Title != "" {
+						q.Album = album.Title
+					}
+					if len(track.Artists) > 0 && track.Artists[0].Artist != nil {
+						q.Artist = track.Artists[0].Artist.Name
+					}
+					candidates, cerr := h.newRegistry(r.Context()).SearchCandidates(r.Context(), q)
+					if cerr != nil {
+						logger.Info("[metadata] reidentify cover search candidates for %s: %v", track.ID, cerr)
+					}
+					for _, c := range candidates {
+						if c.CoverArtURL != "" && c.Score >= 0.5 {
+							if err := h.covers.ImportTrackCoverURL(r.Context(), track.LibraryID, track, album, c.CoverArtURL); err != nil {
+								logger.Error("[metadata] reidentify cover import error for %s: %v", track.ID, err)
+							}
+							break
 						}
-						break
 					}
 				}
 				if album != nil && album.CoverImageID == nil {

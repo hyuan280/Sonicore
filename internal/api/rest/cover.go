@@ -1,10 +1,16 @@
 package rest
 
 import (
+	"crypto/sha256"
 	"database/sql"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
+	"time"
 
 	"github.com/gorilla/mux"
 
@@ -24,9 +30,11 @@ type CoverHandler struct {
 	images       *repository.ImageRepo
 	perm         *middleware.PermissionChecker
 	covers       *metadata.CoverManager
+	previews     coverPreviews
+	saveSlots    chan struct{}
 }
 
-func NewCoverHandler(db *sql.DB, imagesDir string, sessionStore *cache.SessionStore, covers *metadata.CoverManager) *CoverHandler {
+func NewCoverHandler(db *sql.DB, imagesDir, cacheDir string, sessionStore *cache.SessionStore, covers *metadata.CoverManager) *CoverHandler {
 	if covers == nil {
 		// Standalone fallback (tests): no platform chain for network
 		// covers; the server always passes the shared manager.
@@ -40,6 +48,8 @@ func NewCoverHandler(db *sql.DB, imagesDir string, sessionStore *cache.SessionSt
 		images:       repository.NewImageRepo(db),
 		perm:         middleware.NewPermissionChecker(db),
 		covers:       covers,
+		previews:     coverPreviews{dir: coverPreviewDir(cacheDir), items: make(map[string]coverPreview)},
+		saveSlots:    make(chan struct{}, 2),
 	}
 }
 
@@ -142,9 +152,37 @@ func (h *CoverHandler) Serve(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	if !metadata.CoverFileExists(p) && metadata.CoverFileExists(img.Path) {
+		p = img.Path
+	}
 	if !metadata.CoverFileExists(p) {
 		http.Error(w, "cover not found", http.StatusNotFound)
 		return
 	}
-	http.ServeFile(w, r, p)
+	file, err := os.Open(p)
+	if errors.Is(err, os.ErrNotExist) {
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		http.Error(w, "could not open cover", http.StatusInternalServerError)
+		return
+	}
+	defer file.Close()
+	// Hash the opened representation, then serve that same file descriptor.
+	// A restored thumbnail and its original fallback have different bytes.
+	hash := sha256.New()
+	if _, err := io.Copy(hash, file); err != nil {
+		http.Error(w, "could not read cover", http.StatusInternalServerError)
+		return
+	}
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		http.Error(w, "could not read cover", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Cache-Control", "private, no-cache")
+	w.Header().Set("ETag", fmt.Sprintf(`"%x"`, hash.Sum(nil)))
+	// Do not use a second, timestamp-based validator for a URL whose
+	// selected representation can change without advancing its mtime.
+	http.ServeContent(w, r, filepath.Base(p), time.Time{}, file)
 }

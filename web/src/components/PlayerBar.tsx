@@ -610,10 +610,13 @@ export default function PlayerBar() {
           <div className="flex items-center gap-3 w-72">
             {track ? (
               <>
-                <div className="w-10 h-10 rounded bg-zinc-800 flex-shrink-0 flex items-center justify-center text-xs text-zinc-500 overflow-hidden">
+                <div
+                  key={`${track.cover_image_id}:${track.coverRevision}`}
+                  className="w-10 h-10 rounded bg-zinc-800 flex-shrink-0 flex items-center justify-center text-xs text-zinc-500 overflow-hidden"
+                >
                   {track.cover_image_id ? (
                     <img
-                      src={coverImageUrl(track.cover_image_id, 64)}
+                      src={coverImageUrl(track.cover_image_id, 64, track.coverRevision)}
                       alt={track.title}
                       className="w-full h-full object-cover"
                       onError={(e) => {

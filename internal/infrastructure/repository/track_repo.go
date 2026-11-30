@@ -499,15 +499,16 @@ func (r *TrackRepo) Update(ctx context.Context, track *domain.Track) error {
 		return err
 	}
 	// Scanner/metadata snapshots must not clear a saved user slot or overwrite
-	// the offset edited through UpdateLyricsOffset.
+	// the offset edited through UpdateLyricsOffset. Cover changes also have
+	// dedicated writes so a stale track snapshot cannot undo a manual save.
 	_, err = tx.ExecContext(ctx,
-		`UPDATE tracks SET title=$1, cover_image_id=$2,
-		 duration=$3, bit_rate=$4, sample_rate=$5, channels=$6,
-		 file_path=$7, file_size=$8, file_format=$9, audio_codec=$10, external_id=$11, metadata_source=$12, external_ids=$13, acoust_id=$14,
-		 hash=$15, lyrics_mask=($16::smallint & ~$24::smallint) | (lyrics_mask & $24::smallint), heat=$17, play_count=$18,
-		 last_played_at=$19, metadata=$20, version=$21, version_label=$22, updated_at=NOW()
-		 WHERE id=$23`,
-		track.Title, track.CoverImageID,
+		`UPDATE tracks SET title=$1,
+		 duration=$2, bit_rate=$3, sample_rate=$4, channels=$5,
+		 file_path=$6, file_size=$7, file_format=$8, audio_codec=$9, external_id=$10, metadata_source=$11, external_ids=$12, acoust_id=$13,
+		 hash=$14, lyrics_mask=($15::smallint & ~$23::smallint) | (lyrics_mask & $23::smallint), heat=$16, play_count=$17,
+		 last_played_at=$18, metadata=$19, version=$20, version_label=$21, updated_at=NOW()
+		 WHERE id=$22`,
+		track.Title,
 		track.Duration, track.BitRate, track.SampleRate, track.Channels,
 		track.FilePath, track.FileSize, track.FileFormat, track.AudioCodec, track.ExternalID, sourceOrDefault(track.MetadataSource), ext, track.AcoustID,
 		track.Hash, track.LyricsMask, track.Heat, track.PlayCount,
@@ -578,6 +579,12 @@ func (r *TrackRepo) SetCoverImage(ctx context.Context, trackID, imageID string) 
 		`UPDATE tracks SET cover_image_id=$1, updated_at=NOW() WHERE id=$2`,
 		imageID, trackID)
 	return err
+}
+
+func (r *TrackRepo) Exists(ctx context.Context, id string) (bool, error) {
+	var exists bool
+	err := r.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM tracks WHERE id=$1)`, id).Scan(&exists)
+	return exists, err
 }
 
 func (r *TrackRepo) UpdateLyricsOffset(ctx context.Context, trackID string, offset float64) error {
@@ -653,6 +660,33 @@ func (r *TrackRepo) FindIDByFilePath(ctx context.Context, path, libraryID string
 func (r *TrackRepo) DeleteByID(ctx context.Context, trackID string) error {
 	_, err := r.db.ExecContext(ctx, `DELETE FROM tracks WHERE id = $1`, trackID)
 	return err
+}
+
+// DeleteWithCoverCleanup removes a missing track and records its image paths
+// in the same transaction, before dropping the image rows.
+func (r *TrackRepo) DeleteWithCoverCleanup(ctx context.Context, trackID string) error {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM tracks WHERE id=$1`, trackID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `WITH removed AS (
+		DELETE FROM images
+		WHERE (owner_type='track' AND owner_id=$1)
+		   OR (owner_type='album' AND path IN (SELECT path FROM images WHERE owner_type='track' AND owner_id=$1))
+		RETURNING path, variants
+	), paths AS (
+		SELECT path FROM removed
+		UNION SELECT variant->>'path' FROM removed,
+			jsonb_array_elements(COALESCE(NULLIF(variants, 'null'::jsonb), '[]'::jsonb)) AS variant
+	)
+	INSERT INTO obsolete_cover_files(path) SELECT path FROM paths WHERE path <> '' ON CONFLICT DO NOTHING`, trackID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (r *TrackRepo) ReplaceTrackArtists(ctx context.Context, trackID string, artists []*domain.TrackArtist) error {

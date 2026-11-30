@@ -53,7 +53,7 @@ export default function PlayerPage() {
               <div className="w-10 h-10 rounded bg-zinc-800 flex-shrink-0 overflow-hidden mr-3">
                 {t.cover_image_id ? (
                   <img
-                    src={coverImageUrl(t.cover_image_id, 64)}
+                    src={coverImageUrl(t.cover_image_id, 64, t.coverRevision)}
                     alt=""
                     className="w-full h-full object-cover"
                   />

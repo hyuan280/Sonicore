@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -219,6 +220,16 @@ func New(cfg *config.Config) (*Server, error) {
 	// manager, so it must exist before plugin discovery starts.
 	sched := task.NewScheduler(task.NewTaskStateStore(repository.NewTaskStateRepo(db)))
 	authLimiter := middleware.NewRateLimiter(10, time.Minute)
+	if err := sched.Register(task.Spec{
+		ID: "cover_cleanup", Source: "system", Provider: "metadata",
+		Name: "封面缓存清理", Interval: 5 * time.Minute,
+	}, func(ctx context.Context) error {
+		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		return errors.Join(rest.SweepCoverPreviewFiles(cfg.Data.CacheDir), covers.SweepObsoleteCoverFiles(ctx), covers.SweepCoverStagingFiles(ctx))
+	}); err != nil {
+		return nil, fmt.Errorf("register task cover_cleanup: %w", err)
+	}
 	if err := sched.Register(task.Spec{
 		ID:       "transcode_cache_cleanup",
 		Source:   "system",
@@ -443,8 +454,14 @@ func registerRoutes(r *mux.Router, db *sql.DB, jwtService *auth.JWTService, toke
 	api.HandleFunc("/s/{session}/{id}", streamHandler.ServeStream).Methods("GET")
 	api.HandleFunc("/s/{session}/{id}/transcode-status", streamHandler.ServeTranscodeStatus).Methods("GET")
 
-	coverHandler := rest.NewCoverHandler(db, cfg.Data.ImagesDir, sessionStore, covers)
+	coverHandler := rest.NewCoverHandler(db, cfg.Data.ImagesDir, cfg.Data.CacheDir, sessionStore, covers)
 	api.HandleFunc("/c/{session}/{imageId}", coverHandler.Serve).Methods("GET")
+	protected.HandleFunc("/data/tracks/{trackId}/cover", coverHandler.EditState).Methods("GET")
+	protected.HandleFunc("/data/tracks/{trackId}/cover", coverHandler.SaveCover).Methods("PUT")
+	protected.HandleFunc("/data/tracks/{trackId}/cover/current", coverHandler.EditCurrent).Methods("GET")
+	protected.HandleFunc("/data/tracks/{trackId}/cover/previews", coverHandler.CreatePreview).Methods("POST")
+	protected.HandleFunc("/data/tracks/{trackId}/cover/previews/{previewId}", coverHandler.GetPreview).Methods("GET")
+	protected.HandleFunc("/data/tracks/{trackId}/cover/previews/{previewId}", coverHandler.DiscardPreview).Methods("DELETE")
 
 	userData := rest.NewUserDataHandler(db, playMarkers)
 	protected.HandleFunc("/user/favorites/list", userData.ListFavorites).Methods("GET")

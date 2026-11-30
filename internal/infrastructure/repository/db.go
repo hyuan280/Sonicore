@@ -90,11 +90,16 @@ func RunMigrations(db *sql.DB) error {
 		)
 	);
 	CREATE INDEX IF NOT EXISTS idx_images_owner ON images(owner_type, owner_id);
+	ALTER TABLE images ADD COLUMN IF NOT EXISTS manually_selected BOOLEAN NOT NULL DEFAULT FALSE;
 	CREATE INDEX IF NOT EXISTS idx_images_owner_path ON images(owner_type, path);
 	CREATE INDEX IF NOT EXISTS idx_images_hash ON images(hash);
 	-- SharedPaths (orphan sweep) filters on path alone, which cannot use
 	-- the (owner_type, path) composite index's leftmost prefix.
 	CREATE INDEX IF NOT EXISTS idx_images_path ON images(path);
+	CREATE TABLE IF NOT EXISTS obsolete_cover_files (
+		path TEXT PRIMARY KEY,
+		queued_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+	);
 
 	CREATE TABLE IF NOT EXISTS artists (
 		id         VARCHAR(26) PRIMARY KEY,
