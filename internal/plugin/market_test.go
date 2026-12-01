@@ -657,6 +657,35 @@ func TestReconcileDeletesStaleLocalPlugin(t *testing.T) {
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
+func TestReconcileSkipsUnavailableStorage(t *testing.T) {
+	mkt, root, _, _, mock := newTestMarket(t)
+	mkt.pluginsDir = filepath.Join(root, "volume")
+	require.NoError(t, os.WriteFile(mkt.pluginsDir, nil, 0600))
+	require.ErrorContains(t, mkt.Reconcile(context.Background()), "read plugin storage")
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestReconcileRetainsRecordsWhenStorageIsReplaced(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "plugins")
+	require.NoError(t, os.Mkdir(root, 0755))
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherFunc(func(_, _ string) error {
+		if err := os.Rename(root, filepath.Join(base, "old-plugins")); err != nil {
+			return err
+		}
+		return os.Mkdir(root, 0755)
+	})))
+	require.NoError(t, err)
+	defer db.Close()
+	mkt := NewMarket(root, t.TempDir(), NewRepo(db), nil)
+	mock.ExpectQuery("list installed plugins").WithArgs(true).WillReturnRows(sqlmock.NewRows([]string{
+		"id", "name", "version", "description", "source", "enabled", "status", "status_msg", "has_page", "installed", "dir", "update_available", "updated_at",
+	}).AddRow("demo", "demo", "1.0.0", "", "local", true, "ok", "", false, true, "demo", false, time.Now()))
+
+	require.ErrorContains(t, mkt.Reconcile(context.Background()), "plugin storage changed")
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
 func TestReconcileRemovesMarketPluginWhenRepoGone(t *testing.T) {
 	mkt, _, _, _, mock := newTestMarket(t)
 	ctx := context.Background()

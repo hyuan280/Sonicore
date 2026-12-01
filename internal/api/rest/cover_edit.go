@@ -16,6 +16,7 @@ import (
 	"github.com/gorilla/mux"
 
 	"github.com/sonicore/server/internal/api/middleware"
+	"github.com/sonicore/server/internal/config"
 	"github.com/sonicore/server/internal/core/domain"
 	"github.com/sonicore/server/internal/infrastructure/logger"
 	"github.com/sonicore/server/internal/infrastructure/metadata"
@@ -80,7 +81,7 @@ func (p *coverPreviews) reserve(user, track, source, fingerprint string) (string
 }
 
 func (p *coverPreviews) add(user, track, source, fingerprint string, data []byte) (string, error) {
-	if err := os.MkdirAll(p.dir, 0700); err != nil {
+	if err := os.MkdirAll(p.dir, 0755); err != nil {
 		return "", err
 	}
 	file, err := os.CreateTemp(p.dir, "cover-*.jpg")
@@ -114,12 +115,8 @@ func (p *coverPreviews) discard(id string) {
 	}
 }
 
-func coverPreviewDir(cacheDir string) string {
-	return filepath.Join(cacheDir, "images", "cover-previews")
-}
-
 func SweepCoverPreviewFiles(cacheDir string) error {
-	dir := coverPreviewDir(cacheDir)
+	dir := config.CoverPreviewDir(cacheDir)
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil

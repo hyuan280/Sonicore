@@ -5,6 +5,7 @@ import { isAdmin, useAuth } from "../stores/auth";
 import { Server, SquareLibrary, Speaker, Database, Bell, Globe, Users } from "lucide-react";
 import { ROUTES, SETTINGS_TABS, SETTINGS_TAB_STORAGE_KEY, settingsPath } from "../lib/constants";
 import LanguageSwitcher from "../components/LanguageSwitcher";
+import { useSystemWarnings } from "../hooks/systemWarnings";
 
 export default function SettingsPage() {
   // Subscribe to the auth store so the guard re-runs when the role changes
@@ -17,6 +18,7 @@ export default function SettingsPage() {
 function SettingsPageInner() {
   const { t } = useTranslation();
   const location = useLocation();
+  const { warnings } = useSystemWarnings();
 
   // Remember the current tab so re-entering settings resumes it.
   useEffect(() => {
@@ -33,6 +35,7 @@ function SettingsPageInner() {
       to: settingsPath(SETTINGS_TABS.system),
       icon: Server,
       label: t("settings.tabs.system"),
+      hasError: warnings.some((warning) => warning.severity === "error"),
     },
     {
       to: settingsPath(SETTINGS_TABS.libraries),
@@ -78,16 +81,19 @@ function SettingsPageInner() {
           <NavLink
             key={tab.to}
             to={tab.to}
-            className={({ isActive }) =>
-              `flex items-center gap-2 px-3 py-2 text-sm border-b-2 -mb-px whitespace-nowrap transition-colors ${
-                isActive
-                  ? "border-green-500 text-green-500"
-                  : "border-transparent text-zinc-400 hover:text-white"
-              }`
-            }
+            className={({ isActive }) => {
+              const base =
+                "flex items-center gap-2 px-3 py-2 text-sm border-b-2 -mb-px whitespace-nowrap transition-colors";
+              if (tab.hasError) {
+                return `${base} ${isActive ? "border-red-500" : "border-transparent"} text-red-400`;
+              }
+              if (isActive) return `${base} border-green-500 text-green-500`;
+              return `${base} border-transparent text-zinc-400 hover:text-white`;
+            }}
           >
             <tab.icon className="w-4 h-4" />
             {tab.label}
+            {tab.hasError && <span className="sr-only">{t("admin.systemWarnings.error")}</span>}
           </NavLink>
         ))}
       </div>

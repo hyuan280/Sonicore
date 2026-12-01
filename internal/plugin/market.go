@@ -746,48 +746,118 @@ func (m *Market) UpdatePlugin(ctx context.Context, id string) error {
 }
 
 // Reconcile reconciles the plugin_instances rows against the on-disk plugin
-// directories, run once at startup. A deleted local/manual plugin has its
+// directories. A deleted local/manual plugin has its
 // load record removed; a deleted market plugin is re-downloaded from its
 // source repo (or its record removed when the repo/plugin is gone).
 func (m *Market) Reconcile(ctx context.Context) error {
+	root, err := os.Open(m.pluginsDir)
+	if err != nil {
+		return fmt.Errorf("open plugin storage: %w", err)
+	}
+	defer root.Close()
+	original, err := root.Stat()
+	if err != nil {
+		return err
+	}
+	if !original.IsDir() {
+		return fmt.Errorf("read plugin storage: %s is not a directory", m.pluginsDir)
+	}
+	if _, err := root.ReadDir(1); err != nil && !errors.Is(err, io.EOF) {
+		return fmt.Errorf("read plugin storage: %w", err)
+	}
+	verifyStorage := func() error {
+		current, err := os.Open(m.pluginsDir)
+		if err != nil {
+			return fmt.Errorf("reopen plugin storage: %w", err)
+		}
+		defer current.Close()
+		info, err := current.Stat()
+		if err != nil {
+			return err
+		}
+		if !os.SameFile(original, info) {
+			return fmt.Errorf("plugin storage changed during reconciliation: %s", m.pluginsDir)
+		}
+		if _, err := current.ReadDir(1); err != nil && !errors.Is(err, io.EOF) {
+			return fmt.Errorf("recheck plugin storage: %w", err)
+		}
+		return nil
+	}
 	installed, err := m.repo.List(ctx)
 	if err != nil {
 		return fmt.Errorf("list installed plugins: %w", err)
 	}
+	var reconcileErrors []error
 	for i := range installed {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		inst := &installed[i]
 		dirName := inst.Dir
 		if dirName == "" {
 			dirName = inst.ID
 		}
-		if _, statErr := os.Stat(filepath.Join(m.pluginsDir, dirName)); statErr == nil {
+		target := filepath.Join(m.pluginsDir, dirName)
+		if info, err := os.Lstat(target); !errors.Is(err, os.ErrNotExist) {
+			if err != nil {
+				logger.Warn("[plugin-market] check plugin %s: %v", inst.ID, err)
+			} else if info.Mode()&os.ModeSymlink != 0 {
+				if _, err := os.Stat(target); err != nil {
+					logger.Warn("[plugin-market] plugin %s has an inaccessible symbolic link: %v", inst.ID, err)
+				}
+			} else if !info.IsDir() {
+				logger.Warn("[plugin-market] plugin %s path is not a directory: %s", inst.ID, target)
+			}
 			continue
+		}
+		if err := verifyStorage(); err != nil {
+			return err
 		}
 		if inst.Source == "" || inst.Source == "local" || inst.Source == "manual" {
 			if delErr := m.repo.Delete(ctx, inst.ID); delErr != nil {
-				logger.Warn("[plugin-market] remove stale local plugin %s: %v", inst.ID, delErr)
+				reconcileErrors = append(reconcileErrors, fmt.Errorf("remove stale local plugin %s: %w", inst.ID, delErr))
 			} else {
 				logger.Info("[plugin-market] removed stale local plugin %s (directory gone)", inst.ID)
 			}
 			continue
 		}
-		if recErr := m.recoverMarketPlugin(ctx, inst); recErr != nil {
-			logger.Error("[plugin-market] recover plugin %s: %v", inst.ID, recErr)
+		if recErr := m.recoverMarketPlugin(ctx, inst, target, verifyStorage); recErr != nil {
+			if err := verifyStorage(); err != nil {
+				return err
+			}
+			reconcileErrors = append(reconcileErrors, fmt.Errorf("recover plugin %s: %w", inst.ID, recErr))
 		}
 	}
-	return nil
+	return errors.Join(append(reconcileErrors, verifyStorage())...)
 }
 
 // recoverMarketPlugin re-downloads a deleted market plugin from its source
 // repo. When the repo was removed it drops the row; a disabled repo or a
 // transient failure leaves the row in place for the next pass.
-func (m *Market) recoverMarketPlugin(ctx context.Context, inst *Instance) error {
+func (m *Market) recoverMarketPlugin(ctx context.Context, inst *Instance, target string, verifyStorage func() error) error {
+	removeMissing := func() (bool, error) {
+		if _, err := os.Lstat(target); err == nil {
+			return false, nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return false, err
+		}
+		if err := verifyStorage(); err != nil {
+			return false, err
+		}
+		if err := m.repo.Delete(ctx, inst.ID); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
 	row, err := m.repoByName(ctx, inst.Source)
 	if errors.Is(err, ErrRepoNotFound) {
-		if delErr := m.repo.Delete(ctx, inst.ID); delErr != nil {
+		removed, delErr := removeMissing()
+		if delErr != nil {
 			return fmt.Errorf("delete unrecoverable plugin %s: %w", inst.ID, delErr)
 		}
-		logger.Info("[plugin-market] removed plugin %s (repo %s no longer exists)", inst.ID, inst.Source)
+		if removed {
+			logger.Info("[plugin-market] removed plugin %s (repo %s no longer exists)", inst.ID, inst.Source)
+		}
 		return nil
 	}
 	if err != nil {
@@ -799,10 +869,13 @@ func (m *Market) recoverMarketPlugin(ctx context.Context, inst *Instance) error 
 	}
 	entry := findPlugin(catalog, inst.ID)
 	if entry == nil {
-		if delErr := m.repo.Delete(ctx, inst.ID); delErr != nil {
+		removed, delErr := removeMissing()
+		if delErr != nil {
 			return fmt.Errorf("delete removed plugin %s: %w", inst.ID, delErr)
 		}
-		logger.Info("[plugin-market] removed plugin %s (no longer in repo %s)", inst.ID, inst.Source)
+		if removed {
+			logger.Info("[plugin-market] removed plugin %s (no longer in repo %s)", inst.ID, inst.Source)
+		}
 		return nil
 	}
 	if err := m.recoverPlugin(ctx, inst, entry, row.URL); err != nil {
@@ -825,9 +898,11 @@ func (m *Market) recoverPlugin(ctx context.Context, inst *Instance, entry *RepoP
 		dirName = inst.ID
 	}
 	target := filepath.Join(m.pluginsDir, dirName)
-	if _, err := os.Stat(target); err == nil {
+	if _, err := os.Lstat(target); err == nil {
 		// The directory reappeared (concurrent install/restore): nothing to do.
 		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("check plugin directory before restore: %w", err)
 	}
 	root, tmp, err := m.fetchAndExtract(ctx, entry, inst.ID, repoURL)
 	if err != nil {

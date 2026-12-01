@@ -283,6 +283,16 @@
   "admin": {
     "administration": "Administration",
     "serverSettings": "Server Settings",
+    "systemWarnings": {
+      "title": "System warnings",
+      "recheck": "Recheck",
+      "checking": "Checking system status…",
+      "empty": "No system issues found.",
+      "info": "Info",
+      "warning": "Warning",
+      "error": "Error",
+      "library": "Library ID: {{id}}"
+    },
     "allowRegistration": "Allow Registration",
     "allowRegistrationDesc": "Allow new users to create accounts",
     "musicbrainz": "MusicBrainz",

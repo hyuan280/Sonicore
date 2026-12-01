@@ -44,6 +44,28 @@ func TestOpenPluginLogInvalidName(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestOpenPluginLogAppendsInReadOnlyDirectory(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory write permission bits")
+	}
+	dataDir := t.TempDir()
+	path := PluginLogPath(dataDir, "demo")
+	dir := filepath.Dir(path)
+	require.NoError(t, os.MkdirAll(dir, 0755))
+	require.NoError(t, os.WriteFile(path, []byte("existing\n"), 0600))
+	require.NoError(t, os.Chmod(dir, 0555))
+	t.Cleanup(func() { require.NoError(t, os.Chmod(dir, 0755)) })
+	require.NoError(t, Init(Config{Level: "info", DataDir: dataDir}))
+	log, closer, err := OpenPluginLog("demo")
+	require.NoError(t, err)
+	defer closer.Close()
+	log.Info("appended")
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Contains(t, string(data), "existing\n")
+	require.Contains(t, string(data), "appended")
+}
+
 func TestPluginLogPath(t *testing.T) {
 	require.Equal(t, "", PluginLogPath("/data", ".."))
 	require.Equal(t, "", PluginLogPath("/data", "."))

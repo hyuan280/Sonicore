@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -66,7 +67,156 @@ type Server struct {
 	plugins *pluginmgr.Manager
 }
 
+func systemWarnings(ctx context.Context, db *sql.DB, cfg *config.Config) ([]config.SystemWarning, error) {
+	warnings := cfg.CheckStorageDirs(ctx)
+	addWarning := func(path string, err error) {
+		if err != nil {
+			warnings = append(warnings, config.SystemWarning{Severity: config.SeverityWarning, Path: path, Message: err.Error()})
+		}
+	}
+	checkOptionalDir := func(dir string) {
+		if ctx.Err() == nil {
+			addWarning(dir, config.InitWritableDir(dir))
+		}
+	}
+	if cfg.Log.FileOutput {
+		path := cfg.Log.OutputPath(cfg.Data.DataDir)
+		checkOptionalDir(filepath.Dir(path))
+		if ctx.Err() == nil {
+			addWarning(path, checkLogAppend(path))
+		}
+	}
+	pluginsDir := filepath.Join(cfg.Data.DataDir, "plugins")
+	if ctx.Err() == nil {
+		if err := config.CheckReadableDir(pluginsDir); err != nil {
+			addWarning(pluginsDir, err)
+		} else if ctx.Err() == nil {
+			addWarning(pluginsDir, config.CheckWritableDir(pluginsDir))
+		}
+	}
+	checkOptionalDir(logger.PluginLogDir(cfg.Data.DataDir))
+	if err := ctx.Err(); err != nil {
+		return warnings, err
+	}
+	libraries, err := repository.NewLibraryRepo(db).FindAll(ctx)
+	if err != nil {
+		return warnings, fmt.Errorf("could not check library storage: %w", err)
+	}
+	for _, lib := range libraries {
+		for _, root := range []string{cfg.Data.ImagesDir, cfg.Data.LyricsDir} {
+			if err := ctx.Err(); err != nil {
+				return warnings, err
+			}
+			dir := filepath.Join(root, lib.ID)
+			// Missing directories are created by the first write. The roots
+			// have already been checked, so only probe existing directories.
+			if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err := config.CheckWritableDir(dir); err != nil {
+				warnings = append(warnings, config.SystemWarning{Severity: config.SeverityError, Path: dir, LibraryID: lib.ID, Message: err.Error()})
+			}
+		}
+	}
+	installed, err := pluginmgr.NewRepo(db).List(ctx)
+	if err != nil {
+		return warnings, fmt.Errorf("could not check plugin logs: %w", err)
+	}
+	for _, plugin := range installed {
+		if err := ctx.Err(); err != nil {
+			return warnings, err
+		}
+		if path := logger.PluginLogPath(cfg.Data.DataDir, plugin.ID); path != "" {
+			addWarning(path, checkLogAppend(path))
+		}
+	}
+	return warnings, nil
+}
+
+func checkLogAppend(path string) error {
+	info, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		if _, linkErr := os.Lstat(path); errors.Is(linkErr, os.ErrNotExist) {
+			return nil
+		}
+	}
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("log target %q is not a regular file", path)
+	}
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return err
+	}
+	return file.Close()
+}
+
+func newSystemWarningsHandler(initial []config.SystemWarning, check func(context.Context) ([]config.SystemWarning, error)) http.HandlerFunc {
+	return systemWarningsHandlerWithTimeout(initial, check, 10*time.Second)
+}
+
+func systemWarningsHandlerWithTimeout(initial []config.SystemWarning, check func(context.Context) ([]config.SystemWarning, error), timeout time.Duration) http.HandlerFunc {
+	var warningSnapshot atomic.Pointer[[]config.SystemWarning]
+	storeWarnings := func(warnings []config.SystemWarning) {
+		if warnings == nil {
+			warnings = []config.SystemWarning{}
+		}
+		warningSnapshot.Store(&warnings)
+	}
+	storeWarnings(initial)
+	var checkingWarnings atomic.Bool
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if r.Method == http.MethodPost {
+			if !checkingWarnings.CompareAndSwap(false, true) {
+				http.Error(w, "System check already running", http.StatusConflict)
+				return
+			}
+			ctx, cancel := context.WithTimeout(r.Context(), timeout)
+			defer cancel()
+			done := make(chan error, 1)
+			// Keep the slot until the actual filesystem work exits. A hung
+			// mount may strand one worker, but cannot accumulate requests.
+			go func() {
+				var err error
+				defer func() { done <- err }()
+				defer checkingWarnings.Store(false)
+				var warnings []config.SystemWarning
+				warnings, err = check(ctx)
+				if err == nil && ctx.Err() == nil {
+					storeWarnings(warnings)
+				}
+			}()
+			select {
+			case <-ctx.Done():
+				if r.Context().Err() == nil {
+					http.Error(w, "System check timed out", http.StatusGatewayTimeout)
+				}
+				return
+			case err := <-done:
+				if ctx.Err() != nil {
+					if r.Context().Err() == nil {
+						http.Error(w, "System check timed out", http.StatusGatewayTimeout)
+					}
+					return
+				}
+				if err != nil {
+					logger.Warn("[storage] %v", err)
+					http.Error(w, "System check could not be completed", http.StatusServiceUnavailable)
+					return
+				}
+			}
+		}
+		writeJSON(w, http.StatusOK, *warningSnapshot.Load())
+	}
+}
+
 func New(cfg *config.Config) (*Server, error) {
+	resolved := *cfg
+	resolved.Data = cfg.Data.WithStorageDefaults()
+	cfg = &resolved
 	db, err := repository.NewDB(cfg.Database)
 	if err != nil {
 		return nil, fmt.Errorf("database: %w", err)
@@ -75,12 +225,37 @@ func New(cfg *config.Config) (*Server, error) {
 	if err := repository.RunMigrations(db); err != nil {
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
-
-	if err := cfg.InitDirs(); err != nil {
-		return nil, fmt.Errorf("init dirs: %w", err)
+	pluginsDir := filepath.Join(cfg.Data.DataDir, "plugins")
+	pluginRepo := pluginmgr.NewRepo(db)
+	// Only provision a missing directory on a fresh installation. Creating
+	// an empty replacement for a missing mount could erase installed records.
+	if _, err := os.Lstat(pluginsDir); errors.Is(err, os.ErrNotExist) {
+		if installed, err := pluginRepo.List(context.Background()); err == nil && len(installed) == 0 {
+			if err := os.MkdirAll(pluginsDir, 0755); err != nil {
+				logger.Warn("[plugin] create installation directory: %v", err)
+			}
+		}
 	}
+	warnings, err := systemWarnings(context.Background(), db, cfg)
+	if err != nil {
+		warnings = append(warnings, config.SystemWarning{Severity: config.SeverityWarning, Message: err.Error()})
+	}
+	warningsHandler := newSystemWarningsHandler(warnings, func(ctx context.Context) ([]config.SystemWarning, error) {
+		return systemWarnings(ctx, db, cfg)
+	})
+	for _, warning := range warnings {
+		switch warning.Severity {
+		case config.SeverityError:
+			logger.Error("[storage] %s", warning.Message)
+		case config.SeverityWarning:
+			logger.Warn("[storage] %s", warning.Message)
+		default:
+			logger.Info("[storage] %s", warning.Message)
+		}
+	}
+
 	if err := transcoder.Init(cfg.Data.CacheDir); err != nil {
-		return nil, fmt.Errorf("transcoder init: %w", err)
+		logger.Error("[transcoder] init: %v", err)
 	}
 
 	vk := cache.NewValkey(cfg.Redis)
@@ -260,8 +435,6 @@ func New(cfg *config.Config) (*Server, error) {
 	// Plugin channels are wired through the generic notification channel
 	// control, so the notification subsystem cannot tell plugins apart from
 	// built-in channels.
-	pluginsDir := filepath.Join(cfg.Data.DataDir, "plugins")
-	pluginRepo := pluginmgr.NewRepo(db)
 	pluginManager := pluginmgr.NewManager(
 		pluginsDir,
 		pluginRepo,
@@ -270,8 +443,12 @@ func New(cfg *config.Config) (*Server, error) {
 		notifService.UnregisterNotifier,
 		sched,
 	)
-	if err := pluginManager.Start(context.Background()); err != nil {
-		logger.Warn("[plugin] plugin manager start: %v", err)
+	startPlugins := func(ctx context.Context) error {
+		return pluginManager.StartExisting(ctx)
+	}
+	pluginStartErr := startPlugins(context.Background())
+	if pluginStartErr != nil {
+		logger.Warn("[plugin] plugin manager start: %v", pluginStartErr)
 	}
 
 	// Marketplace: built-in official repos are seeded from
@@ -312,21 +489,37 @@ func New(cfg *config.Config) (*Server, error) {
 	if err := marketSvc.SeedOfficialRepos(context.Background()); err != nil {
 		logger.Warn("[plugin-market] seed official repos: %v", err)
 	}
+	var reconciliationMu sync.Mutex
+	reconciled := false
+	syncAndReconcile := func(ctx context.Context) error {
+		syncErr := marketSvc.Sync(ctx)
+		reconciliationMu.Lock()
+		defer reconciliationMu.Unlock()
+		if reconciled {
+			return syncErr
+		}
+		if pluginStartErr != nil {
+			pluginStartErr = startPlugins(ctx)
+			if pluginStartErr != nil {
+				return errors.Join(syncErr, pluginStartErr)
+			}
+		}
+		err := marketSvc.Reconcile(ctx)
+		reconciled = err == nil
+		return errors.Join(syncErr, err)
+	}
 	if err := sched.Register(task.Spec{
 		ID:       "plugin_repo_sync",
 		Source:   "system",
 		Provider: "plugin",
 		Name:     "插件仓库同步",
 		Interval: 6 * time.Hour,
-	}, marketSvc.Sync); err != nil {
+	}, syncAndReconcile); err != nil {
 		return nil, fmt.Errorf("register task plugin_repo_sync: %w", err)
 	}
 	go func() {
-		if err := marketSvc.Sync(context.Background()); err != nil {
-			logger.Warn("[plugin-market] initial repo sync: %v", err)
-		}
-		if err := marketSvc.Reconcile(context.Background()); err != nil {
-			logger.Warn("[plugin-market] reconcile: %v", err)
+		if err := syncAndReconcile(context.Background()); err != nil {
+			logger.Warn("[plugin-market] initial sync and reconciliation: %v", err)
 		}
 	}()
 
@@ -336,7 +529,7 @@ func New(cfg *config.Config) (*Server, error) {
 
 	router := mux.NewRouter()
 	middleware.SetTrustedProxies(cfg.Server.TrustedProxies)
-	registerRoutes(router, db, jwtService, tokenStore, sessionStore, playMarkers, scannerService, notifService, downloadManager, engineManager, wsHub, refreshExp, cfg, platformProviders, neteaseProvider, covers, enc, mbClient, sched, authLimiter, pluginManager, marketSvc)
+	registerRoutes(router, db, jwtService, tokenStore, sessionStore, playMarkers, scannerService, notifService, downloadManager, engineManager, wsHub, refreshExp, cfg, platformProviders, neteaseProvider, covers, enc, mbClient, sched, authLimiter, pluginManager, marketSvc, warningsHandler)
 
 	addr := fmt.Sprintf("%s:%d", cfg.Server.Host, cfg.Server.Port)
 	httpSrv := &http.Server{
@@ -358,7 +551,7 @@ func New(cfg *config.Config) (*Server, error) {
 	}, nil
 }
 
-func registerRoutes(r *mux.Router, db *sql.DB, jwtService *auth.JWTService, tokenStore *cache.TokenStore, sessionStore *cache.SessionStore, playMarkers *cache.PlayMarkerStore, scannerService *service.ScannerService, notifService *service.NotificationService, downloadManager *download.Manager, engineManager *player.EngineManager, wsHub *ws.Hub, refreshExp time.Duration, cfg *config.Config, platformProviders map[string]port.PlatformProvider, neteaseProvider *netease.Provider, covers *metadata.CoverManager, enc *secrets.Encryptor, mbClient *metadata.MBClient, taskSched *task.Scheduler, authLimiter *middleware.RateLimiter, pluginManager *pluginmgr.Manager, marketSvc *pluginmgr.Market) {
+func registerRoutes(r *mux.Router, db *sql.DB, jwtService *auth.JWTService, tokenStore *cache.TokenStore, sessionStore *cache.SessionStore, playMarkers *cache.PlayMarkerStore, scannerService *service.ScannerService, notifService *service.NotificationService, downloadManager *download.Manager, engineManager *player.EngineManager, wsHub *ws.Hub, refreshExp time.Duration, cfg *config.Config, platformProviders map[string]port.PlatformProvider, neteaseProvider *netease.Provider, covers *metadata.CoverManager, enc *secrets.Encryptor, mbClient *metadata.MBClient, taskSched *task.Scheduler, authLimiter *middleware.RateLimiter, pluginManager *pluginmgr.Manager, marketSvc *pluginmgr.Market, warningsHandler http.HandlerFunc) {
 	r.Use(corsMiddleware)
 	r.Use(loggingMiddleware)
 
@@ -552,6 +745,7 @@ func registerRoutes(r *mux.Router, db *sql.DB, jwtService *auth.JWTService, toke
 	admin := r.PathPrefix("/api/admin").Subrouter()
 	admin.Use(authenticate)
 	admin.Use(rest.AdminOnly)
+	admin.HandleFunc("/system/warnings", warningsHandler).Methods("GET", "POST")
 	admin.HandleFunc("/users", adminHandler.ListUsers).Methods("GET")
 	admin.HandleFunc("/users/{id}/role", adminHandler.UpdateUserRole).Methods("PUT")
 	admin.HandleFunc("/users/{id}/avatar", adminHandler.GetUserAvatar).Methods("GET")

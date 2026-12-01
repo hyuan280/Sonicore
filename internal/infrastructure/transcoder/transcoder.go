@@ -51,42 +51,20 @@ var browserNativeCodecs = map[string]bool{
 var (
 	cacheDir string
 	initOnce sync.Once
-
-	inflightMu sync.Mutex
-	inflight   = map[string]chan struct{}{}
 )
 
-// lockInflight dedupes concurrent transcodes of the same cache path. If another
-// request is already transcoding the path, it blocks until that finishes and
-// returns a no-op release (the caller must re-check the cache afterwards).
-func lockInflight(key string) func() {
-	inflightMu.Lock()
-	if ch, ok := inflight[key]; ok {
-		inflightMu.Unlock()
-		<-ch
-		return func() {}
-	}
-	ch := make(chan struct{})
-	inflight[key] = ch
-	inflightMu.Unlock()
-	return func() {
-		inflightMu.Lock()
-		delete(inflight, key)
-		close(ch)
-		inflightMu.Unlock()
-	}
-}
-
 func Init(dir string) error {
-	var err error
 	initOnce.Do(func() {
 		cacheDir = filepath.Join(dir, "transcode")
-		if mkErr := os.MkdirAll(cacheDir, 0755); mkErr != nil {
-			err = fmt.Errorf("transcoder cache dir: %w", mkErr)
-			return
-		}
 	})
-	return err
+	return ensureCacheDir(cacheDir)
+}
+
+func ensureCacheDir(dir string) error {
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return fmt.Errorf("create transcode cache: %w", err)
+	}
+	return nil
 }
 
 // CleanCacheOnce performs a single pass of cache pruning, removing transcode
@@ -270,20 +248,31 @@ func ServeTranscoded(ctx context.Context, w http.ResponseWriter, r *http.Request
 	// the transcode (or run it) and then serve the finished cache.
 	wantFull := isSeekRange(r.Header.Get("Range"))
 
-	release := lockInflight(cPath)
-	defer release()
-
-	if cacheValid(cPath, filePath) {
-		logger.Debug("[transcoder] cache hit (concurrent): %s", cPath)
+	job, owner := claimTranscode(filePath, cPath)
+	if job == nil {
 		serveCacheFile(w, r, cPath, cfg)
+		return
+	}
+	if !owner {
+		select {
+		case <-ctx.Done():
+			return
+		case <-job.done:
+		}
+		if cacheValid(cPath, filePath) {
+			serveCacheFile(w, r, cPath, cfg)
+		} else {
+			http.Error(w, "transcode failed", http.StatusInternalServerError)
+		}
 		return
 	}
 
 	if wantFull {
-		logger.Info("[transcoder] waiting for transcode: %s", cPath)
-		if err := transcodeToFile(filePath, string(quality), cPath, cfg); err != nil {
-			logger.Error("[transcoder] transcode error: %v", err)
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+		runTranscode(cPath, job, func() error {
+			return transcodeToFile(filePath, string(quality), cPath, cfg)
+		})
+		if job.err != nil {
+			http.Error(w, "transcode failed", http.StatusInternalServerError)
 			return
 		}
 		serveCacheFile(w, r, cPath, cfg)
@@ -291,7 +280,9 @@ func ServeTranscoded(ctx context.Context, w http.ResponseWriter, r *http.Request
 	}
 
 	logger.Info("[transcoder] transcoding (stream) %s → %s (%s)", filePath, cPath, quality)
-	transcodeAndStream(w, filePath, string(quality), cPath, cfg)
+	runTranscode(cPath, job, func() error {
+		return transcodeAndStream(w, filePath, string(quality), cPath, cfg)
+	})
 }
 
 // isSeekRange reports whether the Range header requests a non-zero start
@@ -324,6 +315,9 @@ func serveCacheFile(w http.ResponseWriter, r *http.Request, cPath string, cfg tr
 // from the request context so a client disconnect does not abort the cache
 // write; the next request then gets an instant cache hit.
 func transcodeToFile(filePath, quality, dstPath string, cfg transcodeConfig) error {
+	if err := ensureCacheDir(filepath.Dir(dstPath)); err != nil {
+		return err
+	}
 	tmpPath := dstPath + ".tmp." + fmt.Sprintf("%x", time.Now().UnixNano())
 	defer os.Remove(tmpPath)
 
@@ -365,14 +359,18 @@ func transcodeToFile(filePath, quality, dstPath string, cfg transcodeConfig) err
 // MP4 to the client while writing the same bytes to the cache file. The
 // transcode is decoupled from the request context so a client disconnect
 // (e.g. the frontend reloading for a seek) does not abort the cache write.
-func transcodeAndStream(w http.ResponseWriter, filePath, quality, dstPath string, cfg transcodeConfig) {
+func transcodeAndStream(w http.ResponseWriter, filePath, quality, dstPath string, cfg transcodeConfig) error {
+	if err := ensureCacheDir(filepath.Dir(dstPath)); err != nil {
+		http.Error(w, "transcoding error", http.StatusInternalServerError)
+		return err
+	}
 	tmpPath := dstPath + ".tmp." + fmt.Sprintf("%x", time.Now().UnixNano())
 	defer os.Remove(tmpPath)
 
 	tmpFile, err := os.Create(tmpPath)
 	if err != nil {
 		http.Error(w, "transcoding error", http.StatusInternalServerError)
-		return
+		return err
 	}
 	defer tmpFile.Close()
 
@@ -387,11 +385,11 @@ func transcodeAndStream(w http.ResponseWriter, filePath, quality, dstPath string
 	stdout, stderr, err := setupCmdPipes(cmd)
 	if err != nil {
 		http.Error(w, "transcoding error", http.StatusInternalServerError)
-		return
+		return err
 	}
 	if err := cmd.Start(); err != nil {
 		http.Error(w, "transcoding error", http.StatusInternalServerError)
-		return
+		return err
 	}
 
 	logger.Info("[transcoder] ffmpeg start → %s (%s)", dstPath, quality)
@@ -400,20 +398,24 @@ func transcodeAndStream(w http.ResponseWriter, filePath, quality, dstPath string
 	bufReader := bufio.NewReader(stdout)
 
 	if err := waitForOutput(bufReader); err != nil {
-		http.Error(w, fmt.Sprintf("ffmpeg failed: %s", takeLast(<-stderrDone, 500)), http.StatusInternalServerError)
-		return
+		cancel()
+		stderrText := <-stderrDone
+		_ = cmd.Wait()
+		http.Error(w, fmt.Sprintf("ffmpeg failed: %s", takeLast(stderrText, 500)), http.StatusInternalServerError)
+		return err
 	}
 
 	w.Header().Set("Content-Type", cfg.contentType)
 	w.WriteHeader(http.StatusOK)
 
 	clientAlive := true
+	var copyErr error
 	buf := make([]byte, 64*1024)
 	for {
 		n, rerr := bufReader.Read(buf)
 		if n > 0 {
 			if _, werr := tmpFile.Write(buf[:n]); werr != nil {
-				logger.Error("[transcoder] cache write error: %v", werr)
+				copyErr = werr
 				cancel()
 				break
 			}
@@ -424,6 +426,10 @@ func transcodeAndStream(w http.ResponseWriter, filePath, quality, dstPath string
 			}
 		}
 		if rerr != nil {
+			if rerr != io.EOF {
+				copyErr = rerr
+				cancel()
+			}
 			break
 		}
 	}
@@ -432,19 +438,20 @@ func transcodeAndStream(w http.ResponseWriter, filePath, quality, dstPath string
 	stderrText := <-stderrDone
 	cancel()
 
+	if copyErr != nil {
+		return copyErr
+	}
 	if runErr != nil {
-		logger.Error("[transcoder] ffmpeg failed: %s", takeLast(stderrText, 500))
-		return
+		return fmt.Errorf("ffmpeg failed: %w: %s", runErr, takeLast(stderrText, 500))
 	}
 	if err := tmpFile.Close(); err != nil {
-		logger.Error("[transcoder] cache close error: %v", err)
-		return
+		return fmt.Errorf("cache close: %w", err)
 	}
 	if err := os.Rename(tmpPath, dstPath); err != nil {
-		logger.Error("[transcoder] cache rename error: %v", err)
-		return
+		return fmt.Errorf("cache rename: %w", err)
 	}
 	logger.Info("[transcoder] cache written: %s", dstPath)
+	return nil
 }
 
 func transcodeStream(ctx context.Context, w http.ResponseWriter, filePath, quality string, cfg transcodeConfig) {

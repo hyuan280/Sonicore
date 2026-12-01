@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { translateApiError } from "../../i18n/errorCodes";
 import { Card } from "../../components/ui/card";
 import { api } from "../../api/client";
+import { useSystemWarnings } from "../../hooks/systemWarnings";
 import {
   Shield,
   Turntable,
@@ -12,6 +13,7 @@ import {
   Eye,
   EyeOff,
   Trash2,
+  TriangleAlert,
 } from "lucide-react";
 import type { JukeboxInfo } from "../../stores/jukebox";
 
@@ -66,6 +68,7 @@ export default function SystemTab() {
   return (
     <div className="space-y-4">
       {error && <p className="text-sm text-red-400">{error}</p>}
+      <SystemWarningsCard />
 
       <Card className="space-y-3">
         <h3 className="font-medium flex items-center gap-2">
@@ -134,6 +137,58 @@ export default function SystemTab() {
         onSaved={setGithubTokenSet}
       />
     </div>
+  );
+}
+
+const warningColors = { info: "text-sky-400", warning: "text-amber-400", error: "text-red-400" };
+
+function SystemWarningsCard() {
+  const { t } = useTranslation();
+  const { warnings, loading, failed, refresh } = useSystemWarnings();
+
+  return (
+    <Card className="space-y-3">
+      <div className="flex items-center justify-between gap-3">
+        <h3 className="flex items-center gap-2 font-medium">
+          <TriangleAlert className="size-4" /> {t("admin.systemWarnings.title")}
+        </h3>
+        <button
+          type="button"
+          onClick={refresh}
+          disabled={loading}
+          className="rounded-lg bg-zinc-800 px-3 py-1.5 text-sm hover:bg-zinc-700 disabled:opacity-50"
+        >
+          {t("admin.systemWarnings.recheck")}
+        </button>
+      </div>
+      <div aria-live="polite" className="space-y-2">
+        {loading && <p className="text-sm text-zinc-400">{t("admin.systemWarnings.checking")}</p>}
+        {failed && <p className="text-sm text-red-400">{t("admin.failedToLoad")}</p>}
+        {!loading && !failed && warnings.length === 0 && (
+          <p className="text-sm text-zinc-400">{t("admin.systemWarnings.empty")}</p>
+        )}
+        {warnings.length > 0 && (
+          <ul className="space-y-2 text-sm">
+            {warnings.map((warning) => (
+              <li
+                key={`${warning.severity}:${warning.path}:${warning.library_id}:${warning.message}`}
+                className="rounded-lg bg-zinc-800/50 p-3"
+              >
+                <span className={`font-medium ${warningColors[warning.severity]}`}>
+                  {t(`admin.systemWarnings.${warning.severity}`)}
+                </span>
+                {warning.library_id && (
+                  <span className="ml-2 text-zinc-400">
+                    {t("admin.systemWarnings.library", { id: warning.library_id })}
+                  </span>
+                )}
+                <p className="mt-1 break-all text-zinc-300">{warning.message}</p>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    </Card>
   );
 }
 

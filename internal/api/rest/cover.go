@@ -15,6 +15,7 @@ import (
 	"github.com/gorilla/mux"
 
 	"github.com/sonicore/server/internal/api/middleware"
+	"github.com/sonicore/server/internal/config"
 	"github.com/sonicore/server/internal/core/domain"
 	"github.com/sonicore/server/internal/infrastructure/cache"
 	"github.com/sonicore/server/internal/infrastructure/logger"
@@ -48,7 +49,7 @@ func NewCoverHandler(db *sql.DB, imagesDir, cacheDir string, sessionStore *cache
 		images:       repository.NewImageRepo(db),
 		perm:         middleware.NewPermissionChecker(db),
 		covers:       covers,
-		previews:     coverPreviews{dir: coverPreviewDir(cacheDir), items: make(map[string]coverPreview)},
+		previews:     coverPreviews{dir: config.CoverPreviewDir(cacheDir), items: make(map[string]coverPreview)},
 		saveSlots:    make(chan struct{}, 2),
 	}
 }

@@ -51,12 +51,13 @@ type Manager struct {
 	controller func(domain.ChannelType, func(context.Context, bool) error)
 	sched      *task.Scheduler
 
-	mu        sync.Mutex
-	running   map[string]*runningPlugin
-	starting  map[string]bool
-	manifests map[string]*pluginsdk.Manifest
-	stopCh    chan struct{}
-	stopOnce  sync.Once
+	mu            sync.Mutex
+	running       map[string]*runningPlugin
+	starting      map[string]bool
+	manifests     map[string]*pluginsdk.Manifest
+	stopCh        chan struct{}
+	stopOnce      sync.Once
+	heartbeatOnce sync.Once
 	// locks holds one mutex per plugin id, serializing enable/disable and
 	// update for the same plugin so an update's directory swap can never race
 	// a restart of the old binary.
@@ -103,11 +104,15 @@ func NewManager(pluginsDir string, repo *Repo, register func(port.Notifier), con
 // Errors for a single plugin never abort the server: the plugin is marked
 // with an error status instead.
 func (m *Manager) Start(ctx context.Context) error {
-	go m.heartbeatLoop()
-
 	if err := os.MkdirAll(m.dir, 0o755); err != nil {
 		return fmt.Errorf("create plugins dir: %w", err)
 	}
+	return m.StartExisting(ctx)
+}
+
+// StartExisting discovers plugins without provisioning a potentially missing mount.
+func (m *Manager) StartExisting(ctx context.Context) error {
+	m.heartbeatOnce.Do(func() { go m.heartbeatLoop() })
 	entries, err := os.ReadDir(m.dir)
 	if err != nil {
 		return fmt.Errorf("read plugins dir: %w", err)

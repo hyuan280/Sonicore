@@ -12,6 +12,8 @@ import (
 	"sync"
 
 	"gopkg.in/natefinch/lumberjack.v2"
+
+	"github.com/sonicore/server/internal/config"
 )
 
 // Infof, Errorf, Warnf, Debugf format messages with fmt.Sprintf
@@ -155,10 +157,7 @@ func Init(cfg Config) error {
 	writers = append(writers, os.Stderr)
 
 	if cfg.FileOutput {
-		path := cfg.FilePath
-		if path == "" {
-			path = filepath.Join(cfg.DataDir, "log", "sonicore.log")
-		}
+		path := (config.LogConfig{FilePath: cfg.FilePath}).OutputPath(cfg.DataDir)
 		lf := &lumberjack.Logger{
 			Filename:   path,
 			MaxSize:    cfg.MaxSize,
@@ -206,7 +205,11 @@ func PluginLogPath(dataDir, name string) string {
 	if name == "" || name == "." || name == ".." {
 		return ""
 	}
-	return filepath.Join(dataDir, "log", "plugins", name+".log")
+	return filepath.Join(PluginLogDir(dataDir), name+".log")
+}
+
+func PluginLogDir(dataDir string) string {
+	return filepath.Join(dataDir, "log", "plugins")
 }
 
 // OpenPluginLog returns a *slog.Logger for one plugin's logs: it writes to
@@ -224,8 +227,12 @@ func OpenPluginLog(name string) (*slog.Logger, io.Closer, error) {
 	if path == "" {
 		return nil, nil, fmt.Errorf("invalid plugin log name %q", name)
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0755); err != nil {
 		return nil, nil, fmt.Errorf("create plugin log dir: %w", err)
+	}
+	if err := config.CheckWritableDir(dir); err != nil {
+		Warn("[plugin] log directory cannot create or rotate log files: %v", err)
 	}
 	lf := &lumberjack.Logger{
 		Filename:   path,

@@ -283,6 +283,16 @@
   "admin": {
     "administration": "管理",
     "serverSettings": "服务器设置",
+    "systemWarnings": {
+      "title": "系统警告",
+      "recheck": "重新检查",
+      "checking": "正在检查系统状态…",
+      "empty": "未发现系统问题。",
+      "info": "提示",
+      "warning": "警告",
+      "error": "错误",
+      "library": "音乐库 ID：{{id}}"
+    },
     "allowRegistration": "允许注册",
     "allowRegistrationDesc": "允许新用户创建账号",
     "musicbrainz": "MusicBrainz",

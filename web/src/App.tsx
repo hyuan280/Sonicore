@@ -2,6 +2,8 @@ import { Component, lazy, type ReactNode, Suspense, useEffect, useState } from "
 import { useTranslation } from "react-i18next";
 import { Routes, Route, Navigate, Link, useLocation, Outlet } from "react-router-dom";
 import { useAuth, isAdmin } from "./stores/auth";
+import { SystemWarningsContext, useSystemWarnings } from "./hooks/systemWarnings";
+import type { SystemWarning } from "./api/client";
 import { useLibrary } from "./stores/library";
 import { useJukebox } from "./stores/jukebox";
 import { usePlaylists } from "./stores/playlists";
@@ -147,6 +149,8 @@ function Sidebar() {
   const anyJukeboxPlaying = jukeboxes.some((j) => j.is_playing);
   const anyPlaylistActive = currentPlaylistId !== null && playing;
   const isAdminUser = isAdmin();
+  const { warnings } = useSystemWarnings();
+  const hasSystemError = warnings.some((warning) => warning.severity === "error");
 
   return (
     <aside className="w-56 border-r border-zinc-800 flex flex-col bg-zinc-900/50 h-full pb-16">
@@ -333,7 +337,7 @@ function Sidebar() {
         )}
         {isAdminUser && (
           <Link
-            to={ROUTES.settings}
+            to={hasSystemError ? settingsPath(SETTINGS_TABS.system) : ROUTES.settings}
             className={`flex items-center gap-3 px-3 py-2 rounded-lg text-sm transition-colors ${
               location.pathname.startsWith(ROUTES.settings)
                 ? "bg-green-600/20 text-green-500"
@@ -341,7 +345,14 @@ function Sidebar() {
             }`}
           >
             <Settings className="w-4 h-4" />
-            {t("nav.settings")}
+            <span className="flex-1">{t("nav.settings")}</span>
+            {hasSystemError && (
+              <span
+                role="img"
+                aria-label={t("admin.systemWarnings.error")}
+                className="size-2 shrink-0 rounded-full bg-red-500"
+              />
+            )}
           </Link>
         )}
       </nav>
@@ -390,20 +401,91 @@ function SettingsIndex() {
 
 function Layout() {
   const location = useLocation();
+  const user = useAuth((s) => s.user);
+  const admin = !!user && isAdmin();
+  const loginSession = useAuth((s) => s.loginSession);
   return (
-    <div className="h-screen flex flex-col bg-black">
-      <div className="flex flex-1 overflow-hidden">
-        <Sidebar />
-        <main className="flex-1 overflow-y-auto pb-16">
-          <ErrorBoundary key={location.pathname}>
-            <PageSuspense>
-              <Outlet />
-            </PageSuspense>
-          </ErrorBoundary>
-        </main>
+    <AppLayout
+      warningIdentity={admin ? `${loginSession}:${user?.id}` : null}
+      pathname={location.pathname}
+    />
+  );
+}
+
+function AppLayout({
+  warningIdentity,
+  pathname,
+}: {
+  warningIdentity: string | null;
+  pathname: string;
+}) {
+  const [check, setCheck] = useState<{ identity: string; count: number } | null>(null);
+  const [result, setResult] = useState<{
+    identity: string;
+    warnings: SystemWarning[];
+    failed: boolean;
+  } | null>(null);
+  const [loading, setLoading] = useState(false);
+  const checkCount = check?.identity === warningIdentity ? check?.count : undefined;
+  const current = result?.identity === warningIdentity ? result : null;
+
+  useEffect(() => {
+    if (!warningIdentity) {
+      setCheck(null);
+      setResult(null);
+      return;
+    }
+    const controller = new AbortController();
+    setLoading(true);
+    api.admin
+      .systemWarnings(checkCount !== undefined, controller.signal)
+      .then((result) => {
+        if (!controller.signal.aborted) {
+          setResult({ identity: warningIdentity, warnings: result, failed: false });
+        }
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setResult((prev) => ({
+            identity: warningIdentity,
+            warnings: prev?.identity === warningIdentity ? prev.warnings : [],
+            failed: true,
+          }));
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
+    return () => controller.abort();
+  }, [warningIdentity, checkCount]);
+
+  return (
+    <SystemWarningsContext.Provider
+      value={{
+        warnings: current?.warnings ?? [],
+        loading: !!warningIdentity && (loading || !current),
+        failed: current?.failed ?? false,
+        refresh: () => {
+          if (!warningIdentity) return;
+          setLoading(true);
+          setCheck({ identity: warningIdentity, count: (checkCount ?? 0) + 1 });
+        },
+      }}
+    >
+      <div className="h-screen flex flex-col bg-black">
+        <div className="flex flex-1 overflow-hidden">
+          <Sidebar />
+          <main className="flex-1 overflow-y-auto pb-16">
+            <ErrorBoundary key={pathname}>
+              <PageSuspense>
+                <Outlet />
+              </PageSuspense>
+            </ErrorBoundary>
+          </main>
+        </div>
+        <PlayerBar />
       </div>
-      <PlayerBar />
-    </div>
+    </SystemWarningsContext.Provider>
   );
 }
 

@@ -1,6 +1,9 @@
 package transcoder
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -9,6 +12,59 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestMseReportsBackgroundFailureAndRetriesAfterCacheRepair(t *testing.T) {
+	base := t.TempDir()
+	cache := filepath.Join(base, "transcode")
+	require.NoError(t, os.WriteFile(cache, nil, 0600))
+	previous := cacheDir
+	cacheDir = cache
+	t.Cleanup(func() { cacheDir = previous })
+	source := filepath.Join(base, "source.mp3")
+	require.NoError(t, os.WriteFile(source, nil, 0600))
+
+	for _, wantInit := range []bool{true, false} {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		w := httptest.NewRecorder()
+		ServeMse(ctx, w, source, QualityStandard, 0, 5, wantInit)
+		cancel()
+		require.Equal(t, http.StatusInternalServerError, w.Code)
+		require.Contains(t, w.Body.String(), "transcode failed")
+	}
+
+	require.NoError(t, os.Remove(cache))
+	cfg := resolveConfig(QualityStandard)
+	dst := cachePath(source, string(QualityStandard), cfg.ext)
+	// Use a missing source to trigger a deterministic FFmpeg failure after the
+	// cache directory has been recreated by a fresh job.
+	job := startTranscode(source+".missing", string(QualityStandard), dst, cfg)
+	select {
+	case <-job.done:
+		require.Error(t, job.err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("retry did not complete")
+	}
+	require.DirExists(t, cache)
+}
+
+func TestOrdinaryTranscodeRecreatesMissingCacheDirectory(t *testing.T) {
+	base := t.TempDir()
+	bin := filepath.Join(base, "ffmpeg")
+	require.NoError(t, os.WriteFile(bin, []byte("#!/bin/sh\nprintf 'fake audio'\n"), 0755))
+	t.Setenv("PATH", base)
+	previous := cacheDir
+	cacheDir = filepath.Join(base, "transcode")
+	t.Cleanup(func() { cacheDir = previous })
+	source := filepath.Join(base, "source.mp3")
+	require.NoError(t, os.WriteFile(source, nil, 0600))
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	ServeTranscoded(r.Context(), w, r, source, QualityStandard)
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Equal(t, "fake audio", w.Body.String())
+	dst := cachePath(source, string(QualityStandard), resolveConfig(QualityStandard).ext)
+	require.FileExists(t, dst)
+}
 
 func TestParseQuality(t *testing.T) {
 	assert.Equal(t, QualityLossless, ParseQuality("lossless"))
@@ -124,33 +180,21 @@ func TestIsSeekRange(t *testing.T) {
 	assert.False(t, isSeekRange("bytes=abc-"), "non-numeric")
 }
 
-func TestLockInflightDeduplicates(t *testing.T) {
-	release := lockInflight("job-1")
-	require.NotNil(t, release)
-
-	done := make(chan bool)
-	go func() {
-		// second lock blocks until the first releases
-		release2 := lockInflight("job-1")
-		release2()
-		done <- true
-	}()
-
-	select {
-	case <-done:
-		t.Fatal("second lock should block while first is held")
-	case <-time.After(100 * time.Millisecond):
-	}
-
-	release()
-
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("second lock did not acquire after release")
-	}
-
-	// after both released, a fresh lock must not block
-	release3 := lockInflight("job-1")
-	release3()
+func TestMseJoinsOrdinaryCacheWriter(t *testing.T) {
+	dst := filepath.Join(t.TempDir(), "cache.m4a")
+	source := dst + ".source"
+	job, owner := claimTranscode(source, dst)
+	require.True(t, owner)
+	require.Same(t, job, startTranscode(source, "standard", dst, transcodeConfig{}))
+	finished, err := job.finished()
+	require.False(t, finished)
+	require.NoError(t, err)
+	runTranscode(dst, job, func() error { return os.ErrPermission })
+	finished, err = job.finished()
+	require.True(t, finished)
+	require.ErrorIs(t, err, os.ErrPermission)
+	retry, owner := claimTranscode(source, dst)
+	require.True(t, owner)
+	require.NotSame(t, job, retry)
+	runTranscode(dst, retry, func() error { return nil })
 }

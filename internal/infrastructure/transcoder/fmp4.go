@@ -3,6 +3,7 @@ package transcoder
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -16,8 +17,13 @@ import (
 
 var (
 	runningMu sync.Mutex
-	running   = map[string]bool{}
+	running   = map[string]*transcodeJob{}
 )
+
+type transcodeJob struct {
+	done chan struct{}
+	err  error // read only after done closes
+}
 
 // fmp4Fragment describes one moof+mdat fragment: its start time in seconds
 // (from tfdt) and its byte range within the file.
@@ -265,31 +271,58 @@ func extractFragments(f *os.File, idx fmp4Index, startSec, endSec float64) ([]by
 // startTranscode launches a background transcode if the cache isn't ready and
 // no transcode for this cache path is already running. It never blocks: segment
 // requests proceed to serveMse* and poll the growing tmp file for their range.
-func startTranscode(filePath, quality, dstPath string, cfg transcodeConfig) {
-	runningMu.Lock()
-	if running[dstPath] || cacheValid(dstPath, filePath) {
-		runningMu.Unlock()
-		return
+func startTranscode(filePath, quality, dstPath string, cfg transcodeConfig) *transcodeJob {
+	job, owner := claimTranscode(filePath, dstPath)
+	if owner {
+		go runTranscode(dstPath, job, func() error {
+			return transcodeToFile(filePath, quality, dstPath, cfg)
+		})
 	}
-	running[dstPath] = true
-	runningMu.Unlock()
+	return job
+}
 
-	go func() {
-		defer func() {
-			runningMu.Lock()
-			delete(running, dstPath)
-			runningMu.Unlock()
-		}()
-		if recoverErr := recover(); recoverErr != nil {
-			logger.Error("[transcoder] panic in background transcode: %v", recoverErr)
+// claimTranscode is shared by MSE and ordinary HTTP streams. A nil job means
+// a completed cache entry is already available.
+func claimTranscode(filePath, dstPath string) (*transcodeJob, bool) {
+	runningMu.Lock()
+	defer runningMu.Unlock()
+	if job := running[dstPath]; job != nil {
+		return job, false
+	}
+	if cacheValid(dstPath, filePath) {
+		return nil, false
+	}
+	job := &transcodeJob{done: make(chan struct{})}
+	running[dstPath] = job
+	return job, true
+}
+
+func runTranscode(dstPath string, job *transcodeJob, write func() error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			job.err = fmt.Errorf("panic during transcode: %v", recovered)
 		}
-		if cacheValid(dstPath, filePath) {
-			return
-		}
-		if err := transcodeToFile(filePath, quality, dstPath, cfg); err != nil {
-			logger.Error("[transcoder] background transcode error: %v", err)
+		runningMu.Lock()
+		delete(running, dstPath)
+		close(job.done)
+		runningMu.Unlock()
+		if job.err != nil {
+			logger.Error("[transcoder] transcode error: %v", job.err)
 		}
 	}()
+	job.err = write()
+}
+
+func (job *transcodeJob) finished() (bool, error) {
+	if job == nil {
+		return true, nil // cache hit
+	}
+	select {
+	case <-job.done:
+		return true, job.err
+	default:
+		return false, nil
+	}
 }
 
 // currentTranscodeFile opens the completed cache file if present, otherwise the
@@ -333,27 +366,42 @@ func ServeMse(ctx context.Context, w http.ResponseWriter, filePath string, quali
 	cfg := resolveConfig(quality)
 	cPath := cachePath(filePath, string(quality), cfg.ext)
 
-	startTranscode(filePath, string(quality), cPath, cfg)
+	job := startTranscode(filePath, string(quality), cPath, cfg)
 
 	if wantInit {
-		serveMseInit(ctx, w, cPath, filePath)
+		serveMseInit(ctx, w, cPath, filePath, job)
 		return
 	}
-	serveMseRange(ctx, w, cPath, filePath, startSec, durSec)
+	serveMseRange(ctx, w, cPath, filePath, startSec, durSec, job)
 }
 
-func ctxDone(ctx context.Context) bool {
-	select {
-	case <-ctx.Done():
-		return true
-	default:
+func waitForMseData(ctx context.Context, w http.ResponseWriter, job *transcodeJob, deadline time.Time, finished bool) bool {
+	if ctx.Err() != nil {
 		return false
 	}
+	if finished {
+		http.Error(w, "transcode data unavailable", http.StatusInternalServerError)
+		return false
+	}
+	if time.Now().After(deadline) {
+		http.Error(w, "transcode timeout", http.StatusInternalServerError)
+		return false
+	}
+	timer := time.NewTimer(200 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-job.done:
+	case <-timer.C:
+	}
+	return true
 }
 
-func serveMseInit(ctx context.Context, w http.ResponseWriter, cPath, filePath string) {
+func serveMseInit(ctx context.Context, w http.ResponseWriter, cPath, filePath string, job *transcodeJob) {
 	deadline := time.Now().Add(5 * time.Minute)
 	for {
+		finished, err := job.finished()
 		if f := currentTranscodeFile(cPath, filePath); f != nil {
 			idx, err := buildFmp4Index(f)
 			if fi, serr := f.Stat(); err == nil && serr == nil && idx.initSize > 8 && idx.initSize <= fi.Size() {
@@ -369,24 +417,24 @@ func serveMseInit(ctx context.Context, w http.ResponseWriter, cPath, filePath st
 			}
 			f.Close()
 		}
-		if ctxDone(ctx) {
+		if err != nil {
+			http.Error(w, "transcode failed", http.StatusInternalServerError)
 			return
 		}
-		if time.Now().After(deadline) {
-			http.Error(w, "transcode timeout", http.StatusInternalServerError)
+		if !waitForMseData(ctx, w, job, deadline, finished) {
 			return
 		}
-		time.Sleep(200 * time.Millisecond)
 	}
 }
 
-func serveMseRange(ctx context.Context, w http.ResponseWriter, cPath, filePath string, startSec, durSec float64) {
+func serveMseRange(ctx context.Context, w http.ResponseWriter, cPath, filePath string, startSec, durSec float64, job *transcodeJob) {
 	if durSec <= 0 {
 		durSec = 5
 	}
 	need := startSec + durSec
 	deadline := time.Now().Add(5 * time.Minute)
 	for {
+		finished, err := job.finished()
 		if f := currentTranscodeFile(cPath, filePath); f != nil {
 			idx, err := buildFmp4Index(f)
 			if err == nil && len(idx.frags) > 0 {
@@ -418,13 +466,12 @@ func serveMseRange(ctx context.Context, w http.ResponseWriter, cPath, filePath s
 			}
 			f.Close()
 		}
-		if ctxDone(ctx) {
+		if err != nil {
+			http.Error(w, "transcode failed", http.StatusInternalServerError)
 			return
 		}
-		if time.Now().After(deadline) {
-			http.Error(w, "transcode timeout", http.StatusInternalServerError)
+		if !waitForMseData(ctx, w, job, deadline, finished) {
 			return
 		}
-		time.Sleep(200 * time.Millisecond)
 	}
 }

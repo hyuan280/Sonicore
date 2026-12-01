@@ -1,16 +1,164 @@
 package server
 
 import (
+	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"regexp"
 	"testing"
+	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/sonicore/server/internal/config"
 	"github.com/sonicore/server/internal/infrastructure/repository"
 )
+
+func TestSystemWarningsHandlerRetainsSnapshotOnFailedOrConcurrentCheck(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	h := newSystemWarningsHandler([]config.SystemWarning{{Severity: config.SeverityError, Path: "/lyrics/library"}}, func(context.Context) ([]config.SystemWarning, error) {
+		close(started)
+		<-release
+		return nil, errors.New("database unavailable")
+	})
+	first := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.ServeHTTP(first, httptest.NewRequest(http.MethodPost, "/", nil))
+	}()
+	<-started
+	busy := httptest.NewRecorder()
+	h.ServeHTTP(busy, httptest.NewRequest(http.MethodPost, "/", nil))
+	close(release)
+	<-done
+	assert.Equal(t, http.StatusConflict, busy.Code)
+	assert.Equal(t, http.StatusServiceUnavailable, first.Code)
+	get := httptest.NewRecorder()
+	h.ServeHTTP(get, httptest.NewRequest(http.MethodGet, "/", nil))
+	assert.Equal(t, http.StatusOK, get.Code)
+	assert.Contains(t, get.Body.String(), `"path":"/lyrics/library"`)
+}
+
+func TestCheckLogAppendDoesNotModifyFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sonicore.log")
+	require.NoError(t, checkLogAppend(path))
+	require.NoFileExists(t, path)
+	require.NoError(t, os.WriteFile(path, []byte("existing\n"), 0600))
+	require.NoError(t, checkLogAppend(path))
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, "existing\n", string(data))
+	if os.Geteuid() != 0 {
+		require.NoError(t, os.Chmod(path, 0400))
+		require.ErrorIs(t, checkLogAppend(path), os.ErrPermission)
+	}
+}
+
+func TestSystemWarningsTimeoutDoesNotStartAnotherBlockedProbe(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+	h := systemWarningsHandlerWithTimeout(nil, func(context.Context) ([]config.SystemWarning, error) {
+		<-release
+		return nil, nil
+	}, 20*time.Millisecond)
+
+	first := httptest.NewRecorder()
+	h.ServeHTTP(first, httptest.NewRequest(http.MethodPost, "/", nil))
+	require.Equal(t, http.StatusGatewayTimeout, first.Code)
+	second := httptest.NewRecorder()
+	h.ServeHTTP(second, httptest.NewRequest(http.MethodPost, "/", nil))
+	require.Equal(t, http.StatusConflict, second.Code)
+}
+
+func TestSystemWarningsReportPluginReadAndLogAppendFailures(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses permission bits")
+	}
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	base := t.TempDir()
+	cfg := &config.Config{Data: config.DataConfig{
+		DataDir: base, CacheDir: filepath.Join(base, "cache"),
+		ImagesDir: filepath.Join(base, "images"), LyricsDir: filepath.Join(base, "lyrics"),
+	}}
+	pluginsDir := filepath.Join(base, "plugins")
+	logPath := filepath.Join(base, "log", "plugins", "demo.log")
+	require.NoError(t, os.Mkdir(pluginsDir, 0300))
+	t.Cleanup(func() { require.NoError(t, os.Chmod(pluginsDir, 0755)) })
+	require.NoError(t, config.CheckWritableDir(pluginsDir))
+	require.NoError(t, os.MkdirAll(filepath.Dir(logPath), 0755))
+	require.NoError(t, os.WriteFile(logPath, []byte("existing\n"), 0400))
+	mock.ExpectQuery("FROM libraries ORDER BY name, id").WillReturnRows(sqlmock.NewRows([]string{"id"}))
+	mock.ExpectQuery("FROM plugin_instances WHERE installed").WithArgs(true).WillReturnRows(sqlmock.NewRows([]string{
+		"id", "name", "version", "description", "source", "enabled", "status", "status_msg", "has_page", "installed", "dir", "update_available", "updated_at",
+	}).AddRow("demo", "demo", "1.0.0", "", "local", true, "ok", "", false, true, "demo", false, time.Now()))
+
+	warnings, err := systemWarnings(context.Background(), db, cfg)
+	require.NoError(t, err)
+	require.Len(t, warnings, 2)
+	assert.Equal(t, pluginsDir, warnings[0].Path)
+	assert.Contains(t, warnings[0].Message, "read directory")
+	assert.Equal(t, logPath, warnings[1].Path)
+	assert.Equal(t, config.SeverityWarning, warnings[1].Severity)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestSystemWarningsReportLibraryPermissionAndClearOnRecheck(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory write permission bits")
+	}
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	base := t.TempDir()
+	cfg := &config.Config{Data: config.DataConfig{
+		DataDir: base, CacheDir: filepath.Join(base, "cache"),
+		ImagesDir: filepath.Join(base, "images"), LyricsDir: filepath.Join(base, "lyrics"),
+	}}
+	dir := filepath.Join(cfg.Data.LyricsDir, "lib-1")
+	require.NoError(t, os.Mkdir(filepath.Join(base, "plugins"), 0755))
+	require.NoError(t, os.MkdirAll(dir, 0755))
+	require.NoError(t, os.Chmod(dir, 0555))
+	t.Cleanup(func() { assert.NoError(t, os.Chmod(dir, 0755)) })
+	expectLibrary := func() {
+		now := time.Now()
+		mock.ExpectQuery("FROM libraries ORDER BY name, id").WillReturnRows(
+			sqlmock.NewRows([]string{"id", "name", "path", "owner_id", "metadata_storage_mode", "scan_interval",
+				"last_scanned_at", "last_scan_errors", "track_count", "duration", "created_at", "updated_at"}).
+				AddRow("lib-1", "Music", "/music", "owner-1", "db", 0, nil, 0, 0, 0, now, now),
+		)
+		mock.ExpectQuery("FROM plugin_instances WHERE installed").WithArgs(true).WillReturnRows(sqlmock.NewRows([]string{"id"}))
+	}
+	expectLibrary()
+	warnings, err := systemWarnings(context.Background(), db, cfg)
+	require.NoError(t, err)
+	require.Len(t, warnings, 1)
+	assert.Equal(t, config.SeverityError, warnings[0].Severity)
+	assert.Equal(t, "lib-1", warnings[0].LibraryID)
+	assert.Equal(t, dir, warnings[0].Path)
+
+	require.NoError(t, os.Chmod(dir, 0755))
+	expectLibrary()
+	warnings, err = systemWarnings(context.Background(), db, cfg)
+	require.NoError(t, err)
+	require.Empty(t, warnings)
+	broken := filepath.Join(cfg.Data.ImagesDir, "lib-1")
+	require.NoError(t, os.Symlink(filepath.Join(base, "missing"), broken))
+	expectLibrary()
+	warnings, err = systemWarnings(context.Background(), db, cfg)
+	require.NoError(t, err)
+	require.Len(t, warnings, 1)
+	assert.Equal(t, broken, warnings[0].Path)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
 
 func newMockSettingsRepo(t *testing.T) (*repository.SettingsRepo, sqlmock.Sqlmock) {
 	t.Helper()

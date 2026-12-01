@@ -312,6 +312,13 @@ export interface AdminSettingsUpdateMap {
   notification: NotificationSettingsUpdate;
 }
 
+export interface SystemWarning {
+  severity: "info" | "warning" | "error";
+  path?: string;
+  library_id?: string;
+  message: string;
+}
+
 export const api = {
   auth: {
     login: (d: any) => request("/api/auth/login", { method: "POST", body: JSON.stringify(d) }),
@@ -336,6 +343,8 @@ export const api = {
     registrationStatus: () => request("/api/auth/registration-status"),
   },
   admin: {
+    systemWarnings: (recheck: boolean, signal?: AbortSignal): Promise<SystemWarning[]> =>
+      request("/api/admin/system/warnings", { method: recheck ? "POST" : "GET", signal }),
     users: () => request("/api/admin/users"),
     updateRole: (id: string, role: string) =>
       request(`/api/admin/users/${id}/role`, { method: "PUT", body: JSON.stringify({ role }) }),
