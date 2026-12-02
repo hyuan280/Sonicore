@@ -13,6 +13,24 @@ import (
 	"github.com/sonicore/server/internal/core/domain"
 )
 
+func TestDeleteArtistRechecksReferencesUnderLock(t *testing.T) {
+	for _, count := range []int64{0, 1} {
+		db, mock := newMockDB(t)
+		mock.ExpectBegin()
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT id FROM artists WHERE id = $1 FOR UPDATE`)).
+			WithArgs("artist").WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow("artist"))
+		mock.ExpectExec(regexp.QuoteMeta(`DELETE FROM artists a WHERE a.id = $1
+		AND NOT EXISTS (SELECT 1 FROM track_artists ta WHERE ta.artist_id = a.id)
+		AND NOT EXISTS (SELECT 1 FROM albums al WHERE al.artist_id = a.id)`)).
+			WithArgs("artist").WillReturnResult(sqlmock.NewResult(0, count))
+		mock.ExpectCommit()
+		deleted, err := NewArtistRepo(db).DeleteIfUnreferenced(t.Context(), "artist")
+		require.NoError(t, err)
+		require.Equal(t, count == 1, deleted)
+		require.NoError(t, mock.ExpectationsWereMet())
+	}
+}
+
 func testArtist() *domain.Artist {
 	now := time.Date(2024, 2, 1, 12, 0, 0, 0, time.UTC)
 	return &domain.Artist{

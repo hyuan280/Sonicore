@@ -49,6 +49,77 @@ func TestUpdateFromScanLeavesUnchangedTitleOutOfSQL(t *testing.T) {
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
+func TestUpdateFromScanRebuildsLinksForReplacedFile(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		albumErr error
+	}{
+		{name: "commits both links"},
+		{name: "rolls back on album failure", albumErr: sqlmock.ErrCancelled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, mock := newMockDB(t)
+			previous := &domain.Track{ID: "track", Hash: "old-hash", Title: "Song"}
+			track := *previous
+			track.Hash = "new-hash"
+			track.Artists = []*domain.TrackArtist{{ArtistID: "new-artist", Role: "performer"}}
+			track.Albums = []*domain.TrackAlbum{{AlbumID: "new-album", TrackNumber: 5, DiscNumber: 2}}
+
+			mock.ExpectBegin()
+			mock.ExpectExec(regexp.QuoteMeta(`WHERE id=$18 AND hash=$20`)).
+				WillReturnResult(sqlmock.NewResult(0, 1))
+			mock.ExpectExec(regexp.QuoteMeta(`DELETE FROM track_artists WHERE track_id = $1`)).
+				WithArgs(track.ID).WillReturnResult(sqlmock.NewResult(0, 1))
+			mock.ExpectPrepare(`INSERT INTO track_artists`).ExpectExec().
+				WithArgs(track.ID, "new-artist", "performer", 0).WillReturnResult(sqlmock.NewResult(0, 1))
+			mock.ExpectQuery(regexp.QuoteMeta(`SELECT album_id FROM track_albums WHERE track_id = $1`)).
+				WithArgs(track.ID).WillReturnRows(sqlmock.NewRows([]string{"album_id"}).AddRow("old-album"))
+			mock.ExpectExec(regexp.QuoteMeta(`DELETE FROM track_albums WHERE track_id = $1`)).
+				WithArgs(track.ID).WillReturnResult(sqlmock.NewResult(0, 1))
+			insert := mock.ExpectPrepare(`INSERT INTO track_albums`).ExpectExec().WithArgs(track.ID, "new-album", 5, 2)
+			if tc.albumErr != nil {
+				insert.WillReturnError(tc.albumErr)
+				mock.ExpectRollback()
+			} else {
+				insert.WillReturnResult(sqlmock.NewResult(0, 1))
+				mock.ExpectExec(`UPDATE albums al`).WillReturnResult(sqlmock.NewResult(0, 2))
+				mock.ExpectCommit()
+			}
+
+			err := NewTrackRepo(db).UpdateFromScan(t.Context(), &track, previous)
+			if tc.albumErr != nil {
+				require.ErrorIs(t, err, tc.albumErr)
+			} else {
+				require.NoError(t, err)
+			}
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
+
+func TestUpdateFromScanDetachesReplacedRecording(t *testing.T) {
+	db, mock := newMockDB(t)
+	previous := &domain.Track{ID: "track", Hash: "old-hash", MetadataSource: "musicbrainz", ExternalID: "old", Version: 2, VersionLabel: "old label"}
+	track := *previous
+	track.Hash, track.ExternalID = "new-hash", "new"
+	mock.ExpectBegin()
+	mock.ExpectExec(regexp.QuoteMeta(`WHERE id=$18 AND hash=$20`)).
+		WithArgs(track.Duration, track.BitRate, track.SampleRate, track.Channels, track.FilePath, track.FileSize, track.FileFormat, track.AudioCodec,
+			"new", "musicbrainz", sqlmock.AnyArg(), track.AcoustID, "new-hash", track.LyricsMask, track.Metadata, 0, "", track.ID, sqlmock.AnyArg(), "old-hash").
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(regexp.QuoteMeta(`DELETE FROM track_version_groups WHERE track_id = $1`)).WithArgs(track.ID).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(`DELETE FROM track_artists`).WithArgs(track.ID).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectPrepare(`INSERT INTO track_artists`)
+	mock.ExpectQuery(`SELECT album_id FROM track_albums`).WithArgs(track.ID).WillReturnRows(sqlmock.NewRows([]string{"album_id"}))
+	mock.ExpectExec(`DELETE FROM track_albums`).WithArgs(track.ID).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectPrepare(`INSERT INTO track_albums`)
+	mock.ExpectCommit()
+	require.NoError(t, NewTrackRepo(db).UpdateFromScan(t.Context(), &track, previous))
+	require.Zero(t, track.Version)
+	require.Empty(t, track.VersionLabel)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
 func TestCommitReidentificationRollsBackOnCacheError(t *testing.T) {
 	db, mock := newMockDB(t)
 	previous := &domain.Track{ID: "t-001", Hash: "hash-1", Title: "Confirmed", TitleSource: domain.TitleSourceUser}

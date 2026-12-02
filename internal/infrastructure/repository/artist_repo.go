@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -17,6 +18,40 @@ type ArtistRepo struct {
 
 func NewArtistRepo(db *sql.DB) *ArtistRepo {
 	return &ArtistRepo{db: db}
+}
+
+// DeleteIfUnreferenced rechecks references after acquiring the artist row
+// lock, which conflicts with the locks taken by foreign-key inserts.
+func (r *ArtistRepo) DeleteIfUnreferenced(ctx context.Context, id string) (bool, error) {
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	var lockedID string
+	err = tx.QueryRowContext(ctx, `SELECT id FROM artists WHERE id = $1 FOR UPDATE`, id).Scan(&lockedID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	// A separate statement sees references committed while the lock was pending.
+	result, err := tx.ExecContext(ctx, `DELETE FROM artists a WHERE a.id = $1
+		AND NOT EXISTS (SELECT 1 FROM track_artists ta WHERE ta.artist_id = a.id)
+		AND NOT EXISTS (SELECT 1 FROM albums al WHERE al.artist_id = a.id)`, id)
+	if err != nil {
+		return false, err
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return count != 0, nil
 }
 
 // artistCols is the canonical column list for scanArtist. Keep in sync with

@@ -511,7 +511,21 @@ func (r *TrackRepo) UpdateWithUserCorrection(ctx context.Context, track *domain.
 }
 
 func (r *TrackRepo) UpdateFromScan(ctx context.Context, track, previous *domain.Track) error {
-	return r.update(ctx, track, track.Title != previous.Title || track.TitleSource != previous.TitleSource, previous)
+	next := *track
+	if scanReplacementChangesIdentity(&next, previous) {
+		next.Version, next.VersionLabel = 0, ""
+	}
+	if err := r.update(ctx, &next, next.Title != previous.Title || next.TitleSource != previous.TitleSource, previous); err != nil {
+		return err
+	}
+	*track = next
+	return nil
+}
+
+func scanReplacementChangesIdentity(track, previous *domain.Track) bool {
+	return previous != nil && track.Hash != previous.Hash &&
+		(track.ExternalID != previous.ExternalID ||
+			(track.ExternalID != "" && sourceOrDefault(track.MetadataSource) != sourceOrDefault(previous.MetadataSource)))
 }
 
 func (r *TrackRepo) update(ctx context.Context, track *domain.Track, writeTitle bool, previous *domain.Track) error {
@@ -523,7 +537,20 @@ func (r *TrackRepo) update(ctx context.Context, track *domain.Track, writeTitle 
 	if err := updateTrack(ctx, tx, track, writeTitle, previous); err != nil {
 		return err
 	}
-	if len(track.Albums) > 0 {
+	// A different file at the same path gets a fresh set of artist and
+	// album links. Commit both with the new hash so a failed rebuild can retry.
+	fileReplaced := previous != nil && track.Hash != previous.Hash
+	if scanReplacementChangesIdentity(track, previous) {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM track_version_groups WHERE track_id = $1`, track.ID); err != nil {
+			return err
+		}
+	}
+	if fileReplaced {
+		if err := replaceTrackArtists(ctx, tx, track.ID, track.Artists); err != nil {
+			return err
+		}
+	}
+	if fileReplaced || len(track.Albums) > 0 {
 		if err := replaceTrackAlbums(ctx, tx, track.ID, track.Albums); err != nil {
 			return err
 		}
@@ -556,6 +583,9 @@ func updateTrack(ctx context.Context, tx *sql.Tx, track *domain.Track, writeTitl
 	if previous != nil && writeTitle {
 		query += ` AND title=$22 AND title_source=$23 AND hash=$24`
 		args = append(args, previous.Title, previous.TitleSource, previous.Hash)
+	} else if previous != nil && track.Hash != previous.Hash {
+		query += ` AND hash=$20`
+		args = append(args, previous.Hash)
 	}
 	result, err := tx.ExecContext(ctx, query, args...)
 	if err != nil {
@@ -566,7 +596,7 @@ func updateTrack(ctx context.Context, tx *sql.Tx, track *domain.Track, writeTitl
 		return err
 	}
 	if count == 0 {
-		if previous != nil && writeTitle {
+		if previous != nil && (writeTitle || track.Hash != previous.Hash) {
 			return fmt.Errorf("track %s changed before the metadata update", track.ID)
 		}
 		return sql.ErrNoRows

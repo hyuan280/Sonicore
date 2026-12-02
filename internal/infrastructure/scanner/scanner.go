@@ -20,7 +20,6 @@ import (
 	"github.com/sonicore/server/internal/infrastructure/lyrics"
 	"github.com/sonicore/server/internal/infrastructure/metadata"
 	"github.com/sonicore/server/internal/infrastructure/repository"
-	"github.com/sonicore/server/pkg/utils"
 )
 
 type Engine struct {
@@ -191,6 +190,18 @@ func (e *Engine) ScanLibrary(ctx context.Context, lib *domain.Library, opts Scan
 		if e, ok := existingByPath[path]; ok {
 			existing = e
 		}
+		fileReplaced := existing != nil && existing.Hash != fileHash
+		recordIdentifyError := func(err error) error {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			msg := fmt.Sprintf("metadata identify error for %s: %v", path, err)
+			logger.Error("[scan] %s", msg)
+			stats.Errors = append(stats.Errors, msg)
+			stats.Scanned++
+			onProgress(*stats)
+			return nil
+		}
 
 		var enrichment *metadata.EnrichmentResult
 		var coverURL string
@@ -207,7 +218,8 @@ func (e *Engine) ScanLibrary(ctx context.Context, lib *domain.Library, opts Scan
 		// (owner, hash), which only runs inside the identify block). The
 		// lookup is short-circuited whenever the block already triggers.
 		storedLyricsMissing := existing != nil && existing.LyricsMask != 0 && !e.hasStoredLyrics(lib.ID, existing)
-		if e.registry != nil && (opts.Mode == "overwrite" || storedLyricsMissing || !e.metaComplete(ctx, existing) || coverMissing || e.hasUserCache(ctx, lib.OwnerID, fileHash)) {
+		// Metadata completeness belongs to the old file, not its replacement.
+		if e.registry != nil && (fileReplaced || opts.Mode == "overwrite" || storedLyricsMissing || !e.metaComplete(ctx, existing) || coverMissing || e.hasUserCache(ctx, lib.OwnerID, fileHash)) {
 			// The user metadata cache (userSource, priority 0) resolves by
 			// (owner, file hash); the field-completion chain then fills
 			// cover/lyrics from platform sources without touching the user's
@@ -229,6 +241,9 @@ func (e *Engine) ScanLibrary(ctx context.Context, lib *domain.Library, opts Scan
 			}
 			candidate, err := e.registry.Identify(ctx, q)
 			if err != nil {
+				if fileReplaced {
+					return recordIdentifyError(err)
+				}
 				identifyFailed = true
 				logger.Error("[scan] metadata identify error for %s: %v", path, err)
 			}
@@ -243,7 +258,7 @@ func (e *Engine) ScanLibrary(ctx context.Context, lib *domain.Library, opts Scan
 			}
 		}
 
-		if existing != nil && existing.Hash == fileHash {
+		if existing != nil && !fileReplaced {
 			previous := *existing
 			changed := false
 			overwrite := opts.Mode == "overwrite"
@@ -478,14 +493,27 @@ func (e *Engine) ScanLibrary(ctx context.Context, lib *domain.Library, opts Scan
 
 		var trackArtists []*domain.TrackArtist
 		var primaryPerformerID string
+		performerIDs := make(map[string]bool, len(performerNames))
 		sortOrder := 0
 		for _, pn := range performerNames {
 			enrich := matchArtistEnrichment(pn, enrichment)
 			a, err := e.findOrCreateArtist(ctx, pn, enrich)
 			if err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if fileReplaced {
+					// An incomplete lineup must not be committed with the new hash.
+					return recordIdentifyError(fmt.Errorf("resolve performer %q: %w", pn, err))
+				}
 				logger.Error("[scan] failed to create artist %q: %v", pn, err)
 				continue
 			}
+			// Different credited names can resolve to the same artist ID.
+			if performerIDs[a.ID] {
+				continue
+			}
+			performerIDs[a.ID] = true
 			if primaryPerformerID == "" {
 				primaryPerformerID = a.ID
 			}
@@ -498,33 +526,31 @@ func (e *Engine) ScanLibrary(ctx context.Context, lib *domain.Library, opts Scan
 			sortOrder++
 		}
 
-		// Helper for optional roles: silently skip on error
-		addArtist := func(name string, role string) {
-			if name == "" || name == "Unknown Artist" {
-				return
+		for _, credit := range []struct{ name, role string }{
+			{meta.AlbumArtist, "album_artist"},
+			{meta.Composer, "composer"},
+			{meta.Lyricist, "lyricist"},
+			{meta.Arranger, "arranger"},
+		} {
+			if credit.name == "" || credit.name == "Unknown Artist" || (credit.role == "album_artist" && credit.name == meta.Artist) {
+				continue
 			}
-			enrich := matchArtistEnrichment(name, enrichment)
-			a, err := e.findOrCreateArtist(ctx, name, enrich)
+			enrich := matchArtistEnrichment(credit.name, enrichment)
+			a, err := e.findOrCreateArtist(ctx, credit.name, enrich)
 			if err != nil {
-				return
+				if fileReplaced {
+					return recordIdentifyError(fmt.Errorf("resolve %s %q: %w", credit.role, credit.name, err))
+				}
+				continue
 			}
 			trackArtists = append(trackArtists, &domain.TrackArtist{
 				ArtistID:  a.ID,
-				Role:      role,
+				Role:      credit.role,
 				SortOrder: sortOrder,
 				Artist:    a,
 			})
 			sortOrder++
 		}
-
-		// Album artist
-		if meta.AlbumArtist != "" && meta.AlbumArtist != meta.Artist {
-			addArtist(meta.AlbumArtist, "album_artist")
-		}
-		// Composer / Lyricist / Arranger
-		addArtist(meta.Composer, "composer")
-		addArtist(meta.Lyricist, "lyricist")
-		addArtist(meta.Arranger, "arranger")
 
 		for _, ta := range trackArtists {
 			if ta.Artist != nil && ta.Artist.CoverImageID == nil {
@@ -579,37 +605,6 @@ func (e *Engine) ScanLibrary(ctx context.Context, lib *domain.Library, opts Scan
 			}},
 		}
 
-		if existing != nil {
-			// Re-deriving this row from a changed file must not drop the
-			// cross-source aliases accumulated by earlier passes (version-group
-			// unions, ApplyEnrichment source-switch records, manual
-			// associations): the update below replaces external_ids wholesale,
-			// so carry the existing map into the fresh track and let the
-			// derivation below merge into it.
-			if len(existing.ExternalIDs) > 0 {
-				track.ExternalIDs = maps.Clone(existing.ExternalIDs)
-			}
-			// A source switch (the changed file now identifies under a
-			// different namespace) must keep the old primary id reachable as
-			// an alias under its old source, mirroring ApplyEnrichment's track
-			// branch — otherwise the previous (source, external_id) identity
-			// is lost and the track leaves its old version group for good.
-			// Legacy records with empty source are treated as the default
-			// namespace for alias storage.
-			if existing.ExternalID != "" {
-				oldSrc := existing.MetadataSource
-				if oldSrc == "" {
-					oldSrc = utils.DefaultSource
-				}
-				if oldSrc != metadataSource {
-					if track.ExternalIDs == nil {
-						track.ExternalIDs = map[string]string{}
-					}
-					track.ExternalIDs[oldSrc] = existing.ExternalID
-				}
-			}
-		}
-
 		if enrichment != nil {
 			track.SetExternalID(enrichment.TrackExternalID)
 		}
@@ -629,12 +624,13 @@ func (e *Engine) ScanLibrary(ctx context.Context, lib *domain.Library, opts Scan
 				track.ExternalIDs["musicbrainz"] = meta.MBID
 			}
 		}
-		if existing != nil && identifyFailed && enrichment == nil {
-			track.ExternalID, track.MetadataSource = existing.ExternalID, existing.MetadataSource
-			track.ExternalIDs = maps.Clone(existing.ExternalIDs)
-		}
-
 		if existing != nil {
+			// Old aliases can reconnect a different song to its previous group.
+			if track.ExternalID != "" && track.ExternalID == existing.ExternalID && track.MetadataSource == existing.MetadataSource && len(existing.ExternalIDs) > 0 {
+				aliases := maps.Clone(existing.ExternalIDs)
+				maps.Copy(aliases, track.ExternalIDs)
+				track.ExternalIDs = aliases
+			}
 			track.CreatedAt = existing.CreatedAt
 			track.Heat = existing.Heat
 			track.PlayCount = existing.PlayCount
@@ -850,13 +846,14 @@ func (e *Engine) ScanLibrary(ctx context.Context, lib *domain.Library, opts Scan
 	}
 	e.db.ExecContext(ctx, `DELETE FROM favorites WHERE item_type = 'album' AND item_id NOT IN (SELECT DISTINCT album_id FROM track_albums)`)
 
-	// Prune orphaned artists: cover rows first so a failure keeps the
-	// artist row for a later retry instead of orphaning its images.
+	// Another library may add a credit after this orphan candidate query.
 	if err := ctx.Err(); err != nil {
 		return stats, err
 	}
 	if rows, err := e.db.QueryContext(ctx,
-		`SELECT id FROM artists WHERE id NOT IN (SELECT DISTINCT artist_id FROM track_artists)`); err == nil {
+		`SELECT a.id FROM artists a
+		 WHERE NOT EXISTS (SELECT 1 FROM track_artists ta WHERE ta.artist_id = a.id)
+		   AND NOT EXISTS (SELECT 1 FROM albums al WHERE al.artist_id = a.id)`); err == nil {
 		var orphanArtistIDs []string
 		for rows.Next() {
 			var id string
@@ -868,12 +865,15 @@ func (e *Engine) ScanLibrary(ctx context.Context, lib *domain.Library, opts Scan
 		}
 		rows.Close()
 		for _, id := range orphanArtistIDs {
-			if err := e.covers.DeleteArtistCovers(ctx, id); err != nil {
-				logger.Info("[scan] delete artist covers for %s: %v (artist row kept)", id, err)
+			deleted, err := e.artistRepo.DeleteIfUnreferenced(ctx, id)
+			if err != nil {
+				logger.Info("[scan] delete orphan artist %s: %v", id, err)
 				continue
 			}
-			if _, err := e.db.ExecContext(ctx, `DELETE FROM artists WHERE id = $1`, id); err != nil {
-				logger.Info("[scan] delete artist row %s: %v", id, err)
+			if deleted {
+				if err := e.covers.DeleteArtistCovers(ctx, id); err != nil {
+					logger.Info("[scan] delete orphan artist covers for %s: %v", id, err)
+				}
 			}
 		}
 	} else {
