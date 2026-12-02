@@ -4,6 +4,7 @@ import { Search, X, Plus, Loader2, Check } from "lucide-react";
 export interface SelectedArtist {
   name: string;
   external_id: string;
+  source?: string;
 }
 
 interface Props {
@@ -37,10 +38,8 @@ export default function ArtistSelector({ artists, onChange, showAdd, onAddToggle
         },
         body: JSON.stringify({ name: q, source: source || "" }),
       });
-      const data = await res.json();
-      const list = (data.artists || []).filter(
-        (a: any) => a.name.toLowerCase() === q.toLowerCase(),
-      );
+      const data: { artists?: SelectedArtist[] } = await res.json();
+      const list = (data.artists ?? []).filter((a) => a.name.toLowerCase() === q.toLowerCase());
       setResults(list);
       setSearched(true);
     } catch {

@@ -6,8 +6,9 @@ interface ExtIDEditorProps {
   extIDSource: string;
   setExtIDSource: (value: string) => void;
   extIDError: boolean;
-  setExtIDError: (value: boolean) => void;
+  clearExtIDError: () => void;
   extIDSearching: boolean;
+  disabled?: boolean;
   handleExtIDSearch: () => void;
   availableSources: { name: string; label: string }[];
   orig: string;
@@ -20,8 +21,9 @@ export default function ExtIDEditor({
   extIDSource,
   setExtIDSource,
   extIDError,
-  setExtIDError,
+  clearExtIDError,
   extIDSearching,
+  disabled,
   handleExtIDSearch,
   availableSources,
   orig,
@@ -30,13 +32,14 @@ export default function ExtIDEditor({
   return (
     <div className="flex items-center flex-1 min-w-0">
       <select
-        value={extIDSource || availableSources[0]?.name || ""}
+        value={extIDSource}
+        disabled={disabled || extIDSearching}
         onChange={(e) => {
           if (e.target.value !== extIDSource && extIDValue === orig) {
             setExtIDValue("");
           }
           setExtIDSource(e.target.value);
-          setExtIDError(false);
+          clearExtIDError();
         }}
         className="bg-zinc-800 rounded-l px-2 py-0.5 text-sm border-r border-zinc-700 focus:outline-none focus:ring-1 focus:ring-green-500 shrink-0 min-w-0"
       >
@@ -48,9 +51,10 @@ export default function ExtIDEditor({
       </select>
       <input
         value={extIDValue}
+        disabled={disabled || extIDSearching}
         onChange={(e) => {
           setExtIDValue(e.target.value);
-          setExtIDError(false);
+          clearExtIDError();
         }}
         className={`bg-zinc-800 px-2 py-0.5 text-sm flex-1 min-w-0 font-mono focus:outline-none focus:ring-1 ${extIDError ? "focus:ring-red-500 border border-red-500" : "focus:ring-green-500"}`}
         placeholder={placeholder}
@@ -58,7 +62,7 @@ export default function ExtIDEditor({
       />
       <button
         onClick={handleExtIDSearch}
-        disabled={extIDSearching || !extIDValue}
+        disabled={disabled || extIDSearching || !extIDValue.trim()}
         className="rounded-r px-2 py-0.5 bg-zinc-800 hover:bg-zinc-700 cursor-pointer disabled:opacity-50 border-l border-zinc-700 shrink-0"
       >
         {extIDSearching ? (

@@ -856,14 +856,15 @@ export default function LibrariesTab() {
                           // another track invalidates any in-flight response.
                           const seq = ++searchSeqRef.current;
                           setSearching(trk.id);
-                          setSearchModal({ track: trk, edit: {} });
+                          setSearchModal({ sessionID: seq, track: trk, edit: {} });
                           try {
                             const result = await api.metadata.searchTrack({ track_id: trk.id });
                             if (seq !== searchSeqRef.current) return;
-                            setSearchModal({ track: trk, result, edit: {} });
+                            setSearchModal({ sessionID: seq, track: trk, result, edit: {} });
                           } catch (err) {
                             if (seq !== searchSeqRef.current) return;
                             setSearchModal({
+                              sessionID: seq,
                               track: trk,
                               error: apiErrorText(t, err),
                             });
@@ -935,8 +936,10 @@ export default function LibrariesTab() {
       )}
       {searchModal && (
         <SearchResultModal
+          key={searchModal.sessionID}
           data={searchModal}
           onClose={() => {
+            if (searchModal.sessionID !== searchSeqRef.current) return;
             // Invalidate any in-flight metadata search so a late response
             // cannot re-open the just-closed modal.
             searchSeqRef.current++;
@@ -945,8 +948,13 @@ export default function LibrariesTab() {
             setSearching("");
             setSearchModal(null);
           }}
-          onUpdate={(edit) => setSearchModal((prev) => (prev ? { ...prev, edit } : prev))}
+          onUpdate={(edit) =>
+            setSearchModal((prev) =>
+              prev?.sessionID === searchModal.sessionID ? { ...prev, edit } : prev,
+            )
+          }
           onSaved={() => {
+            if (searchModal.sessionID !== searchSeqRef.current) return;
             doLoad();
           }}
           availableSources={availableSources}
@@ -978,11 +986,8 @@ interface ManageTrack {
 
 interface TrackEdit {
   title?: string;
-  album?: string;
   year?: string | number;
   genre?: string;
-  track_external_id?: string;
-  album_external_id?: string;
   version_label?: string;
 }
 
@@ -1002,6 +1007,7 @@ interface UserQueue {
 }
 
 interface SearchResultData {
+  sessionID: number;
   track?: ManageTrack & {
     external_id?: string;
     file_name?: string;
@@ -1281,7 +1287,7 @@ function SearchResultModal({
   const [extIDSearching, setExtIDSearching] = useState(false);
   const [extIDError, setExtIDError] = useState(false);
   const [extIDSource, setExtIDSource] = useState("");
-  const [extIDSearched, setExtIDSearched] = useState("");
+  const [confirmedIdentity, setConfirmedIdentity] = useState({ id: "", source: "", year: 0 });
   const [forceUnmatched, setForceUnmatched] = useState(false);
   const [reidentifying, setReidentifying] = useState(false);
   const [selectedAlbums, setSelectedAlbums] = useState<
@@ -1290,6 +1296,17 @@ function SearchResultModal({
   const [albumQuery, setAlbumQuery] = useState("");
   const [albumResults, setAlbumResults] = useState<AlbumSearchResult[]>([]);
   const [albumSearching, setAlbumSearching] = useState(false);
+  // If the confirmed provider is disabled later, the existing identity can
+  // still be kept as-is. Editing the external ID intentionally requires a
+  // successful lookup with an enabled provider; the fallback in the dropdown
+  // does not restore or replace the confirmed source by itself.
+  const lookupSource = availableSources.some((source) => source.name === extIDSource)
+    ? extIDSource
+    : (availableSources[0]?.name ?? "");
+  const clearExtIDError = () => {
+    setExtIDError(false);
+    setSaveError("");
+  };
 
   useEffect(() => {
     const result = data?.result;
@@ -1298,6 +1315,7 @@ function SearchResultModal({
       result.artists.map((a) => ({
         name: a.name || "",
         external_id: a.external_id || "",
+        source: a.source,
       })),
     );
   }, [data?.result?.artists]);
@@ -1305,9 +1323,14 @@ function SearchResultModal({
   useEffect(() => {
     const extID = data?.result?.track_external_id ?? data?.track?.external_id ?? "";
     setExtIDValue(extID);
-    setExtIDSearched(extID);
     const src = data?.result?.source ?? data?.track?.metadata_source ?? "";
-    setExtIDSource(src || availableSources[0]?.name || "");
+    setExtIDSource(src);
+    setConfirmedIdentity({
+      id: extID,
+      source: src,
+      year: data.result?.year || data.track?.year || 0,
+    });
+    setExtIDError(false);
     setForceUnmatched(false);
     setSaveError("");
   }, [
@@ -1315,7 +1338,8 @@ function SearchResultModal({
     data?.track?.external_id,
     data?.result?.source,
     data?.track?.metadata_source,
-    availableSources,
+    data?.result?.year,
+    data?.track?.year,
   ]);
 
   useEffect(() => {
@@ -1330,87 +1354,77 @@ function SearchResultModal({
         })),
       );
     } else if (data?.result?.album) {
-      const initial = [
+      setSelectedAlbums([
         {
           title: data.result.album,
           external_id: data.result.album_external_id || "",
           source: data.result.source,
         },
-      ];
-      if (data.result.album_external_id) {
-        setSelectedAlbums(initial);
-      } else if (!data.edit?.album) {
-        setSelectedAlbums(initial);
-      }
-    } else if (data?.edit?.album) {
-      setSelectedAlbums([
-        { title: data.edit.album, external_id: data.edit.album_external_id || "" },
       ]);
     }
-  }, [
-    data?.result?.album,
-    data?.result?.album_external_id,
-    data?.result?.albums,
-    data?.edit?.album,
-    data?.edit?.album_external_id,
-  ]);
+  }, [data?.result?.album, data?.result?.album_external_id, data?.result?.albums]);
 
   const handleExtIDSearch = async () => {
-    if (!extIDValue) return;
+    const id = extIDValue.trim();
+    if (!id || !lookupSource || extIDSearching) return;
     setExtIDSearching(true);
     setExtIDError(false);
+    setSaveError("");
     try {
       const result = await api.metadata.searchTrack({
         track_id: data.track?.id || "",
-        external_id: extIDValue,
-        source: extIDSource || availableSources[0]?.name || "",
+        external_id: id,
+        source: lookupSource,
       });
       if (result.matched && result.track_external_id) {
-        setExtIDSearched(extIDValue);
+        const source = result.source || lookupSource;
+        const identityChanged =
+          source !== confirmedIdentity.source || result.track_external_id !== confirmedIdentity.id;
+        setExtIDValue(result.track_external_id);
+        setExtIDSource(source);
+        // Revalidating the same identity must leave existing links and edits intact.
+        if (!identityChanged) return;
+        setConfirmedIdentity({ id: result.track_external_id, source, year: result.year || 0 });
         onUpdate({
           ...(data.edit ?? {}),
           title: result.title ?? "",
-          album: result.album ?? "",
           year: result.year ?? 0,
           genre: result.genre ?? "",
-          track_external_id: result.track_external_id ?? "",
-          album_external_id: result.album_external_id ?? "",
         });
         if (isMatched) {
           setForceUnmatched(true);
         }
-        if (result.album || result.album_external_id) {
-          setSelectedAlbums([
-            {
-              title: result.album || "",
-              external_id: result.album_external_id || "",
-              artist: result.artists?.[0]?.name || "",
-              source: result.source,
-            },
-          ]);
-        }
-        if (result.artists?.length) {
-          setSelectedArtists(
-            result.artists.map((a: { name?: string; external_id?: string }) => ({
+        setSelectedAlbums(
+          result.album || result.album_external_id
+            ? [
+                {
+                  title: result.album || "",
+                  external_id: result.album_external_id || "",
+                  artist: result.artists?.[0]?.name || "",
+                  source,
+                },
+              ]
+            : [],
+        );
+        setSelectedArtists(
+          (result.artists ?? []).map(
+            (a: { name?: string; external_id?: string; source?: string }) => ({
               name: a.name || "",
               external_id: a.external_id || "",
-            })),
-          );
-        }
+              source: a.source,
+            }),
+          ),
+        );
       } else {
-        // Design: on search failure, keep the user-entered extIDValue so the
-        // Save button stays disabled (extIDValue !== extIDSearched). This
-        // forces the user to either correct the ID or close the modal — stale
-        // data must not be saved.
         setExtIDError(true);
+        setSaveError(tModal("metadata.externalIdNotFound"));
       }
     } catch (err) {
       setExtIDError(true);
       setSaveError(apiErrorText(tModal, err));
+    } finally {
       setExtIDSearching(false);
-      return;
     }
-    setExtIDSearching(false);
   };
 
   const albumSearchSeqRef = useRef(0);
@@ -1458,6 +1472,17 @@ function SearchResultModal({
   const display = data.result;
   const isMatched = display?.matched && display?.track_external_id;
   const locked = !!data?.result?.track_external_id;
+  const keepMatchedMetadata = isMatched && !forceUnmatched;
+  const artistsToSave: NonNullable<NonNullable<SearchResultData["result"]>["artists"]> =
+    keepMatchedMetadata ? (display.artists ?? []) : selectedArtists;
+  const missingArtist = !artistsToSave.some((artist) => artist.name?.trim());
+  const albumsToSave = selectedAlbums.filter((album) => album.title.trim());
+  const primaryAlbum = albumsToSave[0];
+  const missingAlbum = !primaryAlbum;
+  // Saving a blank year cannot clear it on the server; keep the existing value.
+  const editedYear = Number(data.edit?.year);
+  const yearToSave =
+    Number.isSafeInteger(editedYear) && editedYear > 0 ? editedYear : confirmedIdentity.year;
 
   useEffect(() => {
     if (data?.result && !(data.result?.matched && data.result?.track_external_id)) {
@@ -1501,7 +1526,7 @@ function SearchResultModal({
                 }
                 setReidentifying(false);
               }}
-              disabled={reidentifying}
+              disabled={reidentifying || extIDSearching || saving}
               className="flex items-center gap-1 px-2 py-0.5 rounded text-xs text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800 cursor-pointer disabled:opacity-50 shrink-0"
             >
               {reidentifying ? (
@@ -1524,7 +1549,7 @@ function SearchResultModal({
           </div>
         ) : data.error ? (
           <p className="text-sm text-red-400">{data.error}</p>
-        ) : isMatched && !forceUnmatched ? (
+        ) : keepMatchedMetadata ? (
           <div className="space-y-2 text-sm">
             <div className="flex items-center gap-2">
               <span className="text-zinc-400 w-20 shrink-0 text-right">
@@ -1697,11 +1722,12 @@ function SearchResultModal({
                   <ExtIDEditor
                     extIDValue={extIDValue}
                     setExtIDValue={setExtIDValue}
-                    extIDSource={extIDSource}
+                    extIDSource={lookupSource}
                     setExtIDSource={setExtIDSource}
                     extIDError={extIDError}
-                    setExtIDError={setExtIDError}
+                    clearExtIDError={clearExtIDError}
                     extIDSearching={extIDSearching}
+                    disabled={reidentifying || saving}
                     handleExtIDSearch={handleExtIDSearch}
                     availableSources={availableSources}
                     orig={data?.result?.track_external_id ?? data?.track?.external_id ?? ""}
@@ -1859,11 +1885,12 @@ function SearchResultModal({
                 <ExtIDEditor
                   extIDValue={extIDValue}
                   setExtIDValue={setExtIDValue}
-                  extIDSource={extIDSource}
+                  extIDSource={lookupSource}
                   setExtIDSource={setExtIDSource}
                   extIDError={extIDError}
-                  setExtIDError={setExtIDError}
+                  clearExtIDError={clearExtIDError}
                   extIDSearching={extIDSearching}
+                  disabled={reidentifying || saving}
                   handleExtIDSearch={handleExtIDSearch}
                   availableSources={availableSources}
                   orig={data?.result?.track_external_id ?? data?.track?.external_id ?? ""}
@@ -1874,60 +1901,49 @@ function SearchResultModal({
           </div>
         )}
         {saveError && <p className="text-sm text-red-400 mt-2">{saveError}</p>}
+        {display && (missingArtist || missingAlbum) && (
+          <p className="text-sm text-amber-400 mt-2">
+            {tModal(
+              missingArtist && missingAlbum
+                ? "metadata.artistAndAlbumRequired"
+                : missingArtist
+                  ? "metadata.artistRequired"
+                  : "metadata.albumRequired",
+            )}
+          </p>
+        )}
         {data.result !== null && data.result !== undefined && (
           <button
             onClick={async () => {
+              if (missingArtist || missingAlbum) return;
               setSaving(true);
               setSaveError("");
               try {
-                // When empty, the backend reuses the track's existing source or defaults to musicbrainz
-                const saveSource =
-                  extIDSource || display?.source || data.track?.metadata_source || "";
-                const artists =
-                  isMatched && !forceUnmatched
-                    ? (display.artists?.map((a) => ({
-                        name: a.name || "",
-                        external_id: a.external_id || "",
-                        source: a.source || saveSource,
-                      })) ?? [])
-                    : selectedArtists.map((a) => ({
-                        name: a.name,
-                        external_id: a.external_id || "",
-                        source: saveSource,
-                      }));
+                const saveSource = confirmedIdentity.source;
+                const artists = artistsToSave
+                  .filter((a) => a.name?.trim())
+                  .map((a) => ({
+                    name: a.name?.trim() ?? "",
+                    external_id: a.external_id || "",
+                    source: a.source,
+                  }));
                 await api.metadata.save({
                   track_id: data.track?.id || "",
                   file_hash: data.result?.file_hash || data.track?.file_hash || "",
-                  track_external_id:
-                    extIDValue ||
-                    (data.edit?.track_external_id ??
-                      data.result?.track_external_id ??
-                      data.track?.external_id ??
-                      ""),
+                  track_external_id: confirmedIdentity.id,
                   source: saveSource,
-                  album_external_id:
-                    isMatched && !forceUnmatched
-                      ? (display?.album_external_id ?? "")
-                      : selectedAlbums[0]?.external_id || data.edit?.album_external_id || "",
-                  title:
-                    isMatched && !forceUnmatched
-                      ? display.title || ""
-                      : (data.edit?.title ?? data.result?.title ?? data.track?.title ?? ""),
-                  album:
-                    isMatched && !forceUnmatched
-                      ? display.album || ""
-                      : selectedAlbums[0]?.title ||
-                        data.edit?.album ||
-                        data.result?.album ||
-                        data.track?.album ||
-                        "",
-                  year: parseInt(String(data.edit?.year ?? ""), 10) || display?.year || 0,
+                  album_external_id: primaryAlbum.external_id ?? "",
+                  title: keepMatchedMetadata
+                    ? display.title || ""
+                    : (data.edit?.title ?? data.result?.title ?? data.track?.title ?? ""),
+                  album: primaryAlbum.title.trim(),
+                  year: yearToSave,
                   genre: data.edit?.genre ?? display?.genre ?? "",
                   artists,
                   version_label: data.edit?.version_label ?? data.track?.version_label ?? "",
-                  albums: selectedAlbums.map((a) => ({
+                  albums: albumsToSave.map((a) => ({
                     id: a.id || "",
-                    title: a.title,
+                    title: a.title.trim(),
                     external_id: a.external_id || "",
                     artist: a.artist || "",
                     source: a.source || saveSource,
@@ -1940,7 +1956,16 @@ function SearchResultModal({
               }
               setSaving(false);
             }}
-            disabled={saving || extIDError || extIDValue !== extIDSearched}
+            disabled={
+              saving ||
+              reidentifying ||
+              extIDSearching ||
+              extIDError ||
+              missingArtist ||
+              missingAlbum ||
+              extIDValue !== confirmedIdentity.id ||
+              extIDSource !== confirmedIdentity.source
+            }
             className="mt-4 w-full py-2 rounded-lg text-sm bg-green-600 text-white hover:bg-green-500 disabled:opacity-50 cursor-pointer"
           >
             {saving ? tModal("metadata.saving") : tModal("metadata.save")}

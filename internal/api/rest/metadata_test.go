@@ -53,6 +53,53 @@ func TestMetadataWritesRejectedBeforeSideEffects(t *testing.T) {
 	}
 }
 
+func TestMetadataSaveRegroupsSameExternalIDAcrossSources(t *testing.T) {
+	h, mock := newMetadataHandler(t)
+	const externalID = "shared-id"
+	expectMBSettings(mock)
+	mock.ExpectQuery(regexp.QuoteMeta(`FROM tracks WHERE id = $1`)).WithArgs("t-001").
+		WillReturnRows(metadataTrackRowsWithIdentity("netease", externalID))
+	mock.ExpectQuery(`FROM track_albums ta`).WithArgs("t-001").
+		WillReturnRows(sqlmock.NewRows([]string{"track_id"}))
+	mock.ExpectQuery(`FROM track_artists ta`).WithArgs("t-001").
+		WillReturnRows(sqlmock.NewRows([]string{"track_id"}))
+	mock.ExpectBegin()
+	mock.ExpectExec(`UPDATE tracks SET`).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(`INSERT INTO user_metadata`).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+	mock.ExpectQuery(`FROM artists WHERE name_normalized`).WithArgs("band").
+		WillReturnRows(sqlmock.NewRows([]string{"id", "name", "sort_name", "external_id", "metadata_source", "external_ids", "country", "biography", "cover_image_id", "created_at", "updated_at", "track_count", "roles"}).
+			AddRow("a-1", "Band", "Band", "", "user", `{}`, "", "", nil, time.Now(), time.Now(), 0, ""))
+	mock.ExpectBegin()
+	mock.ExpectExec(`DELETE FROM track_artists`).WithArgs("t-001").WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectPrepare(`INSERT INTO track_artists`).ExpectExec().
+		WithArgs("t-001", "a-1", "performer", 0).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+
+	mock.ExpectQuery(regexp.QuoteMeta(`SELECT metadata_source FROM tracks WHERE id = $1`)).WithArgs("t-001").
+		WillReturnRows(sqlmock.NewRows([]string{"metadata_source"}).AddRow("musicbrainz"))
+	oldGroup := `DELETE FROM track_version_groups WHERE metadata_source = $1 AND external_id = $2 AND library_id = $3`
+	mock.ExpectExec(regexp.QuoteMeta(oldGroup+` AND track_id = $4`)).
+		WithArgs("netease", externalID, "lib-001", "t-001").WillReturnResult(sqlmock.NewResult(0, 1))
+	groupMembers := regexp.QuoteMeta(`SELECT id FROM tracks WHERE metadata_source = $1 AND external_id = $2 AND library_id = $3`)
+	resetVersion := regexp.QuoteMeta(`UPDATE tracks SET version = 0, version_label = '' WHERE id = $1`)
+	mock.ExpectQuery(groupMembers).WithArgs("netease", externalID, "lib-001").
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow("t-old"))
+	mock.ExpectExec(resetVersion).WithArgs("t-old").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(regexp.QuoteMeta(oldGroup)).WithArgs("netease", externalID, "lib-001").
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery(groupMembers).WithArgs("musicbrainz", externalID, "lib-001").
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow("t-001"))
+	mock.ExpectExec(resetVersion).WithArgs("t-001").WillReturnResult(sqlmock.NewResult(0, 1))
+
+	req := httptest.NewRequest(http.MethodPost, "/api/metadata/save", strings.NewReader(
+		`{"track_id":"t-001","file_hash":"h","track_external_id":"shared-id","source":"musicbrainz","artists":[{"name":"Band"}],"album":"Album","album_external_id":"release-id"}`))
+	rec := httptest.NewRecorder()
+	h.Save(rec, req.WithContext(contextWithUserID(req.Context(), "u-001")))
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
 // expectMBSettings mocks the settings reads done by mbConfig() and
 // newRegistry() (enabled switch, API URL, rate limit, NetEase switch).
 func expectMBSettings(mock sqlmock.Sqlmock) {
@@ -70,13 +117,17 @@ func expectMBSettings(mock sqlmock.Sqlmock) {
 		WillReturnError(sql.ErrNoRows)
 }
 
-func metadataTrackRows() *sqlmock.Rows {
+func metadataTrackRowsWithIdentity(source, externalID string) *sqlmock.Rows {
 	return sqlmock.NewRows([]string{"id", "library_id", "title", "cover_image_id",
 		"duration", "bit_rate", "sample_rate", "channels",
 		"file_path", "file_size", "file_format", "audio_codec", "external_id", "metadata_source", "external_ids", "acoust_id", "hash",
 		"lyrics_mask", "lyrics_offset", "heat", "play_count", "last_played_at", "metadata", "version", "version_label", "created_at", "updated_at", "title_source"}).
-		AddRow("t-001", "lib-001", "Song", nil, 200, 320, 44100, 2, "/m/song.flac", 1000, "flac", "flac", "", "musicbrainz", "{}", "", "h",
+		AddRow("t-001", "lib-001", "Song", nil, 200, 320, 44100, 2, "/m/song.flac", 1000, "flac", "flac", externalID, source, "{}", "", "h",
 			0, 0, 0, 0, nil, nil, 1, "", time.Now(), time.Now(), "")
+}
+
+func metadataTrackRows() *sqlmock.Rows {
+	return metadataTrackRowsWithIdentity("musicbrainz", "")
 }
 
 // newMBTestServer starts a fake MusicBrainz API server for metadata handlers.
@@ -328,6 +379,59 @@ func TestMetadataSearchTrackInvalidBody(t *testing.T) {
 		strings.NewReader("not-json")))
 
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
+}
+
+func TestMetadataSearchTrackRejectsBlankExternalID(t *testing.T) {
+	// Invalid IDs must be rejected before attempting to load the track.
+	h := &MetadataHandler{}
+	for _, id := range []string{"", "  \t\n"} {
+		body := fmt.Sprintf(`{"track_id":"t-001","external_id":%q}`, id)
+		rec := httptest.NewRecorder()
+		h.SearchTrack(rec, httptest.NewRequest(http.MethodPost, "/api/metadata/search/track", strings.NewReader(body)))
+		assert.Equal(t, http.StatusBadRequest, rec.Code, "external ID: %q", id)
+		assert.Contains(t, rec.Body.String(), "Invalid request")
+	}
+}
+
+func TestMetadataSearchTrackExplicitIDUsesRequestedSource(t *testing.T) {
+	h, mock := newMetadataHandler(t)
+	const id = "fcbcdc39-8851-4efc-a02a-ab0e13be224f"
+	h.mbCfg.APIURL = newMBTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/recording/"+id, r.URL.Path)
+		fmt.Fprintf(w, `{"id":%q,"title":"Source title"}`, id)
+	}).URL
+
+	// The requested ID has the same string as the stored ID, but in a
+	// different namespace. A manual lookup must not reuse the stored track.
+	mock.ExpectQuery(regexp.QuoteMeta(`FROM tracks WHERE id = $1`)).
+		WithArgs("t-001").WillReturnRows(metadataTrackRowsWithIdentity("user", id))
+	mock.ExpectQuery(regexp.QuoteMeta(`FROM track_albums ta`)).
+		WithArgs("t-001").WillReturnRows(sqlmock.NewRows([]string{"track_id"}))
+	mock.ExpectQuery(regexp.QuoteMeta(`FROM track_artists ta`)).
+		WithArgs("t-001").WillReturnRows(sqlmock.NewRows([]string{"track_id"}))
+	expectMBSettings(mock)
+	request := fmt.Sprintf(`{"track_id":"t-001","external_id":%q,"source":" MusicBrainz "}`, " "+id+" ")
+	rec := httptest.NewRecorder()
+	h.SearchTrack(rec, httptest.NewRequest(http.MethodPost, "/api/metadata/search/track", strings.NewReader(request)))
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.JSONEq(t, fmt.Sprintf(`{"matched":true,"file_hash":"h","title":"Source title","track_external_id":%q,"source":"musicbrainz","artists":null,"album":"","album_external_id":"","year":0,"genre":""}`, id), rec.Body.String())
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestMetadataTrackArtistsKeepTheirSources(t *testing.T) {
+	h, mock := newMetadataHandler(t)
+	mock.ExpectQuery(regexp.QuoteMeta(`FROM track_artists ta`)).WithArgs("t-001").
+		WillReturnRows(sqlmock.NewRows([]string{"track_id", "artist_id", "role", "sort_order", "name", "external_id", "metadata_source"}).
+			AddRow("t-001", "a-1", "performer", 0, "Band", "6452", "netease").
+			AddRow("t-001", "a-2", "performer", 1, "Guest", "mbid-2", "musicbrainz"))
+
+	artists := h.buildTrackArtists(t.Context(), "t-001")
+	require.Len(t, artists, 2)
+	assert.Equal(t, "6452", artists[0]["external_id"])
+	assert.Equal(t, "netease", artists[0]["source"])
+	assert.Equal(t, "mbid-2", artists[1]["external_id"])
+	assert.Equal(t, "musicbrainz", artists[1]["source"])
+	require.NoError(t, mock.ExpectationsWereMet())
 }
 
 func TestMetadataSearchTrackTitleRequired(t *testing.T) {

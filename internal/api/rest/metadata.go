@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/lib/pq"
@@ -210,7 +211,9 @@ func (h *MetadataHandler) Save(w http.ResponseWriter, r *http.Request) {
 	for i := range req.Artists {
 		if req.Artists[i].Source != "" {
 			src := utils.NormalizeSource(req.Artists[i].Source)
-			if !isValidSource(src, reg) {
+			// Artist IDs keep their namespace even when that provider is
+			// disabled for lookups. Existing associations must remain savable.
+			if src != "musicbrainz" && src != "netease" && !isValidSource(src, reg) {
 				writeCodedError(w, http.StatusBadRequest, domain.ErrMetaUnsupportedSource)
 				return
 			}
@@ -636,7 +639,8 @@ func (h *MetadataHandler) Save(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		if err == nil && oldExtID != track.ExternalID && track.ExternalID != "" {
+		if err == nil && track.ExternalID != "" &&
+			(oldExtID != track.ExternalID || !sourceMatches(oldSource, track.MetadataSource)) {
 			if err := h.reResolveVersions(r.Context(), track.LibraryID, oldExtID, track.ExternalID, track.ID, oldSource); err != nil {
 				logger.Info("[metadata] reResolveVersions: %v", err)
 			}
@@ -732,25 +736,37 @@ func (h *MetadataHandler) SearchTrack(w http.ResponseWriter, r *http.Request) {
 	// AuthMiddleware on the /api subrouter ensures the request is authenticated.
 	_ = middleware.GetUserID(r.Context())
 	var req struct {
-		TrackID    string `json:"track_id"`
-		ExternalID string `json:"external_id"`
-		Source     string `json:"source"`
+		TrackID    string  `json:"track_id"`
+		ExternalID *string `json:"external_id"`
+		Source     string  `json:"source"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeCodedError(w, http.StatusBadRequest, domain.ErrMetaInvalidRequest)
 		return
 	}
 
+	var externalID string
+	if req.ExternalID != nil {
+		externalID = strings.TrimSpace(*req.ExternalID)
+		if externalID == "" {
+			writeCodedError(w, http.StatusBadRequest, domain.ErrMetaInvalidRequest)
+			return
+		}
+	}
+	source := utils.NormalizeSource(req.Source)
+	if externalID != "" && source == "" {
+		writeCodedError(w, http.StatusBadRequest, domain.ErrMetaSourceRequired)
+		return
+	}
 	var fileHash string
 
-	// If track_id is provided, check DB completeness first
+	// Use the saved metadata only when opening the editor, not when the
+	// user explicitly asks a source to resolve an ID.
 	if req.TrackID != "" {
 		if track, err := h.trackRepo.FindByID(r.Context(), req.TrackID); err == nil {
 			fileHash = track.Hash
 
-			// If external_id differs from track's current id, skip DB check
-			// and go directly to source lookup.
-			if req.ExternalID == "" || req.ExternalID == track.ExternalID {
+			if externalID == "" {
 				// Check DB completeness using TrackHasBasicMeta (title, one
 				// non-Unknown artist, one non-Unknown album). External_id and
 				// album_external_id are deliberately excluded: if the DB has
@@ -843,15 +859,8 @@ func (h *MetadataHandler) SearchTrack(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// If external_id is provided, source is required to avoid mismatching
-	// the id against the wrong resolver (e.g. a NetEase id hitting MusicBrainz).
-	if req.ExternalID != "" {
-		if req.Source == "" {
-			writeCodedError(w, http.StatusBadRequest, domain.ErrMetaSourceRequired)
-			return
-		}
-		source := sourceOrDefaultSource(utils.NormalizeSource(req.Source))
-		result, err := h.lookupEnrichment(r.Context(), source, req.ExternalID)
+	if externalID != "" {
+		result, err := h.lookupEnrichment(r.Context(), source, externalID)
 		if err != nil {
 			logger.Error("[metadata] SearchTrack lookupEnrichment error: %v", err)
 			writeCodedError(w, http.StatusInternalServerError, domain.ErrMetaLookupEnrichment)
@@ -1429,6 +1438,7 @@ func (h *MetadataHandler) buildTrackArtists(ctx context.Context, trackID string)
 		if ta.Artist != nil {
 			entry["name"] = ta.Artist.Name
 			entry["external_id"] = ta.Artist.ExternalID
+			entry["source"] = ta.Artist.MetadataSource
 		}
 		result[i] = entry
 	}
@@ -1559,10 +1569,7 @@ func isValidSource(s string, reg *metadata.Registry) bool {
 	return false
 }
 
-// reResolveVersions handles version grouping after a track's external id
-// changes. oldSource is the metadata source the track had before this save;
-// when it differs from the new source the old group rows are cleaned without
-// a source predicate so no stale (source, external id) rows survive.
+// reResolveVersions updates both groups after a track changes external identity.
 func (h *MetadataHandler) reResolveVersions(ctx context.Context, libraryID, oldExtID, newExtID, trackID, oldSource string) error {
 	// The previous source may have been empty on legacy rows; normalize it
 	// the same way the new source is normalized below.
@@ -1572,14 +1579,18 @@ func (h *MetadataHandler) reResolveVersions(ctx context.Context, libraryID, oldE
 		return fmt.Errorf("read source for %s: %w", trackID, err)
 	}
 	if oldExtID != "" {
+		// Remove the moved track even if enough members remain to keep the old group.
+		if _, err := h.db.ExecContext(ctx, `DELETE FROM track_version_groups WHERE metadata_source = $1 AND external_id = $2 AND library_id = $3 AND track_id = $4`, oldSource, oldExtID, libraryID, trackID); err != nil {
+			return fmt.Errorf("detach from old version group: %w", err)
+		}
 		ids := h.externalIDGroupIDs(ctx, oldSource, oldExtID, libraryID)
 		if len(ids) < 2 {
 			for _, id := range ids {
 				h.db.ExecContext(ctx, `UPDATE tracks SET version = 0, version_label = '' WHERE id = $1`, id)
 			}
-			// The source may have changed in this same save; drop every
-			// group row for the old external id regardless of source.
-			h.db.ExecContext(ctx, `DELETE FROM track_version_groups WHERE external_id = $1 AND library_id = $2`, oldExtID, libraryID)
+			if _, err := h.db.ExecContext(ctx, `DELETE FROM track_version_groups WHERE metadata_source = $1 AND external_id = $2 AND library_id = $3`, oldSource, oldExtID, libraryID); err != nil {
+				return fmt.Errorf("delete old version group: %w", err)
+			}
 		} else {
 			if err := h.renumberGroup(ctx, oldSource, ids, oldExtID, libraryID); err != nil {
 				return fmt.Errorf("renumber old group %s/%s: %w", oldSource, oldExtID, err)
