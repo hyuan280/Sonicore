@@ -754,6 +754,7 @@ func registerRoutes(r *mux.Router, db *sql.DB, jwtService *auth.JWTService, toke
 	admin.HandleFunc("/users/{id}/avatar", adminHandler.GetUserAvatar).Methods("GET")
 	admin.HandleFunc("/settings/{category}", adminHandler.GetSettings).Methods("GET")
 	admin.HandleFunc("/settings/{category}", adminHandler.UpdateSettings).Methods("PUT")
+	admin.HandleFunc("/settings/source/netease/test", rest.NewNeteaseCookieTestHandler(neteaseProvider.TestSearchCookie)).Methods("POST")
 	admin.HandleFunc("/dirs", adminHandler.ListDirs).Methods("GET")
 
 	// Notification channels

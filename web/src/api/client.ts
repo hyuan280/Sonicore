@@ -95,6 +95,7 @@ async function request(path: string, opts: RequestInit = {}): Promise<any> {
     err.status = res.status;
     err.error = body.error;
     err.code = body.code;
+    err.reason = body.status;
     throw err;
   }
 
@@ -353,6 +354,12 @@ export const api = {
       request(`/api/admin/settings/${category}`),
     updateSettings: <C extends AdminSettingsCategory>(category: C, s: AdminSettingsUpdateMap[C]) =>
       request(`/api/admin/settings/${category}`, { method: "PUT", body: JSON.stringify(s) }),
+    testNeteaseCookie: (cookie: string, signal?: AbortSignal): Promise<{ status: string }> =>
+      request("/api/admin/settings/source/netease/test", {
+        method: "POST",
+        body: JSON.stringify({ cookie }),
+        signal,
+      }),
     dirs: (dir: string) => request(`/api/admin/dirs?path=${encodeURIComponent(dir)}`),
   },
   libraries: {

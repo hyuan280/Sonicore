@@ -19,8 +19,10 @@ import (
 )
 
 const (
-	apiDomain = "https://interface.music.163.com"
-	domain    = "https://music.163.com"
+	apiDomain       = "https://interface.music.163.com"
+	domain          = "https://music.163.com"
+	trackSearchMode = "tracksearch"
+	webSearchURI    = "/api/cloudsearch/get/web"
 )
 
 var successCodes = map[int]bool{
@@ -43,10 +45,11 @@ const userAgentAPI = "NeteaseMusic 9.0.90/5038 (iPhone; iOS 16.2; zh_CN)"
 type Client struct {
 	http *http.Client
 
-	mu       sync.Mutex
-	deviceID string
-	musicA   string
-	musicU   string
+	mu        sync.Mutex
+	deviceID  string
+	musicA    string
+	musicU    string
+	webCookie string
 
 	// Global request pacing so scans/enrichment bursts do not trip NetEase's
 	// server-side throttling (code 405 操作频繁). 0 or negative disables.
@@ -194,7 +197,8 @@ func (c *Client) applyCookieLockedState(cookie string) {
 	if cookie == c.appliedCookie {
 		return
 	}
-	c.applyCookieLocked(cookie)
+	parsed, _ := parseSessionCookie(cookie)
+	c.musicA, c.musicU, c.webCookie = parsed.musicA, parsed.musicU, parsed.header
 	c.appliedCookie = cookie
 	c.cookieGen++
 	if cookie == "" || (c.musicU == "" && c.musicA == "") {
@@ -222,34 +226,6 @@ func (c *Client) SetCookieProvider(f func() string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.cookieProvider = f
-}
-
-// applyCookieLocked parses and stores the account cookie. Caller must hold
-// c.mu. An empty cookie clears any previously stored credentials so the
-// client falls back to anonymous access.
-func (c *Client) applyCookieLocked(cookie string) {
-	if cookie == "" {
-		c.musicU = ""
-		c.musicA = ""
-		return
-	}
-	// Clear first: a cookie switching from "MUSIC_U + MUSIC_A" to only one of
-	// them (e.g. admin configured just MUSIC_U) must not leave the other
-	// field holding the previous session's stale credentials.
-	c.musicU = ""
-	c.musicA = ""
-	for _, part := range strings.Split(cookie, ";") {
-		kv := strings.SplitN(strings.TrimSpace(part), "=", 2)
-		if len(kv) != 2 {
-			continue
-		}
-		switch kv[0] {
-		case "MUSIC_U":
-			c.musicU = kv[1]
-		case "MUSIC_A":
-			c.musicA = kv[1]
-		}
-	}
 }
 
 // ensureAnon registers an anonymous token, mirroring the reference
@@ -328,8 +304,23 @@ type apiResponse struct {
 	setCookie map[string]string
 }
 
-// request performs a single API call with the given crypto mode
-// ("weapi", "eapi", "api") and returns the parsed JSON body.
+// UpstreamError distinguishes HTTP failures from errors in a NetEase JSON response.
+type UpstreamError struct {
+	HTTPStatus   int
+	BusinessCode int
+	uri          string
+	message      string
+}
+
+func (e *UpstreamError) Error() string {
+	if e.HTTPStatus != http.StatusOK {
+		return fmt.Sprintf("netease %s: HTTP %d: %s", e.uri, e.HTTPStatus, e.message)
+	}
+	return fmt.Sprintf("netease %s: code %d: %s", e.uri, e.BusinessCode, e.message)
+}
+
+// request performs a single API call and returns the parsed JSON body.
+// The tracksearch mode selects the search endpoint after applying the current cookie.
 func (c *Client) request(ctx context.Context, uri string, data map[string]any, mode string, allowAnon bool) (*apiResponse, error) {
 	// Pace the request so sustained scans do not trip the server-side 405
 	// throttle; a cancelled context aborts the wait.
@@ -354,15 +345,36 @@ func (c *Client) request(ctx context.Context, uri string, data map[string]any, m
 		// resets the anonymous state.
 		c.applyCookie(provider())
 	}
-	if allowAnon {
+	credentials := c.credentials()
+	if allowAnon && !(mode == trackSearchMode && credentials.musicU != "") {
 		c.ensureAnon()
+		credentials = c.credentials()
 	}
+	var webCookie string
+	if mode == trackSearchMode {
+		mode = "eapi"
+		if credentials.musicU != "" {
+			mode, uri, webCookie = "weapi", webSearchURI, credentials.webCookie
+		}
+	}
+	return c.sendRequest(ctx, uri, data, mode, webCookie, credentials)
+}
 
+type requestCredentials struct {
+	deviceID, musicA, musicU, webCookie string
+}
+
+func (c *Client) credentials() requestCredentials {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return requestCredentials{c.deviceID, c.musicA, c.musicU, c.webCookie}
+}
+
+// sendRequest sends a paced request. A supplied web cookie is local to this call.
+func (c *Client) sendRequest(ctx context.Context, uri string, data map[string]any, mode, webCookie string, credentials requestCredentials) (*apiResponse, error) {
 	now := time.Now()
-	deviceID := c.getDeviceID()
-	musicA := c.getMusicA()
 
-	cookie := c.buildBaseCookie(uri, deviceID)
+	cookie := buildBaseCookie(uri, credentials)
 	headers := http.Header{}
 
 	var body url.Values
@@ -370,7 +382,17 @@ func (c *Client) request(ctx context.Context, uri string, data map[string]any, m
 
 	switch mode {
 	case "weapi":
-		data["csrf_token"] = cookie["__csrf"]
+		csrf := cookie["__csrf"]
+		if webCookie != "" {
+			data["total"] = true
+			// Preserve the original browser session for web search, including
+			// the first CSRF cookie if cookies from multiple paths are present.
+			session := http.Request{Header: http.Header{"Cookie": {webCookie}}}
+			if token, err := session.Cookie("__csrf"); err == nil {
+				csrf = token.Value
+			}
+		}
+		data["csrf_token"] = csrf
 		enc, err := weapi(data)
 		if err != nil {
 			return nil, err
@@ -380,10 +402,16 @@ func (c *Client) request(ctx context.Context, uri string, data map[string]any, m
 		headers.Set("Referer", domain)
 		headers.Set("User-Agent", userAgentWeAPI)
 		headers.Set("Cookie", cookieString(cookie))
+		if webCookie != "" {
+			reqURL += "?" + url.Values{"csrf_token": {csrf}}.Encode()
+			headers.Set("Origin", domain)
+			headers.Set("Referer", domain+"/search/")
+			headers.Set("Cookie", webCookie)
+		}
 	case "eapi", "api":
 		header := map[string]string{
 			"osver":       cookie["osver"],
-			"deviceId":    deviceID,
+			"deviceId":    credentials.deviceID,
 			"os":          cookie["os"],
 			"appver":      cookie["appver"],
 			"versioncode": cookie["versioncode"],
@@ -394,11 +422,11 @@ func (c *Client) request(ctx context.Context, uri string, data map[string]any, m
 			"channel":     cookie["channel"],
 			"requestId":   fmt.Sprintf("%d_%04d", now.UnixMilli(), rand.Intn(1000)),
 		}
-		if musicA != "" {
-			header["MUSIC_A"] = musicA
+		if credentials.musicA != "" {
+			header["MUSIC_A"] = credentials.musicA
 		}
-		if musicU := c.getMusicU(); musicU != "" {
-			header["MUSIC_U"] = musicU
+		if credentials.musicU != "" {
+			header["MUSIC_U"] = credentials.musicU
 		}
 		headers.Set("Cookie", cookieString(header))
 		headers.Set("User-Agent", userAgentAPI)
@@ -445,8 +473,21 @@ func (c *Client) request(ctx context.Context, uri string, data map[string]any, m
 		logURL = logURL[:i]
 	}
 	logger.Debug("[netease] POST %s [%s]", logURL, mode)
-	resp, err := c.http.Do(req)
+	client := c.http
+	if webCookie != "" {
+		// Keep the browser session and CSRF-bearing URL on the configured host.
+		webClient := *client
+		webClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+		client = &webClient
+	}
+	resp, err := client.Do(req)
 	if err != nil {
+		// The transport error's URL can include the web session's CSRF token.
+		if urlErr, ok := err.(*url.Error); ok && webCookie != "" {
+			err = urlErr.Err
+		}
 		return nil, fmt.Errorf("netease request %s: %w", uri, err)
 	}
 	defer resp.Body.Close()
@@ -457,7 +498,7 @@ func (c *Client) request(ctx context.Context, uri string, data map[string]any, m
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("netease %s: HTTP %d: %s", uri, resp.StatusCode, truncate(string(raw), 200))
+		return nil, &UpstreamError{HTTPStatus: resp.StatusCode, uri: uri, message: truncate(string(raw), 200)}
 	}
 
 	var obj map[string]any
@@ -467,19 +508,15 @@ func (c *Client) request(ctx context.Context, uri string, data map[string]any, m
 		return nil, fmt.Errorf("netease %s: invalid JSON: %w", uri, err)
 	}
 	if code, ok := toFloat64(obj["code"]); ok {
-		if !successCodes[int(code)] {
+		if (uri == webSearchURI && code != 200) || !successCodes[int(code)] {
 			msg, _ := obj["msg"].(string)
-			return nil, fmt.Errorf("netease %s: code %d: %s", uri, int(code), msg)
+			return nil, &UpstreamError{HTTPStatus: resp.StatusCode, BusinessCode: int(code), uri: uri, message: msg}
 		}
+	} else if uri == webSearchURI {
+		return nil, fmt.Errorf("netease %s: missing or invalid business code", uri)
 	}
 
 	return &apiResponse{body: obj, setCookie: parseSetCookie(resp.Header)}, nil
-}
-
-func (c *Client) getDeviceID() string {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.deviceID
 }
 
 func (c *Client) getMusicA() string {
@@ -495,7 +532,7 @@ func (c *Client) getMusicU() string {
 }
 
 // buildBaseCookie mirrors processCookieObject: anonymous-friendly defaults.
-func (c *Client) buildBaseCookie(uri, deviceID string) map[string]string {
+func buildBaseCookie(uri string, credentials requestCredentials) map[string]string {
 	nuid := randomHex(32)
 	cookie := map[string]string{
 		"__remember_me": "true",
@@ -505,7 +542,7 @@ func (c *Client) buildBaseCookie(uri, deviceID string) map[string]string {
 		"WNMCID":        randomWNMCID(),
 		"WEVNSM":        "1.0.0",
 		"osver":         osPC["osver"],
-		"deviceId":      deviceID,
+		"deviceId":      credentials.deviceID,
 		"os":            osPC["os"],
 		"channel":       osPC["channel"],
 		"appver":        osPC["appver"],
@@ -516,10 +553,10 @@ func (c *Client) buildBaseCookie(uri, deviceID string) map[string]string {
 	if !strings.Contains(uri, "login") {
 		cookie["NMTID"] = randomHex(16)
 	}
-	if a := c.getMusicA(); a != "" {
+	if a := credentials.musicA; a != "" {
 		cookie["MUSIC_A"] = a
 	}
-	if u := c.getMusicU(); u != "" {
+	if u := credentials.musicU; u != "" {
 		cookie["MUSIC_U"] = u
 	}
 	return cookie

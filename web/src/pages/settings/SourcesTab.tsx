@@ -1,10 +1,29 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useLayoutEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
-import { translateApiError } from "../../i18n/errorCodes";
+import { ERROR_CODES, translateApiError, type ApiError } from "../../i18n/errorCodes";
 import { Input } from "../../components/ui/input";
 import { api, type NeteaseSettingsUpdate } from "../../api/client";
 import { MetadataProviderCard } from "../../components/MetadataProviderCard";
 import { Loader2, Trash2, Eye, EyeOff } from "lucide-react";
+
+const neteaseCookieTestErrors = {
+  invalid_cookie: "admin.neteaseCookieTestInvalid",
+  not_logged_in: "admin.neteaseCookieTestNotLoggedIn",
+  rate_limited: "admin.neteaseCookieTestRateLimited",
+  timeout: "admin.neteaseCookieTestTimeout",
+  upstream_error: "admin.neteaseCookieTestUpstreamError",
+} as const;
+
+function neteaseCookieTestErrorKey(err: unknown) {
+  const apiError = err as (ApiError & { reason?: unknown }) | null;
+  if (apiError?.status === 413 || apiError?.code === ERROR_CODES.INVALID_BODY) {
+    return "admin.neteaseCookieTestInvalidBody";
+  }
+  const reason = apiError?.reason;
+  return typeof reason === "string" && Object.hasOwn(neteaseCookieTestErrors, reason)
+    ? neteaseCookieTestErrors[reason as keyof typeof neteaseCookieTestErrors]
+    : "admin.neteaseCookieTestFailed";
+}
 
 export default function SourcesTab() {
   const { t } = useTranslation();
@@ -21,8 +40,11 @@ export default function SourcesTab() {
   const [neSaving, setNeSaving] = useState(false);
   const [neModified, setNeModified] = useState(false);
   const [neInit, setNeInit] = useState({ enabled: false, cookieSet: false, rateLimit: "1" });
-  const [neError, setNeError] = useState("");
+  const [neError, setNeError] = useState<string | { key: string }>("");
   const [neShowCookie, setNeShowCookie] = useState(false);
+  const neCookieTest = useRef<AbortController | null>(null);
+
+  useLayoutEffect(() => () => neCookieTest.current?.abort(), []);
 
   // Load once on mount. Deliberately not keyed on `t` so a language switch
   // never re-fetches and overwrites in-progress edits.
@@ -193,17 +215,34 @@ export default function SourcesTab() {
             }
             setNeSaving(true);
             setNeError("");
+            const validation = neCookie !== "" ? new AbortController() : null;
+            neCookieTest.current = validation;
             try {
+              const cookie = neCookie.trim();
               const netease: NeteaseSettingsUpdate = {
                 enabled: neEnabled,
                 rate_limit: neRateLimit,
               };
-              if (neCookie !== "") netease.cookie = neCookie;
+              if (validation) {
+                try {
+                  const result = await api.admin.testNeteaseCookie(cookie, validation.signal);
+                  if (validation.signal.aborted) return;
+                  if (result?.status !== "ok") {
+                    setNeError({ key: "admin.neteaseCookieTestFailed" });
+                    return;
+                  }
+                } catch (err) {
+                  if (!validation.signal.aborted)
+                    setNeError({ key: neteaseCookieTestErrorKey(err) });
+                  return;
+                }
+                netease.cookie = cookie;
+              }
               await api.admin.updateSettings("source", { source: { netease } });
               setNeModified(false);
               setNeInit({
                 enabled: neEnabled,
-                cookieSet: neCookie !== "" || neInit.cookieSet,
+                cookieSet: cookie !== "" || neInit.cookieSet,
                 rateLimit: neRateLimit,
               });
               setNeCookie("");
@@ -211,7 +250,8 @@ export default function SourcesTab() {
             } catch (err) {
               setNeError(translateApiError(t, err));
             } finally {
-              setNeSaving(false);
+              if (neCookieTest.current === validation) neCookieTest.current = null;
+              if (!validation?.signal.aborted) setNeSaving(false);
             }
           }}
           onRevert={() => {
@@ -222,7 +262,7 @@ export default function SourcesTab() {
             setNeModified(false);
             setNeError("");
           }}
-          error={neError}
+          error={typeof neError === "string" ? neError : t(neError.key)}
         >
           <div>
             <p className="text-xs text-zinc-400 mb-1">{t("admin.neteaseCookie")}</p>

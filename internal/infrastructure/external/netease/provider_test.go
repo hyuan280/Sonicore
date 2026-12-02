@@ -227,6 +227,117 @@ func TestSearchTracks(t *testing.T) {
 	assert.Equal(t, "Hit", tracks[0].Title)
 }
 
+func TestSearchTracksUsesEffectiveLoginCookie(t *testing.T) {
+	const browserCookie = "MUSIC_U=test-login; __csrf=web-csrf; __csrf=other; NMTID=web-session"
+	paths := make(chan string, 8)
+	p := newFakeProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		paths <- r.URL.Path
+		switch r.URL.Path {
+		case "/weapi/cloudsearch/get/web":
+			assert.Equal(t, "web-csrf", r.URL.Query().Get("csrf_token"))
+			assert.Equal(t, browserCookie, r.Header.Get("Cookie"))
+			assert.Equal(t, "https://music.163.com", r.Header.Get("Origin"))
+			assert.NoError(t, r.ParseForm())
+			assert.NotEmpty(t, r.PostForm.Get("params"))
+			assert.Len(t, r.PostForm.Get("encSecKey"), 256)
+			assert.Equal(t, "https://music.163.com/search/", r.Header.Get("Referer"))
+			fmt.Fprint(w, `{"code":200,"result":{"songs":[{"id":1,"name":"Web Hit"}],"songCount":42}}`)
+		case "/eapi/search/get":
+			assert.Contains(t, r.Header.Get("Cookie"), "MUSIC_A=")
+			assert.NotContains(t, r.Header.Get("Cookie"), "MUSIC_U=")
+			fmt.Fprint(w, `{"code":200,"result":{"songs":[{"id":1,"name":"Hit"}],"songCount":1}}`)
+		default:
+			t.Errorf("unexpected request path: %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	p.client.SetCookie("MUSIC_A=static-anon")
+	runtimeCookie := browserCookie
+	p.SetCookieProvider(func() string { return runtimeCookie })
+	ctx := context.Background()
+
+	tracks, total, err := p.SearchTracks(ctx, "hit", 1, 10)
+	require.NoError(t, err)
+	require.Len(t, tracks, 1)
+	assert.Equal(t, "Web Hit", tracks[0].Title)
+	assert.Equal(t, 42, total)
+	require.Len(t, paths, 1)
+	assert.Equal(t, "/weapi/cloudsearch/get/web", <-paths)
+
+	runtimeCookie = ""
+	tracks, total, err = p.SearchTracks(ctx, "hit", 1, 10)
+	require.NoError(t, err)
+	require.Len(t, tracks, 1)
+	assert.Equal(t, 1, total)
+	require.Len(t, paths, 1)
+	assert.Equal(t, "/eapi/search/get", <-paths)
+}
+
+func TestTestSearchCookieDoesNotReplaceActiveSession(t *testing.T) {
+	const candidate = "MUSIC_U=candidate; __csrf=test-csrf"
+	const saved = "MUSIC_U=saved; __csrf=saved-csrf"
+	requests := make(chan string, 4)
+	client := newFakeClient(t, func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/weapi/cloudsearch/get/web", r.URL.Path)
+		requests <- r.Header.Get("Cookie")
+		fmt.Fprint(w, `{"code":200,"result":{"songs":[{"id":1,"name":"Hit"}],"songCount":1}}`)
+	})
+	p := NewProvider(client)
+	p.SetCookieProvider(func() string { return saved })
+	ctx := context.Background()
+
+	_, _, err := p.SearchTracks(ctx, "hit", 1, 1)
+	require.NoError(t, err)
+	require.NoError(t, p.TestSearchCookie(ctx, candidate))
+	assert.Equal(t, "saved", client.getMusicU())
+	_, _, err = p.SearchTracks(ctx, "hit", 1, 1)
+	require.NoError(t, err)
+	require.Len(t, requests, 3)
+	assert.Equal(t, saved, <-requests)
+	assert.Equal(t, candidate, <-requests)
+	assert.Equal(t, saved, <-requests)
+}
+
+func TestSearchTracksReselectsProtocolAfterAnonymousRegistration(t *testing.T) {
+	const login = "MUSIC_U=account; __csrf=web-token"
+	var client *Client
+	client = newFakeClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/weapi/register/anonimous":
+			client.SetCookie("MUSIC_U=account;\n __csrf=web-token")
+			w.Header().Add("Set-Cookie", "MUSIC_A=anon-token")
+			fmt.Fprint(w, `{"code":200}`)
+		case "/weapi/cloudsearch/get/web":
+			assert.Equal(t, login, r.Header.Get("Cookie"))
+			fmt.Fprint(w, `{"code":200,"result":{"songs":[],"songCount":0}}`)
+		default:
+			t.Errorf("unexpected endpoint: %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	_, _, err := NewProvider(client).SearchTracks(t.Context(), "song", 1, 1)
+	require.NoError(t, err)
+}
+
+func TestWebSearchRejectsNonSuccessBusinessCodes(t *testing.T) {
+	const login = "MUSIC_U=account"
+	for _, body := range []string{`{"code":400}`, `{"code":502}`, `{}`} {
+		t.Run(body, func(t *testing.T) {
+			client := newFakeClient(t, func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprint(w, body)
+			})
+			client.SetCookie(login)
+			provider := NewProvider(client)
+			_, _, searchErr := provider.SearchTracks(t.Context(), "song", 1, 1)
+			probeErr := provider.TestSearchCookie(t.Context(), login)
+			require.Error(t, searchErr)
+			require.EqualError(t, probeErr, searchErr.Error())
+			_, err := client.request(t.Context(), "/api/song/detail", map[string]any{}, "weapi", false)
+			require.NoError(t, err, "other endpoints retain the existing success rule")
+		})
+	}
+}
+
 func TestSearchArtists(t *testing.T) {
 	p := newFakeProvider(t, func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{"code":200,"result":{

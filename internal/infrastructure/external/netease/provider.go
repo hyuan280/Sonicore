@@ -180,6 +180,30 @@ func (p *Provider) songDetails(ctx context.Context, ids []string) ([]port.Platfo
 	return tracks, nil
 }
 
+// TestSearchCookie checks an unsaved browser session against the same WEAPI
+// endpoint as logged-in track searches, without changing shared credentials.
+func (p *Provider) TestSearchCookie(ctx context.Context, rawCookie string) error {
+	cookie, err := NormalizeLoginCookie(rawCookie)
+	if err != nil {
+		return err
+	}
+	if err := p.client.rateLimit(ctx); err != nil {
+		return err
+	}
+	resp, err := p.client.sendRequest(ctx, webSearchURI, map[string]any{
+		"s": "晴天", "type": 1, "limit": 1, "offset": 0,
+	}, "weapi", cookie, requestCredentials{})
+	if err != nil {
+		return err
+	}
+	result, _ := resp.body["result"].(map[string]any)
+	_, hasSongs := result["songs"].([]any)
+	if !hasSongs {
+		return fmt.Errorf("netease web search returned an unexpected response")
+	}
+	return nil
+}
+
 func (p *Provider) SearchTracks(ctx context.Context, query string, page, limit int) ([]port.PlatformTrack, int, error) {
 	if limit <= 0 || limit > 100 {
 		limit = 30
@@ -193,7 +217,7 @@ func (p *Provider) SearchTracks(ctx context.Context, query string, page, limit i
 		"type":   1,
 		"limit":  limit,
 		"offset": offset,
-	}, "eapi")
+	}, trackSearchMode)
 	if err != nil {
 		return nil, 0, err
 	}
