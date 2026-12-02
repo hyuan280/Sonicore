@@ -37,6 +37,7 @@ type ScanProgress struct {
 // entry, a concurrent StartScan may install a new run for the same library and
 // the old goroutine must not delete it.
 type scanRun struct {
+	ownerID  string // protected by ScannerService.mu
 	progress *ScanProgress
 	cancel   context.CancelFunc
 	// done is closed when runScan returns, so CancelScan can wait for the scan
@@ -70,7 +71,10 @@ type ScannerService struct {
 	// scan's own cancel func and completion signal so it can be stopped and so
 	// a finishing scan only clears its OWN entry (a later scan may have
 	// replaced it after a CancelScan).
-	activeScan map[string]*scanRun
+	activeScan       map[string]*scanRun
+	editingLibraries map[string]bool
+	editingMembers   map[string]bool
+	editingCache     map[string]bool
 	// deleting marks libraries whose deletion is in progress so no scan can be
 	// started for them while teardown runs (otherwise a new scan could recreate
 	// the directories the delete is removing, or write rows for a gone library).
@@ -341,10 +345,14 @@ func (s *ScannerService) GetProgress(libraryID string) *ScanProgress {
 // BeginLibraryDelete marks a library as being deleted so StartScan rejects it
 // while teardown runs. EndLibraryDelete clears the mark (deferred by the
 // caller so it also runs when the delete is aborted after a cancel timeout).
-func (s *ScannerService) BeginLibraryDelete(libraryID string) {
+func (s *ScannerService) BeginLibraryDelete(libraryID string) bool {
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.deleting[libraryID] || s.editingLibraries[libraryID] || s.editingLibraries[""] || s.editingMembers[libraryID] {
+		return false
+	}
 	s.deleting[libraryID] = true
-	s.mu.Unlock()
+	return true
 }
 
 func (s *ScannerService) EndLibraryDelete(libraryID string) {
@@ -402,6 +410,17 @@ func (s *ScannerService) StartScan(ctx context.Context, libraryID string, mode s
 		s.mu.Unlock()
 		return fmt.Errorf("scan already running for library %s", libraryID)
 	}
+	if s.editingLibraries[libraryID] || s.editingLibraries[""] {
+		s.mu.Unlock()
+		return ErrLibraryEditing
+	}
+	if len(s.editingCache) != 0 {
+		lib, err := s.libRepo.FindByID(ctx, libraryID)
+		if err != nil || s.editingCache[lib.OwnerID] {
+			s.mu.Unlock()
+			return ErrLibraryEditing
+		}
+	}
 	s.rebuildEngine(ctx)
 	scanCtx, cancel := context.WithCancel(context.Background())
 	run := &scanRun{
@@ -424,6 +443,79 @@ func (s *ScannerService) StartScan(ctx context.Context, libraryID string, mode s
 	return nil
 }
 
+var ErrLibraryEditing = errors.New("library metadata is being edited")
+
+// TryBeginLibraryEdit reserves a library until the caller finishes its write.
+// An empty ID reserves a shared operation with no single target library.
+func (s *ScannerService) TryBeginLibraryEdit(libraryID string) (func(), bool) {
+	return s.TryBeginMetadataEdit(libraryID, "")
+}
+
+// TryBeginMetadataEdit reserves both the track's library and the account
+// whose shared corrections can be read by scans of other libraries.
+func (s *ScannerService) TryBeginMetadataEdit(libraryID, cacheUserID string) (func(), bool) {
+	if s == nil {
+		return func() {}, true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.activeScan[libraryID] != nil || s.deleting[libraryID] || s.editingLibraries[libraryID] || s.editingLibraries[""] || s.editingMembers[libraryID] ||
+		(libraryID == "" && cacheUserID == "" && (len(s.activeScan) != 0 || len(s.editingLibraries) != 0 || len(s.deleting) != 0)) {
+		return nil, false
+	}
+	if cacheUserID != "" {
+		if s.editingCache[cacheUserID] {
+			return nil, false
+		}
+		for _, run := range s.activeScan {
+			if run.ownerID == "" || run.ownerID == cacheUserID {
+				return nil, false
+			}
+		}
+		if s.editingCache == nil {
+			s.editingCache = make(map[string]bool)
+		}
+		s.editingCache[cacheUserID] = true
+	}
+	reserveLibrary := libraryID != "" || cacheUserID == ""
+	if reserveLibrary {
+		if s.editingLibraries == nil {
+			s.editingLibraries = make(map[string]bool)
+		}
+		s.editingLibraries[libraryID] = true
+	}
+	return func() {
+		s.mu.Lock()
+		if reserveLibrary {
+			delete(s.editingLibraries, libraryID)
+		}
+		if cacheUserID != "" {
+			delete(s.editingCache, cacheUserID)
+		}
+		s.mu.Unlock()
+	}, true
+}
+
+func (s *ScannerService) TryBeginMembershipEdit(libraryID string) (func(), bool) {
+	if s == nil {
+		return func() {}, true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.deleting[libraryID] || s.editingMembers[libraryID] || s.editingLibraries[libraryID] {
+		return nil, false
+	}
+	if s.editingMembers == nil {
+		s.editingMembers = make(map[string]bool)
+	}
+	s.editingMembers[libraryID] = true
+	return func() {
+		s.mu.Lock()
+		delete(s.editingMembers, libraryID)
+		s.mu.Unlock()
+	}, true
+}
+
 func (s *ScannerService) runScan(ctx context.Context, libraryID, mode string, engine *scanner.Engine, run *scanRun) {
 	defer close(run.done)
 	defer s.clearActive(libraryID, run)
@@ -433,6 +525,9 @@ func (s *ScannerService) runScan(ctx context.Context, libraryID, mode string, en
 		s.setError(libraryID, run, fmt.Sprintf("library not found: %v", err))
 		return
 	}
+	s.mu.Lock()
+	run.ownerID = lib.OwnerID
+	s.mu.Unlock()
 
 	now := time.Now()
 	job := &domain.ScanJob{
@@ -513,17 +608,20 @@ func (s *ScannerService) runScan(ctx context.Context, libraryID, mode string, en
 	lib.LastScanErrors = len(stats.Errors)
 	lib.UpdatedAt = time.Now()
 	s.libRepo.UpdateStats(bg, lib)
+	s.clearActive(libraryID, run)
 
 	logger.Info("[scanner] finished library=%s status=%s new=%d updated=%d deleted=%d errors=%d",
 		libraryID, job.Status, job.NewTracks, job.UpdatedTracks, job.DeletedTracks, len(stats.Errors))
 
 	if s.notif != nil {
+		notifyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
 		if err != nil {
-			if nerr := s.notif.NotifyScanFailed(ctx, lib.Name, err.Error()); nerr != nil {
+			if nerr := s.notif.NotifyScanFailed(notifyCtx, lib.Name, err.Error()); nerr != nil {
 				logger.Error("[scanner] failed to send scan failure notification: %v", nerr)
 			}
 		} else {
-			if nerr := s.notif.NotifyScanComplete(ctx, job, lib.Name); nerr != nil {
+			if nerr := s.notif.NotifyScanComplete(notifyCtx, job, lib.Name); nerr != nil {
 				logger.Error("[scanner] failed to send scan completion notification: %v", nerr)
 			}
 		}

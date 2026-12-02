@@ -381,6 +381,17 @@ func (h *CoverHandler) SaveCover(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err == nil {
+		release := beginLibraryEdit(w, h.LibraryEdits, track.LibraryID)
+		if release == nil {
+			return
+		}
+		defer release()
+		if h.LibraryEdits != nil {
+			track = h.editableTrack(w, r)
+			if track == nil {
+				return
+			}
+		}
 		var img *domain.Image
 		img, err = h.covers.SaveTrackCoverPreview(ctx, track, source, data, fingerprint)
 		if err == nil {

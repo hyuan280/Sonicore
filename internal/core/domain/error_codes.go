@@ -472,7 +472,7 @@ var errorCodeMessages = map[ErrorCode]string{
 	ErrPlatUnsupportedType:      "Unsupported search type",
 	ErrPlatUpstream:             "Upstream platform error",
 	ErrLibDeleteFailed:          "Failed to delete library",
-	ErrLibScanBusy:              "Library scan is still stopping; retry in a moment",
+	ErrLibScanBusy:              "Library is busy; wait for the current operation to finish and try again",
 	ErrMetaUnsupportedSource:    "Unsupported metadata source",
 	ErrMetaLookupEnrichment:     "Failed to lookup enrichment data",
 	ErrMetaIdentifyTrack:        "Failed to identify track",

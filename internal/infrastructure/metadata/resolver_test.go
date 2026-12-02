@@ -375,8 +375,8 @@ func TestEnrichSearchError(t *testing.T) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 	})
 	result, err := r.Enrich(t.Context(), &AudioMeta{Title: "Song", Artist: "Band"})
-	require.NoError(t, err)
-	assert.Nil(t, result, "search failure degrades gracefully to nil")
+	require.ErrorContains(t, err, "503")
+	assert.Nil(t, result)
 }
 
 func TestIdentifyTrack(t *testing.T) {

@@ -134,6 +134,27 @@ func TestStartScanRejectedWhileDeleting(t *testing.T) {
 	assert.Contains(t, err.Error(), "being deleted")
 }
 
+func TestLibraryEditExcludesScan(t *testing.T) {
+	s, _, _ := newTestScannerService(t)
+	run := &scanRun{progress: &ScanProgress{Status: "running"}}
+	s.activeScan["lib-1"] = run
+	_, ok := s.TryBeginLibraryEdit("lib-1")
+	require.False(t, ok)
+	_, ok = s.TryBeginLibraryEdit("")
+	require.False(t, ok)
+	releaseOther, ok := s.TryBeginLibraryEdit("lib-2")
+	require.True(t, ok)
+	releaseOther()
+	s.clearActive("lib-1", run)
+	release, ok := s.TryBeginLibraryEdit("lib-1")
+	require.True(t, ok)
+	require.ErrorIs(t, s.StartScan(t.Context(), "lib-1", "overwrite"), ErrLibraryEditing)
+	require.False(t, s.BeginLibraryDelete("lib-1"))
+	release()
+	require.True(t, s.BeginLibraryDelete("lib-1"))
+	s.EndLibraryDelete("lib-1")
+}
+
 func TestSetErrorMarksFailed(t *testing.T) {
 	s, _, _ := newTestScannerService(t)
 	run := &scanRun{progress: &ScanProgress{LibraryID: "lib-1", Status: "running"}}
@@ -148,4 +169,18 @@ func TestSetErrorMarksFailed(t *testing.T) {
 	// The runScan goroutine clears the entry via clearActive on exit.
 	s.clearActive("lib-1", run)
 	assert.Nil(t, s.GetProgress("lib-1"), "progress entry should be removed on exit")
+}
+
+func TestMembershipAndCacheEditScopes(t *testing.T) {
+	s, _, _ := newTestScannerService(t)
+	s.activeScan["library-a"] = &scanRun{ownerID: "owner-a"}
+	releaseMember, ok := s.TryBeginMembershipEdit("library-a")
+	require.True(t, ok)
+	require.False(t, s.BeginLibraryDelete("library-a"))
+	releaseMember()
+	_, ok = s.TryBeginMetadataEdit("library-b", "owner-a")
+	require.False(t, ok)
+	releaseOther, ok := s.TryBeginMetadataEdit("library-c", "owner-b")
+	require.True(t, ok)
+	releaseOther()
 }

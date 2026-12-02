@@ -210,7 +210,10 @@ func (h *LibraryHandler) Delete(w http.ResponseWriter, r *http.Request) {
 	// by the request context / scanCancelWait. If it does not stop, abort rather
 	// than racing directory removal (and DB writes) against a still-running scan.
 	if h.scanner != nil {
-		h.scanner.BeginLibraryDelete(libID)
+		if !h.scanner.BeginLibraryDelete(libID) {
+			writeCodedError(w, http.StatusConflict, domain.ErrLibScanBusy)
+			return
+		}
 		defer h.scanner.EndLibraryDelete(libID)
 		if !h.scanner.CancelScan(r.Context(), libID) {
 			writeCodedError(w, http.StatusConflict, domain.ErrLibScanBusy)
@@ -388,6 +391,11 @@ func (h *LibraryHandler) AddMember(w http.ResponseWriter, r *http.Request) {
 		Role:      req.Role,
 		JoinedAt:  time.Now(),
 	}
+	release := beginMembershipEdit(w, h.scanner, libID)
+	if release == nil {
+		return
+	}
+	defer release()
 
 	if err := h.libraryRepo.AddMember(r.Context(), member); err != nil {
 		writeCodedError(w, http.StatusInternalServerError, domain.ErrLibAddMemberFailed)
@@ -413,6 +421,11 @@ func (h *LibraryHandler) RemoveMember(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	release := beginMembershipEdit(w, h.scanner, libID)
+	if release == nil {
+		return
+	}
+	defer release()
 	if err := h.libraryRepo.RemoveMember(r.Context(), libID, targetID); err != nil {
 		writeCodedError(w, http.StatusInternalServerError, domain.ErrLibRemoveMemberFailed)
 		return
@@ -450,6 +463,11 @@ func (h *LibraryHandler) UpdateMemberRole(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	release := beginMembershipEdit(w, h.scanner, libID)
+	if release == nil {
+		return
+	}
+	defer release()
 	if err := h.libraryRepo.UpdateMemberRole(r.Context(), libID, targetID, req.Role); err != nil {
 		writeCodedError(w, http.StatusInternalServerError, domain.ErrLibUpdateRoleFailed)
 		return

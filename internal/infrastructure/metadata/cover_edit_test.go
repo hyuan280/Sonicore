@@ -369,8 +369,8 @@ func TestBackfillAlbumCoverKeepsReplacementThumbnail(t *testing.T) {
 	}
 	mock.ExpectQuery(`FROM images WHERE id = \$1`).WithArgs(id).WillReturnRows(oldImage())
 	mock.ExpectQuery(`WHERE ta.album_id = \$1`).WithArgs(album.ID).WillReturnRows(sqlmock.NewRows([]string{
-		"id", "library_id", "title", "cover_image_id", "duration", "bit_rate", "sample_rate", "channels", "file_path", "file_size", "file_format", "audio_codec", "external_id", "metadata_source", "external_ids", "acoust_id", "hash", "lyrics_mask", "lyrics_offset", "heat", "play_count", "last_played_at", "metadata", "version", "version_label", "created_at", "updated_at",
-	}).AddRow("new", "lib", "Song", newTrackCover, 1, 0, 0, 0, "/music/song.mp3", 1, "mp3", "mp3", "", "musicbrainz", "{}", "", "", 0, 0, 0, 0, nil, nil, 1, "", time.Now(), time.Now()))
+		"id", "library_id", "title", "cover_image_id", "duration", "bit_rate", "sample_rate", "channels", "file_path", "file_size", "file_format", "audio_codec", "external_id", "metadata_source", "external_ids", "acoust_id", "hash", "lyrics_mask", "lyrics_offset", "heat", "play_count", "last_played_at", "metadata", "version", "version_label", "created_at", "updated_at", "title_source",
+	}).AddRow("new", "lib", "Song", newTrackCover, 1, 0, 0, 0, "/music/song.mp3", 1, "mp3", "mp3", "", "musicbrainz", "{}", "", "", 0, 0, 0, 0, nil, nil, 1, "", time.Now(), time.Now(), ""))
 	mock.ExpectQuery(`FROM images WHERE id = \$1`).WithArgs(newTrackCover).WillReturnRows(
 		sqlmock.NewRows(imageColumns).AddRow(newTrackCover, "lib", "track", "new", "embedded", newOriginal, "jpeg", 400, 400, data.Len(), "new-hash", "[]", time.Now(), time.Now(), false))
 	mock.ExpectQuery(`FROM images WHERE id = \$1`).WithArgs(id).WillReturnRows(oldImage())

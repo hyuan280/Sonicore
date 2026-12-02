@@ -130,14 +130,25 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	case "startScan":
 		libs, _ := h.libRepo.FindByUserID(ctx, user.ID)
+		scanning, busy := false, false
 		for _, lib := range libs {
 			if err := h.scanner.StartScan(ctx, lib.ID, "missing"); err != nil {
 				logger.Error("[subsonic] start scan error: %v", err)
+				busy = true
+				if p := h.scanner.GetProgress(lib.ID); p != nil && p.Status == "running" {
+					scanning = true
+				}
+			} else {
+				scanning = true
 			}
+		}
+		if !scanning && busy {
+			h.respond(w, r, "failed", map[string]interface{}{"error": map[string]interface{}{"code": 0, "message": "Library is busy; wait for the current operation to finish and try again"}})
+			return
 		}
 		body = map[string]interface{}{
 			"scanStatus": map[string]interface{}{
-				"scanning": true,
+				"scanning": scanning,
 				"count":    0,
 			},
 		}

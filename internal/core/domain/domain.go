@@ -110,19 +110,33 @@ type TrackAlbum struct {
 	Album       *Album `json:"album,omitempty"`
 }
 
+type TitleSource string
+
+const (
+	TitleSourceFilename TitleSource = "filename"
+	TitleSourceEmbedded TitleSource = "embedded"
+	TitleSourceNetwork  TitleSource = "network"
+	TitleSourceUser     TitleSource = "user"
+)
+
+func (s TitleSource) IsLocal() bool {
+	return s == TitleSourceFilename || s == TitleSourceEmbedded
+}
+
 type Track struct {
-	ID           string  `json:"id"`
-	LibraryID    string  `json:"library_id"`
-	Title        string  `json:"title"`
-	CoverImageID *string `json:"cover_image_id,omitempty"`
-	Duration     float64 `json:"duration"`
-	BitRate      int     `json:"bit_rate"`
-	SampleRate   int     `json:"sample_rate"`
-	Channels     int     `json:"channels"`
-	FilePath     string  `json:"file_path"`
-	FileSize     int64   `json:"file_size"`
-	FileFormat   string  `json:"file_format"`
-	AudioCodec   string  `json:"audio_codec"`
+	ID           string      `json:"id"`
+	LibraryID    string      `json:"library_id"`
+	Title        string      `json:"title"`
+	TitleSource  TitleSource `json:"-"`
+	CoverImageID *string     `json:"cover_image_id,omitempty"`
+	Duration     float64     `json:"duration"`
+	BitRate      int         `json:"bit_rate"`
+	SampleRate   int         `json:"sample_rate"`
+	Channels     int         `json:"channels"`
+	FilePath     string      `json:"file_path"`
+	FileSize     int64       `json:"file_size"`
+	FileFormat   string      `json:"file_format"`
+	AudioCodec   string      `json:"audio_codec"`
 	// ExternalID is the primary external identifier of the track, in the
 	// namespace of MetadataSource (musicbrainz UUIDs, NetEase numeric ids,
 	// user-defined values). It has no meaning on its own — every consumer

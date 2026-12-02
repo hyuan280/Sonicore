@@ -131,6 +131,16 @@ func (e *EntityResolver) FindAlbum(ctx context.Context, source, externalID, titl
 		}
 		return nil, nil
 	}
+	if externalID != "" {
+		namespace := source
+		if namespace == "" {
+			namespace = utils.DefaultSource
+		}
+		if (a.MetadataSource == namespace && a.ExternalID != "" && a.ExternalID != externalID) ||
+			(a.ExternalIDs[namespace] != "" && a.ExternalIDs[namespace] != externalID) {
+			return nil, nil
+		}
+	}
 	if err := mergeAlbumID(ctx, e.albums, a, source, externalID); err != nil {
 		logger.Error("[metadata] merge album id error: %v", err)
 	}

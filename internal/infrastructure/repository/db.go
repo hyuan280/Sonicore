@@ -175,6 +175,7 @@ func RunMigrations(db *sql.DB) error {
 		updated_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
 	);
 	CREATE INDEX IF NOT EXISTS idx_tracks_library ON tracks(library_id);
+	ALTER TABLE tracks ADD COLUMN IF NOT EXISTS title_source TEXT NOT NULL DEFAULT '';
 	CREATE INDEX IF NOT EXISTS idx_tracks_hash ON tracks(hash);
 	CREATE INDEX IF NOT EXISTS idx_tracks_title ON tracks(title);
 	CREATE INDEX IF NOT EXISTS idx_tracks_filepath ON tracks(file_path);

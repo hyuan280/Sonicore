@@ -86,6 +86,26 @@ func cand(source, id string) *port.MetadataCandidate {
 	return &port.MetadataCandidate{Source: source, ExternalID: id, Score: 1.0}
 }
 
+func TestRegistryUserCorrectionWinsOverEmbeddedID(t *testing.T) {
+	user := &fakeSource{name: "user", enabled: true}
+	user.identify = func(context.Context, port.MetadataQuery) (*port.MetadataCandidate, error) {
+		return &port.MetadataCandidate{Source: "musicbrainz", ExternalID: "confirmed-id", Title: "Confirmed title", TitleFromUser: true}, nil
+	}
+	mb := &fakeSource{name: "musicbrainz", enabled: true, priority: 10}
+	mb.lookup = func(_ context.Context, id string) (*port.MetadataCandidate, error) {
+		require.Equal(t, "confirmed-id", id)
+		return fullCand("musicbrainz", id, "Platform title"), nil
+	}
+	got, err := NewRegistry(mb, user).Identify(t.Context(), port.MetadataQuery{ExternalSource: "musicbrainz", ExternalID: "embedded-id"})
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	assert.Equal(t, "Confirmed title", got.Title)
+	assert.True(t, got.TitleFromUser)
+	assert.Equal(t, "confirmed-id", got.ExternalID)
+	assert.Equal(t, "lyrics", got.Lyrics)
+	assert.Equal(t, 1, user.identifyCalled)
+}
+
 func TestRegistryFiltersDisabledAndSortsByPriority(t *testing.T) {
 	low := &fakeSource{name: "low", enabled: true, priority: 5}
 	high := &fakeSource{name: "high", enabled: true, priority: 20}

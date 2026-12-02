@@ -22,9 +22,10 @@ import (
 )
 
 type LyricsHandler struct {
-	lyricsStore *lyrics.Store
-	trackRepo   *repository.TrackRepo
-	perm        *middleware.PermissionChecker
+	LibraryEdits LibraryEditGate
+	lyricsStore  *lyrics.Store
+	trackRepo    *repository.TrackRepo
+	perm         *middleware.PermissionChecker
 }
 
 func NewLyricsHandler(db *sql.DB, lyricsStore *lyrics.Store) *LyricsHandler {
@@ -233,6 +234,17 @@ func (h *LyricsHandler) SaveUserLyrics(w http.ResponseWriter, r *http.Request) {
 	if track == nil {
 		return
 	}
+	release := beginLibraryEdit(w, h.LibraryEdits, track.LibraryID)
+	if release == nil {
+		return
+	}
+	defer release()
+	if h.LibraryEdits != nil {
+		track, _ = h.managedTrack(w, r, req.TrackID, true)
+		if track == nil {
+			return
+		}
+	}
 	var content, format string
 	if req.Lyrics != nil {
 		content = strings.TrimPrefix(string(*req.Lyrics), "\uFEFF")
@@ -328,8 +340,19 @@ func (h *LyricsHandler) UpdateLyrics(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if track, _ := h.managedTrack(w, r, req.TrackID, true); track == nil {
+	track, _ := h.managedTrack(w, r, req.TrackID, true)
+	if track == nil {
 		return
+	}
+	release := beginLibraryEdit(w, h.LibraryEdits, track.LibraryID)
+	if release == nil {
+		return
+	}
+	defer release()
+	if h.LibraryEdits != nil {
+		if track, _ = h.managedTrack(w, r, req.TrackID, true); track == nil {
+			return
+		}
 	}
 
 	if err := h.trackRepo.UpdateLyricsOffset(r.Context(), req.TrackID, req.Offset); err != nil {

@@ -125,11 +125,17 @@ func (e *Engine) ScanLibrary(ctx context.Context, lib *domain.Library, opts Scan
 	// to per-file LoadTrackArtists, preserving the previous best-effort
 	// behaviour (one failing file only affects that file).
 	trackArtistsByTrack := map[string][]*domain.TrackArtist{}
+	var albumsByTrack map[string][]*domain.TrackAlbum
 	bulkLoaded := false
 	if len(existingTracks) > 0 {
 		ids := make([]string, len(existingTracks))
 		for i := range existingTracks {
 			ids[i] = existingTracks[i].ID
+		}
+		if albums, err := e.trackRepo.LoadTrackAlbumsBulk(ctx, ids); err != nil {
+			logger.Error("[scan] load albums for title cleanup: %v", err)
+		} else {
+			albumsByTrack = albums
 		}
 		if m, err := e.trackRepo.LoadTrackArtistsBulk(ctx, ids); err != nil {
 			logger.Error("[scan] load track artists bulk error: %v", err)
@@ -160,8 +166,11 @@ func (e *Engine) ScanLibrary(ctx context.Context, lib *domain.Library, opts Scan
 		default:
 		}
 
-		meta, err := metadata.Probe(path)
+		meta, err := metadata.ProbeContext(ctx, path)
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			stats.Errors = append(stats.Errors, fmt.Sprintf("probe error %s: %v", path, err))
 			stats.Scanned++
 			onProgress(*stats)
@@ -186,6 +195,7 @@ func (e *Engine) ScanLibrary(ctx context.Context, lib *domain.Library, opts Scan
 		var enrichment *metadata.EnrichmentResult
 		var coverURL string
 		identified := false
+		identifyFailed := false
 		// Identification also runs when the track is missing its cover and
 		// the file carries no embedded art: the platform cover URL is the
 		// only way to restore it. The recognition chain searches on the
@@ -219,8 +229,10 @@ func (e *Engine) ScanLibrary(ctx context.Context, lib *domain.Library, opts Scan
 			}
 			candidate, err := e.registry.Identify(ctx, q)
 			if err != nil {
+				identifyFailed = true
 				logger.Error("[scan] metadata identify error for %s: %v", path, err)
-			} else if candidate != nil {
+			}
+			if candidate != nil {
 				identified = true
 				coverURL = candidate.CoverArtURL
 				enrichment = metadata.CandidateToEnrichment(candidate)
@@ -232,6 +244,7 @@ func (e *Engine) ScanLibrary(ctx context.Context, lib *domain.Library, opts Scan
 		}
 
 		if existing != nil && existing.Hash == fileHash {
+			previous := *existing
 			changed := false
 			overwrite := opts.Mode == "overwrite"
 
@@ -255,32 +268,58 @@ func (e *Engine) ScanLibrary(ctx context.Context, lib *domain.Library, opts Scan
 				pendingArtists[ta.ArtistID] = struct{}{}
 			}
 
-			// Ensure track_albums entry exists (set before ApplyEnrichment so album enrichment can find it)
-			if len(existing.Albums) == 0 {
+			// Apply a shared album correction to this track's links, never by
+			// renaming a shared album. Keep ambiguous multi-album links intact.
+			links := albumsByTrack[existing.ID]
+			enriched, savedArtists := ApplyEnrichment(ctx, existing, meta, enrichment, overwrite, e.trackRepo, e.artistRepo, e.albumRepo, e.entities)
+			if enriched {
+				changed = true
+			}
+			if savedArtists != nil {
+				trackArtists = savedArtists
+				for _, artist := range savedArtists {
+					pendingArtists[artist.ArtistID] = struct{}{}
+				}
+			}
+			correctAlbum := enrichment != nil && enrichment.UserAlbum && enrichment.Album != "" && len(links) == 1 &&
+				(links[0].Album == nil || !strings.EqualFold(links[0].Album.Title, enrichment.Album))
+			if len(links) == 1 && !correctAlbum && enrichment != nil && (enrichment.UserYear || enrichment.UserGenre) {
+				link := links[0]
+				if link.Album != nil && (enrichment.Album == "" || strings.EqualFold(link.Album.Title, enrichment.Album)) {
+					if err := e.albumRepo.ApplyUserYearGenre(ctx, link.AlbumID, enrichment.Year, enrichment.Genre, enrichment.UserYear, enrichment.UserGenre); err != nil {
+						stats.Errors = append(stats.Errors, fmt.Sprintf("album correction error %s: %v", path, err))
+					}
+				}
+			}
+			if albumsByTrack != nil && (len(links) == 0 || correctAlbum) {
 				albumName := meta.Album
-				if albumName == "" && enrichment != nil && enrichment.Album != "" {
+				if enrichment != nil && enrichment.Album != "" && (albumName == "" || enrichment.UserAlbum) {
 					albumName = enrichment.Album
 				}
 				var primaryID string
-				if len(trackArtists) > 0 {
-					primaryID = trackArtists[0].ArtistID
+				for _, artist := range trackArtists {
+					if artist.Role == "performer" {
+						primaryID = artist.ArtistID
+						break
+					}
 				}
 				if primaryID != "" && albumName != "" {
 					album, err := e.findOrCreateAlbum(ctx, albumName, primaryID, meta.Year, meta.Genre, enrichment)
 					if err == nil {
-						existing.Albums = []*domain.TrackAlbum{{
+						link := &domain.TrackAlbum{
 							AlbumID:     album.ID,
 							TrackNumber: meta.TrackNumber,
 							DiscNumber:  meta.DiscNumber,
-						}}
+						}
+						if correctAlbum {
+							link.TrackNumber, link.DiscNumber = links[0].TrackNumber, links[0].DiscNumber
+						}
+						existing.Albums = []*domain.TrackAlbum{link}
 						changed = true
 					}
 				}
 			}
 
-			if ApplyEnrichment(ctx, existing, meta, enrichment, overwrite, e.trackRepo, e.artistRepo, e.albumRepo, e.entities) {
-				changed = true
-			}
 			// (Source, external id) alignment with existing library records
 			// runs once after the track row is persisted, below.
 
@@ -328,12 +367,6 @@ func (e *Engine) ScanLibrary(ctx context.Context, lib *domain.Library, opts Scan
 					stats.CoversExtracted++
 					changed = true
 				}
-			} else if album != nil && !e.covers.AlbumCoverComplete(ctx, album, overwrite) {
-				if err := e.covers.BackfillAlbumCover(ctx, album, true); err != nil {
-					logger.Error("[scan] album cover backfill error for %s: %v", path, err)
-				} else {
-					changed = true
-				}
 			}
 
 			if sContent, sFmt := e.findSidecarLyrics(path); sContent != "" {
@@ -360,10 +393,33 @@ func (e *Engine) ScanLibrary(ctx context.Context, lib *domain.Library, opts Scan
 			if e.applyNetworkLyrics(ctx, lib.ID, existing, enrichment) {
 				changed = true
 			}
+			var albumTitles []string
+			if len(existing.Albums) != 0 {
+				links = existing.Albums
+			}
+			for _, link := range links {
+				if link.Album != nil && link.AlbumID != albumID {
+					albumTitles = append(albumTitles, link.Album.Title)
+				}
+			}
+			if album != nil {
+				albumTitles = append(albumTitles, album.Title)
+			}
+			if refreshTrackTitle(existing, meta, enrichment, overwrite, identifyFailed, trackArtists, albumTitles...) {
+				changed = true
+			}
 
 			if changed {
-				if err := e.trackRepo.Update(ctx, existing); err != nil {
+				if err := e.trackRepo.UpdateFromScan(ctx, existing, &previous); err != nil {
 					stats.Errors = append(stats.Errors, fmt.Sprintf("update error %s: %v", path, err))
+					stats.Scanned++
+					onProgress(*stats)
+					return nil
+				}
+			}
+			if album != nil && !e.covers.AlbumCoverComplete(ctx, album, false) {
+				if err := e.covers.BackfillAlbumCover(ctx, album, true); err != nil {
+					logger.Error("[scan] album cover backfill error for %s: %v", path, err)
 				}
 			}
 			// The track is persisted; align to any existing (source,
@@ -380,13 +436,8 @@ func (e *Engine) ScanLibrary(ctx context.Context, lib *domain.Library, opts Scan
 			return nil
 		}
 
-		title := meta.Title
-		if enrichment != nil && enrichment.Title != "" {
-			title = enrichment.Title
-		}
-
 		artistName := meta.Artist
-		if meta.Artist == "" && enrichment != nil && enrichment.Artist != "" {
+		if enrichment != nil && enrichment.Artist != "" && (meta.Artist == "" || enrichment.UserArtists) {
 			artistName = enrichment.Artist
 		}
 
@@ -405,6 +456,9 @@ func (e *Engine) ScanLibrary(ctx context.Context, lib *domain.Library, opts Scan
 
 		// Collect performer names from ffprobe multi-artist or fallback
 		performerNames := meta.Artists
+		if enrichment != nil && enrichment.UserArtists && len(enrichment.Artists) > 0 {
+			performerNames = nil
+		}
 		// If no performers from ffprobe, use enrichment artists
 		if len(performerNames) == 0 && enrichment != nil && len(enrichment.Artists) > 0 {
 			for _, ar := range enrichment.Artists {
@@ -499,11 +553,13 @@ func (e *Engine) ScanLibrary(ctx context.Context, lib *domain.Library, opts Scan
 			trackID = existing.ID
 		}
 
+		title, titleSource := selectChangedTrackTitle(existing, meta, enrichment, identifyFailed, trackArtists, album.Title)
 		track := &domain.Track{
 			ID:             trackID,
 			LibraryID:      lib.ID,
 			MetadataSource: metadataSource,
 			Title:          title,
+			TitleSource:    titleSource,
 			Artists:        trackArtists,
 			Duration:       meta.Duration,
 			BitRate:        meta.BitRate,
@@ -557,7 +613,7 @@ func (e *Engine) ScanLibrary(ctx context.Context, lib *domain.Library, opts Scan
 		if enrichment != nil {
 			track.SetExternalID(enrichment.TrackExternalID)
 		}
-		if meta.MBID != "" {
+		if meta.MBID != "" && (enrichment == nil || !enrichment.UserTrackID) {
 			// File MBID is always a MusicBrainz identifier. When no platform
 			// source has been assigned, adopt it as the primary ID under the
 			// musicbrainz namespace. When a non-MB source is active, store
@@ -572,6 +628,10 @@ func (e *Engine) ScanLibrary(ctx context.Context, lib *domain.Library, opts Scan
 				}
 				track.ExternalIDs["musicbrainz"] = meta.MBID
 			}
+		}
+		if existing != nil && identifyFailed && enrichment == nil {
+			track.ExternalID, track.MetadataSource = existing.ExternalID, existing.MetadataSource
+			track.ExternalIDs = maps.Clone(existing.ExternalIDs)
 		}
 
 		if existing != nil {
@@ -617,11 +677,6 @@ func (e *Engine) ScanLibrary(ctx context.Context, lib *domain.Library, opts Scan
 				logger.Error("[scan] cover ensure error for %s: %v", path, err)
 			} else {
 				stats.CoversExtracted++
-				if album != nil && !e.covers.AlbumCoverComplete(ctx, album, false) {
-					if err := e.covers.BackfillAlbumCover(ctx, album, true); err != nil {
-						logger.Error("[scan] album cover backfill error for %s: %v", path, err)
-					}
-				}
 			}
 		}
 
@@ -655,16 +710,27 @@ func (e *Engine) ScanLibrary(ctx context.Context, lib *domain.Library, opts Scan
 		}
 
 		if existing != nil {
-			if err := e.trackRepo.Update(ctx, track); err != nil {
+			if err := e.trackRepo.UpdateFromScan(ctx, track, existing); err != nil {
 				stats.Errors = append(stats.Errors, fmt.Sprintf("update error %s: %v", path, err))
+				stats.Scanned++
+				onProgress(*stats)
+				return nil
 			} else {
 				stats.UpdatedTracks++
 			}
 		} else {
 			if err := e.trackRepo.BatchCreate(ctx, []domain.Track{*track}); err != nil {
 				stats.Errors = append(stats.Errors, fmt.Sprintf("create error %s: %v", path, err))
+				stats.Scanned++
+				onProgress(*stats)
+				return nil
 			} else {
 				stats.NewTracks++
+			}
+		}
+		if track.CoverImageID != nil && !e.covers.AlbumCoverComplete(ctx, album, false) {
+			if err := e.covers.BackfillAlbumCover(ctx, album, true); err != nil {
+				logger.Error("[scan] album cover backfill error for %s: %v", path, err)
 			}
 		}
 

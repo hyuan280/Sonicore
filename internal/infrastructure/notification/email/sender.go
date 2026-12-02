@@ -91,6 +91,10 @@ func (s *Sender) dialSSL(ctx context.Context, addr string, cfg config.EmailConfi
 	if err != nil {
 		return nil, fmt.Errorf("tls dial: %w", err)
 	}
+	if err := conn.SetDeadline(smtpDeadline(ctx)); err != nil {
+		conn.Close()
+		return nil, err
+	}
 	tlsConn := tls.Client(conn, &tls.Config{ServerName: cfg.SMTPHost})
 	client, err := smtp.NewClient(tlsConn, cfg.SMTPHost)
 	if err != nil {
@@ -106,12 +110,24 @@ func (s *Sender) dial(ctx context.Context, addr string, cfg config.EmailConfig) 
 	if err != nil {
 		return nil, fmt.Errorf("dial: %w", err)
 	}
+	if err := conn.SetDeadline(smtpDeadline(ctx)); err != nil {
+		conn.Close()
+		return nil, err
+	}
 	client, err := smtp.NewClient(conn, cfg.SMTPHost)
 	if err != nil {
 		conn.Close()
 		return nil, fmt.Errorf("smtp client: %w", err)
 	}
 	return client, nil
+}
+
+func smtpDeadline(ctx context.Context) time.Time {
+	deadline := time.Now().Add(30 * time.Second)
+	if earlier, ok := ctx.Deadline(); ok && earlier.Before(deadline) {
+		return earlier
+	}
+	return deadline
 }
 
 func sendWithClient(client *smtp.Client, auth smtp.Auth, from string, to []string, body []byte) error {

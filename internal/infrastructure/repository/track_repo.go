@@ -31,7 +31,7 @@ func trackScanDests(t *domain.Track, metadata *sql.NullString, coverID *sql.Null
 		&t.Duration, &t.BitRate, &t.SampleRate,
 		&t.Channels, &t.FilePath, &t.FileSize, &t.FileFormat, &t.AudioCodec, &t.ExternalID, &t.MetadataSource, extIDs, &t.AcoustID,
 		&t.Hash, &t.LyricsMask, &t.LyricsOffset, &t.Heat, &t.PlayCount, &t.LastPlayedAt,
-		metadata, &t.Version, &t.VersionLabel, &t.CreatedAt, &t.UpdatedAt,
+		metadata, &t.Version, &t.VersionLabel, &t.CreatedAt, &t.UpdatedAt, &t.TitleSource,
 	}
 }
 
@@ -85,8 +85,8 @@ func (r *TrackRepo) BatchCreate(ctx context.Context, tracks []domain.Track) erro
 		 cover_image_id,
 		 duration, bit_rate, sample_rate, channels,
 		 file_path, file_size, file_format, audio_codec, external_id, metadata_source, external_ids, acoust_id, hash,
-		 lyrics_mask, lyrics_offset, heat, play_count, metadata, version, version_label, created_at, updated_at)
-		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26)`)
+		 lyrics_mask, lyrics_offset, heat, play_count, metadata, version, version_label, created_at, updated_at, title_source)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27)`)
 	if err != nil {
 		return err
 	}
@@ -120,7 +120,7 @@ func (r *TrackRepo) BatchCreate(ctx context.Context, tracks []domain.Track) erro
 			t.CoverImageID,
 			t.Duration, t.BitRate, t.SampleRate, t.Channels,
 			t.FilePath, t.FileSize, t.FileFormat, t.AudioCodec, t.ExternalID, sourceOrDefault(t.MetadataSource), ext, t.AcoustID, t.Hash,
-			t.LyricsMask, t.LyricsOffset, t.Heat, t.PlayCount, t.Metadata, t.Version, t.VersionLabel, t.CreatedAt, t.UpdatedAt)
+			t.LyricsMask, t.LyricsOffset, t.Heat, t.PlayCount, t.Metadata, t.Version, t.VersionLabel, t.CreatedAt, t.UpdatedAt, t.TitleSource)
 		if err != nil {
 			return err
 		}
@@ -216,7 +216,7 @@ func (r *TrackRepo) FindByID(ctx context.Context, id string) (*domain.Track, err
 		 cover_image_id,
 		 duration, bit_rate, sample_rate, channels,
 		 file_path, file_size, file_format, audio_codec, external_id, metadata_source, external_ids, acoust_id, hash,
-		 lyrics_mask, lyrics_offset, heat, play_count, last_played_at, metadata, version, version_label, created_at, updated_at
+		 lyrics_mask, lyrics_offset, heat, play_count, last_played_at, metadata, version, version_label, created_at, updated_at, title_source
 		 FROM tracks WHERE id = $1`, id)
 	t, err := scanTrack(row)
 	if err != nil {
@@ -279,7 +279,7 @@ func (r *TrackRepo) FindByIDs(ctx context.Context, ids []string) ([]*domain.Trac
 		 cover_image_id,
 		 duration, bit_rate, sample_rate, channels,
 		 file_path, file_size, file_format, audio_codec, external_id, metadata_source, external_ids, acoust_id, hash,
-		 lyrics_mask, lyrics_offset, heat, play_count, last_played_at, metadata, version, version_label, created_at, updated_at
+		 lyrics_mask, lyrics_offset, heat, play_count, last_played_at, metadata, version, version_label, created_at, updated_at, title_source
 		 FROM tracks WHERE id = ANY($1)`, pq.Array(ids))
 	if err != nil {
 		return nil, err
@@ -394,7 +394,7 @@ func (r *TrackRepo) FindByLibraryID(ctx context.Context, libraryIDs ...string) (
 		 cover_image_id,
 		 duration, bit_rate, sample_rate, channels,
 		 file_path, file_size, file_format, audio_codec, external_id, metadata_source, external_ids, acoust_id, hash,
-		 lyrics_mask, lyrics_offset, heat, play_count, last_played_at, metadata, version, version_label, created_at, updated_at
+		 lyrics_mask, lyrics_offset, heat, play_count, last_played_at, metadata, version, version_label, created_at, updated_at, title_source
 		 FROM tracks WHERE library_id = ANY($1)`, pq.Array(libraryIDs))
 	if err != nil {
 		return nil, err
@@ -418,7 +418,7 @@ func (r *TrackRepo) FindByAlbumID(ctx context.Context, albumID string) ([]domain
 		 t.cover_image_id,
 		 t.duration, t.bit_rate, t.sample_rate, t.channels,
 		 t.file_path, t.file_size, t.file_format, t.audio_codec, t.external_id, t.metadata_source, t.external_ids, t.acoust_id, t.hash,
-		 t.lyrics_mask, t.lyrics_offset, t.heat, t.play_count, t.last_played_at, t.metadata, t.version, t.version_label, t.created_at, t.updated_at
+		 t.lyrics_mask, t.lyrics_offset, t.heat, t.play_count, t.last_played_at, t.metadata, t.version, t.version_label, t.created_at, t.updated_at, t.title_source
 		 FROM tracks t
 		 INNER JOIN track_albums ta ON ta.track_id = t.id
 		 WHERE ta.album_id = $1
@@ -445,7 +445,7 @@ func (r *TrackRepo) FindByArtistID(ctx context.Context, artistID string) ([]doma
 		 t.cover_image_id,
 		 t.duration, t.bit_rate, t.sample_rate, t.channels,
 		 t.file_path, t.file_size, t.file_format, t.audio_codec, t.external_id, t.metadata_source, t.external_ids, t.acoust_id, t.hash,
-		 t.lyrics_mask, t.lyrics_offset, t.heat, t.play_count, t.last_played_at, t.metadata, t.version, t.version_label, t.created_at, t.updated_at
+		 t.lyrics_mask, t.lyrics_offset, t.heat, t.play_count, t.last_played_at, t.metadata, t.version, t.version_label, t.created_at, t.updated_at, t.title_source
 		 FROM tracks t
 		 INNER JOIN track_artists ta ON ta.track_id = t.id
 		 WHERE ta.artist_id = $1`, artistID)
@@ -482,18 +482,56 @@ func (r *TrackRepo) FindByHash(ctx context.Context, hash string) (*domain.Track,
 		 cover_image_id,
 		 duration, bit_rate, sample_rate, channels,
 		 file_path, file_size, file_format, audio_codec, external_id, metadata_source, external_ids, acoust_id, hash,
-		 lyrics_mask, lyrics_offset, heat, play_count, last_played_at, metadata, version, version_label, created_at, updated_at
+		 lyrics_mask, lyrics_offset, heat, play_count, last_played_at, metadata, version, version_label, created_at, updated_at, title_source
 		 FROM tracks WHERE hash = $1`, hash)
 	return scanTrack(row)
 }
 
 func (r *TrackRepo) Update(ctx context.Context, track *domain.Track) error {
+	return r.update(ctx, track, true, nil)
+}
+
+func (r *TrackRepo) UpdateWithoutTitle(ctx context.Context, track *domain.Track) error {
+	return r.update(ctx, track, false, nil)
+}
+
+func (r *TrackRepo) UpdateWithUserCorrection(ctx context.Context, track *domain.Track, correction *UserMetadata, writeTitle bool) error {
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	if err := updateTrack(ctx, tx, track, writeTitle, nil); err != nil {
+		return err
+	}
+	if err := upsertUserCorrection(ctx, tx, correction); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
 
+func (r *TrackRepo) UpdateFromScan(ctx context.Context, track, previous *domain.Track) error {
+	return r.update(ctx, track, track.Title != previous.Title || track.TitleSource != previous.TitleSource, previous)
+}
+
+func (r *TrackRepo) update(ctx context.Context, track *domain.Track, writeTitle bool, previous *domain.Track) error {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := updateTrack(ctx, tx, track, writeTitle, previous); err != nil {
+		return err
+	}
+	if len(track.Albums) > 0 {
+		if err := replaceTrackAlbums(ctx, tx, track.ID, track.Albums); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func updateTrack(ctx context.Context, tx *sql.Tx, track *domain.Track, writeTitle bool, previous *domain.Track) error {
 	ext, err := externalIDsArg(track.ExternalIDs)
 	if err != nil {
 		return err
@@ -501,74 +539,40 @@ func (r *TrackRepo) Update(ctx context.Context, track *domain.Track) error {
 	// Scanner/metadata snapshots must not clear a saved user slot or overwrite
 	// the offset edited through UpdateLyricsOffset. Cover changes also have
 	// dedicated writes so a stale track snapshot cannot undo a manual save.
-	_, err = tx.ExecContext(ctx,
-		`UPDATE tracks SET title=$1,
-		 duration=$2, bit_rate=$3, sample_rate=$4, channels=$5,
-		 file_path=$6, file_size=$7, file_format=$8, audio_codec=$9, external_id=$10, metadata_source=$11, external_ids=$12, acoust_id=$13,
-		 hash=$14, lyrics_mask=($15::smallint & ~$23::smallint) | (lyrics_mask & $23::smallint), heat=$16, play_count=$17,
-		 last_played_at=$18, metadata=$19, version=$20, version_label=$21, updated_at=NOW()
-		 WHERE id=$22`,
-		track.Title,
+	query := `UPDATE tracks SET duration=$1, bit_rate=$2, sample_rate=$3, channels=$4,
+		 file_path=$5, file_size=$6, file_format=$7, audio_codec=$8, external_id=$9, metadata_source=$10, external_ids=$11, acoust_id=$12,
+		 hash=$13, lyrics_mask=($14::smallint & ~$19::smallint) | (lyrics_mask & $19::smallint),
+		 metadata=$15, version=$16, version_label=$17, updated_at=NOW()`
+	args := []any{
 		track.Duration, track.BitRate, track.SampleRate, track.Channels,
 		track.FilePath, track.FileSize, track.FileFormat, track.AudioCodec, track.ExternalID, sourceOrDefault(track.MetadataSource), ext, track.AcoustID,
-		track.Hash, track.LyricsMask, track.Heat, track.PlayCount,
-		track.LastPlayedAt, track.Metadata, track.Version, track.VersionLabel, track.ID, lyrics.PriorityBit(lyrics.PriorityUser))
+		track.Hash, track.LyricsMask, track.Metadata, track.Version, track.VersionLabel, track.ID, lyrics.PriorityBit(lyrics.PriorityUser),
+	}
+	if writeTitle {
+		query += `, title=$20, title_source=$21`
+		args = append(args, track.Title, track.TitleSource)
+	}
+	query += ` WHERE id=$18`
+	if previous != nil && writeTitle {
+		query += ` AND title=$22 AND title_source=$23 AND hash=$24`
+		args = append(args, previous.Title, previous.TitleSource, previous.Hash)
+	}
+	result, err := tx.ExecContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}
-
-	// Replace track_albums
-	allIDs := make(map[string]struct{})
-	if len(track.Albums) > 0 {
-		// Collect old album IDs before DELETE so their stats are recalculated
-		rows, err := tx.QueryContext(ctx, `SELECT album_id FROM track_albums WHERE track_id = $1`, track.ID)
-		if err != nil {
-			return err
+	count, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if count == 0 {
+		if previous != nil && writeTitle {
+			return fmt.Errorf("track %s changed before the metadata update", track.ID)
 		}
-		for rows.Next() {
-			var id string
-			if err := rows.Scan(&id); err != nil {
-				rows.Close()
-				return err
-			}
-			allIDs[id] = struct{}{}
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return err
-		}
-
-		_, err = tx.ExecContext(ctx, `DELETE FROM track_albums WHERE track_id = $1`, track.ID)
-		if err != nil {
-			return err
-		}
-		stmt, err := tx.PrepareContext(ctx,
-			`INSERT INTO track_albums (track_id, album_id, track_number, disc_number)
-			 VALUES ($1,$2,$3,$4)`)
-		if err != nil {
-			return err
-		}
-		defer stmt.Close()
-		for _, tal := range track.Albums {
-			allIDs[tal.AlbumID] = struct{}{}
-			_, err = stmt.ExecContext(ctx, track.ID, tal.AlbumID, tal.TrackNumber, tal.DiscNumber)
-			if err != nil {
-				return err
-			}
-		}
+		return sql.ErrNoRows
 	}
 
-	if len(allIDs) > 0 {
-		ids := make([]string, 0, len(allIDs))
-		for id := range allIDs {
-			ids = append(ids, id)
-		}
-		if err := updateAlbumStats(ctx, tx, ids); err != nil {
-			return err
-		}
-	}
-
-	return tx.Commit()
+	return nil
 }
 
 // SetCoverImage points a track at its images row without touching related
@@ -695,8 +699,14 @@ func (r *TrackRepo) ReplaceTrackArtists(ctx context.Context, trackID string, art
 		return err
 	}
 	defer tx.Rollback()
+	if err := replaceTrackArtists(ctx, tx, trackID, artists); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
 
-	_, err = tx.ExecContext(ctx, `DELETE FROM track_artists WHERE track_id = $1`, trackID)
+func replaceTrackArtists(ctx context.Context, tx *sql.Tx, trackID string, artists []*domain.TrackArtist) error {
+	_, err := tx.ExecContext(ctx, `DELETE FROM track_artists WHERE track_id = $1`, trackID)
 	if err != nil {
 		return err
 	}
@@ -720,6 +730,41 @@ func (r *TrackRepo) ReplaceTrackArtists(ctx context.Context, trackID string, art
 		}
 	}
 
+	return nil
+}
+
+// CommitReidentification applies the prepared result and clears the user's
+// cached correction only if all track writes succeed. Nil links retain the
+// existing associations; an empty non-nil slice clears them.
+func (r *TrackRepo) CommitReidentification(ctx context.Context, track, previous *domain.Track, artists []*domain.TrackArtist, albums []*domain.TrackAlbum, userID string) error {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := updateTrack(ctx, tx, track, true, previous); err != nil {
+		return err
+	}
+	if artists != nil {
+		if err := replaceTrackArtists(ctx, tx, track.ID, artists); err != nil {
+			return err
+		}
+	}
+	if albums != nil {
+		if err := replaceTrackAlbums(ctx, tx, track.ID, albums); err != nil {
+			return err
+		}
+	}
+	if track.ExternalID != previous.ExternalID || track.MetadataSource != previous.MetadataSource {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM track_version_groups WHERE track_id=$1`, track.ID); err != nil {
+			return err
+		}
+	}
+	if track.Hash != "" {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM user_metadata WHERE user_id=$1 AND file_hash=$2`, userID, track.Hash); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
 }
 
@@ -729,7 +774,13 @@ func (r *TrackRepo) ReplaceTrackAlbums(ctx context.Context, trackID string, albu
 		return err
 	}
 	defer tx.Rollback()
+	if err := replaceTrackAlbums(ctx, tx, trackID, albums); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
 
+func replaceTrackAlbums(ctx context.Context, tx *sql.Tx, trackID string, albums []*domain.TrackAlbum) error {
 	// Collect old album IDs before DELETE so their stats are recalculated too
 	allIDs := make(map[string]struct{})
 	rows, err := tx.QueryContext(ctx, `SELECT album_id FROM track_albums WHERE track_id = $1`, trackID)
@@ -782,7 +833,7 @@ func (r *TrackRepo) ReplaceTrackAlbums(ctx context.Context, trackID string, albu
 		}
 	}
 
-	return tx.Commit()
+	return nil
 }
 
 // FindVersionsByExternalID returns the sibling versions sharing the given
@@ -798,7 +849,7 @@ func (r *TrackRepo) FindVersionsByExternalID(ctx context.Context, metadataSource
 		 t.cover_image_id,
 		 t.duration, t.bit_rate, t.sample_rate, t.channels,
 		 t.file_path, t.file_size, t.file_format, t.audio_codec, t.external_id, t.metadata_source, t.external_ids, t.acoust_id, t.hash,
-		 t.lyrics_mask, t.lyrics_offset, t.heat, t.play_count, t.last_played_at, t.metadata, t.version, t.version_label, t.created_at, t.updated_at
+		 t.lyrics_mask, t.lyrics_offset, t.heat, t.play_count, t.last_played_at, t.metadata, t.version, t.version_label, t.created_at, t.updated_at, t.title_source
 		 FROM tracks t
 		 WHERE t.metadata_source = $1 AND t.external_id = $2 AND t.id != $3 AND t.library_id = ANY($4) AND t.version >= 1
 		 ORDER BY t.version`, metadataSource, externalID, excludeTrackID, pq.Array(accessibleLibIDs))
@@ -852,7 +903,7 @@ func (r *TrackRepo) FindVersionsByExternalIDBulk(ctx context.Context, keys []Ver
 		 t.cover_image_id,
 		 t.duration, t.bit_rate, t.sample_rate, t.channels,
 		 t.file_path, t.file_size, t.file_format, t.audio_codec, t.external_id, t.metadata_source, t.external_ids, t.acoust_id, t.hash,
-		 t.lyrics_mask, t.lyrics_offset, t.heat, t.play_count, t.last_played_at, t.metadata, t.version, t.version_label, t.created_at, t.updated_at
+		 t.lyrics_mask, t.lyrics_offset, t.heat, t.play_count, t.last_played_at, t.metadata, t.version, t.version_label, t.created_at, t.updated_at, t.title_source
 		 FROM tracks t
 		 WHERE EXISTS (
 		   SELECT 1 FROM unnest($1::text[], $2::text[]) AS u(source, ext_id)
@@ -927,7 +978,7 @@ func (r *TrackRepo) FindByExternalID(ctx context.Context, libraryID, source, ext
 		 cover_image_id,
 		 duration, bit_rate, sample_rate, channels,
 		 file_path, file_size, file_format, audio_codec, external_id, metadata_source, external_ids, acoust_id, hash,
-		 lyrics_mask, lyrics_offset, heat, play_count, last_played_at, metadata, version, version_label, created_at, updated_at
+		 lyrics_mask, lyrics_offset, heat, play_count, last_played_at, metadata, version, version_label, created_at, updated_at, title_source
 		 FROM tracks
 		 WHERE library_id = $1 AND id != $4 AND (
 		   (metadata_source = $2 AND external_id = $3) OR

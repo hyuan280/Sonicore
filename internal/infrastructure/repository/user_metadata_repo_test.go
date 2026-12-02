@@ -68,7 +68,7 @@ func TestUserMetadataRepoUpsert(t *testing.T) {
 	mock.ExpectExec(regexp.QuoteMeta(`INSERT INTO user_metadata (user_id, file_hash, metadata_source, external_id, title, artist, album, album_artist, track_number, disc_number, year, genre, updated_at)
 		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,NOW())
 		 ON CONFLICT (user_id, file_hash) DO UPDATE SET
-		 metadata_source=$3, external_id=$4, title=$5, artist=$6, album=$7, album_artist=$8,
+		 metadata_source=$3, external_id=$4, title=COALESCE(NULLIF($5,''),user_metadata.title), artist=$6, album=$7, album_artist=$8,
 		 track_number=$9, disc_number=$10, year=$11, genre=$12, updated_at=NOW()`)).
 		WithArgs(m.UserID, m.FileHash, m.MetadataSource, m.ExternalID, m.Title, m.Artist, m.Album, m.AlbumArtist,
 			m.TrackNumber, m.DiscNumber, m.Year, m.Genre).

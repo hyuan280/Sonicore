@@ -2,6 +2,7 @@ package rest
 
 import (
 	"database/sql"
+	"errors"
 	"net/http"
 
 	"github.com/gorilla/mux"
@@ -40,6 +41,10 @@ func (h *ScanHandler) Start(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := h.scanner.StartScan(r.Context(), libID, mode); err != nil {
+		if errors.Is(err, service.ErrLibraryEditing) {
+			writeCodedError(w, http.StatusConflict, domain.ErrLibScanBusy)
+			return
+		}
 		writeCodedError(w, http.StatusConflict, domain.ErrInternal)
 		return
 	}

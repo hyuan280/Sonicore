@@ -56,31 +56,51 @@ func (r *Registry) Sources() []port.MetadataSource {
 // Lookup provides (e.g. NetEase lyrics) gets one extra Lookup call.
 //
 // When the query carries an ExternalID / ExternalSource (e.g. an MBID from
-// file tags), the matching source is tried first via Lookup before the
-// text-based search chain. This gives exact identity priority over fuzzy
-// text matching. If the Lookup fails (source disabled, ID not found, or
+// file tags), the matching source is tried via Lookup after user corrections
+// and before the text-based search chain. If the Lookup fails (source disabled, ID not found, or
 // network error) the chain falls through to the normal text search.
 //
 // Year and Genre are not completion goals: their absence never triggers the
 // next source, but candidates that carry them still fill them.
 //
-// The result is nil when no source produced a candidate; when every source
-// failed with an error (e.g. a total upstream outage) and none produced a
-// result, the last source error is returned.
+// If no title could be resolved and a source failed, return the error even
+// with a partial candidate so callers can avoid a destructive local fallback.
 func (r *Registry) Identify(ctx context.Context, q port.MetadataQuery) (*port.MetadataCandidate, error) {
 	var merged *port.MetadataCandidate
 	// Fields the song already gets from the file itself (embedded/sidecar
 	// lyrics, embedded cover) count as present and are not completion goals.
 	missing := port.TargetFields() &^ q.FileFields.Targets()
 	var lastErr error
+	// User corrections establish identity before a file's external ID or any
+	// platform result can supply the same fields.
+	for _, source := range r.sources {
+		if source.Name() != "user" {
+			continue
+		}
+		candidate, err := source.Identify(ctx, q)
+		if err != nil {
+			return nil, err
+		}
+		if candidate != nil {
+			merged = candidate
+			missing &^= port.FieldsPresent(candidate)
+			// Complete a confirmed external identity, rather than looking up
+			// a conflicting identifier embedded in the file.
+			if candidate.ExternalID != "" {
+				q.ExternalID, q.ExternalSource = candidate.ExternalID, candidate.Source
+			}
+		}
+		break
+	}
 
 	// File tags provide an exact identity — try it via Lookup before the
 	// text-based search chain. A failure (source disabled, ID not found,
 	// network error) falls through to the normal text search.
-	if q.ExternalID != "" && q.ExternalSource != "" {
+	if missing != 0 && q.ExternalID != "" && q.ExternalSource != "" {
 		cand, err := r.Lookup(ctx, q.ExternalSource, q.ExternalID)
 		if err != nil {
 			logger.Error("[metadata] external ID lookup error for source %s: %v", q.ExternalSource, err)
+			lastErr = err
 		}
 		if err == nil && cand != nil {
 			if q.FileFields&port.FileFieldCover != 0 {
@@ -89,7 +109,11 @@ func (r *Registry) Identify(ctx context.Context, q port.MetadataQuery) (*port.Me
 			if q.FileFields&port.FileFieldLyrics != 0 {
 				cand.Lyrics = ""
 			}
-			merged = cand
+			if merged == nil {
+				merged = cand
+			} else if canCompleteCandidate(merged, cand) {
+				mergeCandidate(cand, merged, missing)
+			}
 			missing &= ^(port.FieldsPresent(merged) & port.TargetFields())
 			if missing == 0 {
 				return merged, nil
@@ -98,6 +122,9 @@ func (r *Registry) Identify(ctx context.Context, q port.MetadataQuery) (*port.Me
 	}
 
 	for _, s := range r.sources {
+		if s.Name() == "user" || missing == 0 {
+			continue
+		}
 		// After the identity source matched, only consult sources whose
 		// capabilities cover a still-missing field.
 		if merged != nil && missing&s.Capabilities() == 0 {
@@ -115,7 +142,7 @@ func (r *Registry) Identify(ctx context.Context, q port.MetadataQuery) (*port.Me
 
 		// Reject incompatible candidates before the extra Lookup so an
 		// unrelated hit does not waste an upstream request.
-		if merged != nil && !compatibleCandidates(merged, cand) {
+		if merged != nil && !canCompleteCandidate(merged, cand) {
 			continue
 		}
 
@@ -131,6 +158,7 @@ func (r *Registry) Identify(ctx context.Context, q port.MetadataQuery) (*port.Me
 				mergeCandidate(full, cand, needed)
 			} else if ler != nil {
 				logger.Error("[metadata] source %s lookup error: %v", s.Name(), ler)
+				lastErr = ler
 			}
 		}
 
@@ -157,10 +185,22 @@ func (r *Registry) Identify(ctx context.Context, q port.MetadataQuery) (*port.Me
 			break
 		}
 	}
-	if merged == nil && lastErr != nil {
-		return nil, lastErr
+	if lastErr != nil && (merged == nil || merged.Title == "") {
+		return merged, lastErr
 	}
 	return merged, nil
+}
+
+func canCompleteCandidate(current, candidate *port.MetadataCandidate) bool {
+	if current.ExternalID != "" && candidate.ExternalID != "" && current.Source == candidate.Source {
+		if current.ExternalID == candidate.ExternalID {
+			return true
+		}
+		if current.UserTrackID {
+			return false
+		}
+	}
+	return compatibleCandidates(current, candidate)
 }
 
 // mergeCandidate copies fields of src into dst that dst does not already
@@ -189,6 +229,7 @@ func mergeCandidate(src, dst *port.MetadataCandidate, mask port.MetadataFields) 
 	}
 	if mask&port.FieldTitle != 0 && dp&port.FieldTitle == 0 && sp&port.FieldTitle != 0 {
 		dst.Title = src.Title
+		dst.TitleFromUser = src.TitleFromUser
 	}
 	if mask&port.FieldArtists != 0 && dp&port.FieldArtists == 0 && sp&port.FieldArtists != 0 {
 		dst.Artists = src.Artists

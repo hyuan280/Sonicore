@@ -24,6 +24,7 @@ import (
 )
 
 type CoverHandler struct {
+	LibraryEdits LibraryEditGate
 	db           *sql.DB
 	sessionStore *cache.SessionStore
 	trackRepo    *repository.TrackRepo
@@ -107,56 +108,73 @@ func (h *CoverHandler) Serve(w http.ResponseWriter, r *http.Request) {
 	}
 
 	p := metadata.ImageVariantPath(img, size)
-	if !metadata.CoverFileExists(p) {
-		switch img.OwnerType {
-		case "track":
-			// Restore on demand through the unified flow: embedded cover
-			// first, then the platform chain (the track's metadata source)
-			// when the file carries none. The track's images row may be
-			// replaced, so re-resolve afterwards.
-			if track, terr := h.trackRepo.FindByID(ctx, img.OwnerID); terr == nil {
-				var album *domain.Album
-				if len(track.Albums) > 0 {
-					a, aerr := h.albumRepo.FindByID(ctx, track.Albums[0].AlbumID)
-					if aerr != nil && !errors.Is(aerr, sql.ErrNoRows) {
-						logger.Info("[cover] album lookup for %s: %v", track.Albums[0].AlbumID, aerr)
-					} else {
-						album = a
+	// Serving existing files is read-only; on-demand recovery writes cover
+	// metadata. Shared album covers have no single library to reserve.
+	busy := false
+	if !metadata.CoverFileExists(p) && (img.OwnerType == "track" || img.OwnerType == "album") {
+		func() {
+			if h.LibraryEdits != nil {
+				release, ok := h.LibraryEdits.TryBeginLibraryEdit(img.LibraryID)
+				if !ok {
+					busy = true
+					return
+				}
+				defer release()
+			}
+			switch img.OwnerType {
+			case "track":
+				// Restore on demand through the unified flow: embedded cover
+				// first, then the platform chain (the track's metadata source)
+				// when the file carries none. The track's images row may be
+				// replaced, so re-resolve afterwards.
+				if track, terr := h.trackRepo.FindByID(ctx, img.OwnerID); terr == nil {
+					var album *domain.Album
+					if len(track.Albums) > 0 {
+						a, aerr := h.albumRepo.FindByID(ctx, track.Albums[0].AlbumID)
+						if aerr != nil && !errors.Is(aerr, sql.ErrNoRows) {
+							logger.Info("[cover] album lookup for %s: %v", track.Albums[0].AlbumID, aerr)
+						} else {
+							album = a
+						}
+					}
+					if err := h.covers.EnsureTrackCover(ctx, track.LibraryID, track, album, false, true); err != nil {
+						logger.Error("[cover] on-demand restoration for %s failed: %v", track.ID, err)
+					} else if track.CoverImageID != nil {
+						nimg, nerr := h.images.FindByID(ctx, *track.CoverImageID)
+						if nerr != nil {
+							logger.Info("[cover] re-resolve track image %s: %v", *track.CoverImageID, nerr)
+						} else {
+							img = nimg
+							p = metadata.ImageVariantPath(img, size)
+						}
 					}
 				}
-				if err := h.covers.EnsureTrackCover(ctx, track.LibraryID, track, album, false, true); err != nil {
-					logger.Error("[cover] on-demand restoration for %s failed: %v", track.ID, err)
-				} else if track.CoverImageID != nil {
-					nimg, nerr := h.images.FindByID(ctx, *track.CoverImageID)
-					if nerr != nil {
-						logger.Info("[cover] re-resolve track image %s: %v", *track.CoverImageID, nerr)
-					} else {
-						img = nimg
-						p = metadata.ImageVariantPath(img, size)
+			case "album":
+				// Restore from the first cover-bearing track of the album.
+				if album, aerr := h.albumRepo.FindByID(ctx, img.OwnerID); aerr == nil {
+					if err := h.covers.BackfillAlbumCover(ctx, album, false); err != nil {
+						logger.Error("[cover] on-demand album cover restore for %s failed: %v", album.ID, err)
+					} else if album.CoverImageID != nil {
+						nimg, nerr := h.images.FindByID(ctx, *album.CoverImageID)
+						if nerr != nil {
+							logger.Info("[cover] re-resolve album image %s: %v", *album.CoverImageID, nerr)
+						} else {
+							img = nimg
+							p = metadata.ImageVariantPath(img, size)
+						}
 					}
 				}
 			}
-		case "album":
-			// Restore from the first cover-bearing track of the album.
-			if album, aerr := h.albumRepo.FindByID(ctx, img.OwnerID); aerr == nil {
-				if err := h.covers.BackfillAlbumCover(ctx, album, false); err != nil {
-					logger.Error("[cover] on-demand album cover restore for %s failed: %v", album.ID, err)
-				} else if album.CoverImageID != nil {
-					nimg, nerr := h.images.FindByID(ctx, *album.CoverImageID)
-					if nerr != nil {
-						logger.Info("[cover] re-resolve album image %s: %v", *album.CoverImageID, nerr)
-					} else {
-						img = nimg
-						p = metadata.ImageVariantPath(img, size)
-					}
-				}
-			}
-		}
+		}()
 	}
 	if !metadata.CoverFileExists(p) && metadata.CoverFileExists(img.Path) {
 		p = img.Path
 	}
 	if !metadata.CoverFileExists(p) {
+		if busy {
+			writeCodedError(w, http.StatusConflict, domain.ErrLibScanBusy)
+			return
+		}
 		http.Error(w, "cover not found", http.StatusNotFound)
 		return
 	}

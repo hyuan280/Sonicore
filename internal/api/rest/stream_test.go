@@ -39,9 +39,9 @@ func streamTestTrack() *sqlmock.Rows {
 	return sqlmock.NewRows([]string{"id", "library_id", "title", "cover_image_id",
 		"duration", "bit_rate", "sample_rate", "channels",
 		"file_path", "file_size", "file_format", "audio_codec", "external_id", "metadata_source", "external_ids", "acoust_id", "hash",
-		"lyrics_mask", "lyrics_offset", "heat", "play_count", "last_played_at", "metadata", "version", "version_label", "created_at", "updated_at"}).
+		"lyrics_mask", "lyrics_offset", "heat", "play_count", "last_played_at", "metadata", "version", "version_label", "created_at", "updated_at", "title_source"}).
 		AddRow("t-001", "lib-001", "Song", nil, 200, 128000, 44100, 2, "/m/song.mp3", 12345, "mp3", "mp3", "", "musicbrainz", "{}", "", "h",
-			0, 0, 0, 0, nil, nil, 1, "", now, now)
+			0, 0, 0, 0, nil, nil, 1, "", now, now, "")
 }
 
 // expectStreamTrack mocks TrackRepo.FindByID (main + albums + artists).
@@ -160,9 +160,9 @@ func TestStreamServesFileDirectly(t *testing.T) {
 	rows = sqlmock.NewRows([]string{"id", "library_id", "title", "cover_image_id",
 		"duration", "bit_rate", "sample_rate", "channels",
 		"file_path", "file_size", "file_format", "audio_codec", "external_id", "metadata_source", "external_ids", "acoust_id", "hash",
-		"lyrics_mask", "lyrics_offset", "heat", "play_count", "last_played_at", "metadata", "version", "version_label", "created_at", "updated_at"}).
+		"lyrics_mask", "lyrics_offset", "heat", "play_count", "last_played_at", "metadata", "version", "version_label", "created_at", "updated_at", "title_source"}).
 		AddRow("t-001", "lib-001", "Song", nil, 200, 128000, 44100, 2, audioFile, 8, "mp3", "mp3", "", "musicbrainz", "{}", "", "h",
-			0, 0, 0, 0, nil, nil, 1, "", time.Now(), time.Now())
+			0, 0, 0, 0, nil, nil, 1, "", time.Now(), time.Now(), "")
 	expectStreamTrack(mock, rows)
 	expectLibraryMember(mock)
 	// Admin (download permission) is required for the raw-file branch.

@@ -28,11 +28,11 @@ func expectTrackFindByID(mock sqlmock.Sqlmock, track *domain.Track) {
 		WillReturnRows(sqlmock.NewRows([]string{"id", "library_id", "title", "cover_image_id",
 			"duration", "bit_rate", "sample_rate", "channels",
 			"file_path", "file_size", "file_format", "audio_codec", "external_id", "metadata_source", "external_ids", "acoust_id", "hash",
-			"lyrics_mask", "lyrics_offset", "heat", "play_count", "last_played_at", "metadata", "version", "version_label", "created_at", "updated_at"}).
+			"lyrics_mask", "lyrics_offset", "heat", "play_count", "last_played_at", "metadata", "version", "version_label", "created_at", "updated_at", "title_source"}).
 			AddRow(track.ID, track.LibraryID, track.Title, track.CoverImageID,
 				track.Duration, track.BitRate, track.SampleRate, track.Channels,
 				track.FilePath, track.FileSize, track.FileFormat, track.AudioCodec, track.ExternalID, "musicbrainz", "{}", track.AcoustID, track.Hash,
-				track.LyricsMask, track.LyricsOffset, track.Heat, track.PlayCount, track.LastPlayedAt, track.Metadata, track.Version, track.VersionLabel, track.CreatedAt, track.UpdatedAt))
+				track.LyricsMask, track.LyricsOffset, track.Heat, track.PlayCount, track.LastPlayedAt, track.Metadata, track.Version, track.VersionLabel, track.CreatedAt, track.UpdatedAt, string(track.TitleSource)))
 	mock.ExpectQuery(regexp.QuoteMeta(`FROM track_albums ta`)).
 		WithArgs(track.ID).
 		WillReturnRows(sqlmock.NewRows([]string{"track_id", "album_id", "track_number", "disc_number", "title", "cover_image_id"}))

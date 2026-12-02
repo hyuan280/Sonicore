@@ -4,9 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/lib/pq"
 
@@ -22,6 +24,7 @@ import (
 )
 
 type MetadataHandler struct {
+	LibraryEdits    LibraryEditGate
 	db              *sql.DB
 	trackRepo       *repository.TrackRepo
 	albumRepo       *repository.AlbumRepo
@@ -119,6 +122,44 @@ func (h *MetadataHandler) lookupEnrichment(ctx context.Context, source, external
 	return metadata.CandidateToEnrichment(c), nil
 }
 
+func (h *MetadataHandler) beginTrackEdit(w http.ResponseWriter, r *http.Request, trackID string, cacheUserID *string) func() {
+	if h.LibraryEdits == nil {
+		return func() {}
+	}
+	var libraryID string
+	if trackID != "" {
+		var err error
+		if cacheUserID != nil {
+			err = h.db.QueryRowContext(r.Context(), `SELECT t.library_id, l.owner_id FROM tracks t JOIN libraries l ON l.id=t.library_id WHERE t.id=$1`, trackID).Scan(&libraryID, cacheUserID)
+		} else {
+			err = h.db.QueryRowContext(r.Context(), `SELECT library_id FROM tracks WHERE id=$1`, trackID).Scan(&libraryID)
+		}
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				writeCodedError(w, http.StatusNotFound, domain.ErrMetaTrackNotFound)
+			} else {
+				writeCodedError(w, http.StatusInternalServerError, domain.ErrInternal)
+			}
+			return nil
+		}
+	}
+	if gate, ok := h.LibraryEdits.(interface {
+		TryBeginMetadataEdit(string, string) (func(), bool)
+	}); ok {
+		owner := ""
+		if cacheUserID != nil {
+			owner = *cacheUserID
+		}
+		release, allowed := gate.TryBeginMetadataEdit(libraryID, owner)
+		if !allowed {
+			writeCodedError(w, http.StatusConflict, domain.ErrLibScanBusy)
+			return nil
+		}
+		return release
+	}
+	return beginLibraryEdit(w, h.LibraryEdits, libraryID)
+}
+
 func (h *MetadataHandler) Save(w http.ResponseWriter, r *http.Request) {
 	userID := middleware.GetUserID(r.Context())
 	var req struct {
@@ -153,6 +194,14 @@ func (h *MetadataHandler) Save(w http.ResponseWriter, r *http.Request) {
 	// Reject unknown metadata sources up front so no code path (track update
 	// or user-metadata cache) accepts a value that breaks equality checks
 	// and version grouping.
+	// Track edits publish a shared correction in the library owner's scope.
+	// Hash-only edits retain the caller's own scope.
+	cacheUserID := userID
+	release := h.beginTrackEdit(w, r, req.TrackID, &cacheUserID)
+	if release == nil {
+		return
+	}
+	defer release()
 	reg := h.newRegistry(r.Context())
 	if req.Source != "" && !isValidSource(utils.NormalizeSource(req.Source), reg) {
 		writeCodedError(w, http.StatusBadRequest, domain.ErrMetaUnsupportedSource)
@@ -275,8 +324,9 @@ func (h *MetadataHandler) Save(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	err := h.umRepo.Upsert(r.Context(), &repository.UserMetadata{
-		UserID:         userID,
+	// A non-empty title in Save confirms that title, even if the text is unchanged.
+	correction := &repository.UserMetadata{
+		UserID:         cacheUserID,
 		FileHash:       req.FileHash,
 		MetadataSource: cacheSource,
 		ExternalID:     cacheExtID,
@@ -285,15 +335,25 @@ func (h *MetadataHandler) Save(w http.ResponseWriter, r *http.Request) {
 		Album:          req.Album,
 		Year:           req.Year,
 		Genre:          req.Genre,
-	})
-	if err != nil {
-		writeCodedError(w, http.StatusInternalServerError, domain.ErrInternal)
-		return
+	}
+	if req.TrackID == "" {
+		if err := h.umRepo.Upsert(r.Context(), correction); err != nil {
+			writeCodedError(w, http.StatusInternalServerError, domain.ErrInternal)
+			return
+		}
 	}
 
 	// Immediately update all metadata in DB
 	if req.TrackID != "" {
 		track, err := h.trackRepo.FindByID(r.Context(), req.TrackID)
+		if err != nil {
+			writeCodedError(w, http.StatusNotFound, domain.ErrMetaTrackNotFound)
+			return
+		}
+		if track.Hash != "" && track.Hash != correction.FileHash {
+			writeCodedError(w, http.StatusConflict, domain.ErrMetaInvalidRequest)
+			return
+		}
 		var oldExtID, oldSource string
 		if err == nil {
 			oldExtID = track.ExternalID
@@ -340,11 +400,15 @@ func (h *MetadataHandler) Save(w http.ResponseWriter, r *http.Request) {
 			}
 			if req.Title != "" {
 				track.Title = metadata.TrimParenSuffix(req.Title)
+				track.TitleSource = domain.TitleSourceUser
 			}
 			if req.VersionLabel != "" {
 				track.VersionLabel = req.VersionLabel
 			}
-			if err := h.trackRepo.Update(r.Context(), track); err != nil {
+			if req.Title != "" {
+				correction.Title = track.Title
+			}
+			if err := h.trackRepo.UpdateWithUserCorrection(r.Context(), track, correction, req.Title != ""); err != nil {
 				logger.Error("[metadata] save track update error: %v", err)
 				writeCodedError(w, http.StatusInternalServerError, domain.ErrMetaUpdateTrack)
 				return
@@ -839,6 +903,11 @@ func (h *MetadataHandler) Identify(w http.ResponseWriter, r *http.Request) {
 		writeCodedError(w, http.StatusBadRequest, domain.ErrMetaInvalidRequest)
 		return
 	}
+	release := h.beginTrackEdit(w, r, req.TrackID, nil)
+	if release == nil {
+		return
+	}
+	defer release()
 	track, err := h.trackRepo.FindByID(r.Context(), req.TrackID)
 	if err != nil {
 		writeCodedError(w, http.StatusNotFound, domain.ErrMetaTrackNotFound)
@@ -875,8 +944,13 @@ func (h *MetadataHandler) Identify(w http.ResponseWriter, r *http.Request) {
 	}
 	if result.Title != "" {
 		track.Title = metadata.TrimParenSuffix(result.Title)
+		track.TitleSource = result.TitleSource()
 	}
-	if err := h.trackRepo.Update(r.Context(), track); err != nil {
+	updateTrack := h.trackRepo.UpdateWithoutTitle
+	if result.Title != "" {
+		updateTrack = h.trackRepo.Update
+	}
+	if err := updateTrack(r.Context(), track); err != nil {
 		writeCodedError(w, http.StatusInternalServerError, domain.ErrMetaUpdateTrack)
 		return
 	}
@@ -956,6 +1030,9 @@ func (h *MetadataHandler) Reidentify(w http.ResponseWriter, r *http.Request) {
 		writeCodedError(w, http.StatusUnauthorized, domain.ErrUnauthorized)
 		return
 	}
+	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+	defer cancel()
+	r = r.WithContext(ctx)
 
 	var req struct {
 		TrackID  string `json:"track_id"`
@@ -966,10 +1043,12 @@ func (h *MetadataHandler) Reidentify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Delete user metadata cache so fresh data is used next time
-	if req.FileHash != "" {
-		h.umRepo.DeleteByUserAndHash(r.Context(), userID, req.FileHash)
+	cacheUserID := userID
+	release := h.beginTrackEdit(w, r, req.TrackID, &cacheUserID)
+	if release == nil {
+		return
 	}
+	defer release()
 
 	track, err := h.trackRepo.FindByID(r.Context(), req.TrackID)
 	if err != nil {
@@ -978,15 +1057,16 @@ func (h *MetadataHandler) Reidentify(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Probe the file to get fresh metadata (same as scanner flow)
-	meta, err := metadata.Probe(track.FilePath)
+	probeCtx, cancelProbe := context.WithTimeout(r.Context(), 15*time.Second)
+	meta, err := metadata.ProbeContext(probeCtx, track.FilePath)
+	cancelProbe()
 	if err != nil {
 		writeCodedError(w, http.StatusInternalServerError, domain.ErrMetaProbeFile)
 		return
 	}
-	meta.TitleFromFilename = true
-
 	registry := h.newRegistry(r.Context())
 	q := metadata.QueryFromAudioMeta(meta)
+	q.TitleFromFilename = true // Relax identification without changing the title's provenance.
 	if meta.HasLyrics {
 		q.FileFields |= port.FileFieldLyrics
 	}
@@ -1000,6 +1080,9 @@ func (h *MetadataHandler) Reidentify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	enrichment := metadata.CandidateToEnrichment(candidate)
+	previous := *track
+	var replaceArtists []*domain.TrackArtist
+	var replaceAlbums []*domain.TrackAlbum
 
 	if enrichment != nil {
 		oldExtID := track.ExternalID
@@ -1007,12 +1090,7 @@ func (h *MetadataHandler) Reidentify(w http.ResponseWriter, r *http.Request) {
 		changed := oldExtID != enrichment.TrackExternalID || !sourceMatches(oldSource, enrichment.Source)
 
 		if changed {
-			// The track was re-identified as a different song (different external
-			// id or source). Clear all old associations and re-apply from scratch.
-			// Reset in-memory fields before re-applying enrichment data.
-			// DB associations are replaced atomically by the ReplaceTrack*
-			// calls below — each does DELETE + INSERT in a single transaction,
-			// so a failure rolls back everything and leaves the old data intact.
+			// Prepare replacements before committing the track and links together.
 			track.Albums = nil
 			track.Artists = nil
 			track.ExternalID = ""
@@ -1022,83 +1100,55 @@ func (h *MetadataHandler) Reidentify(w http.ResponseWriter, r *http.Request) {
 			track.VersionLabel = ""
 
 			// Re-apply artists from enrichment
-			var newArtists []*domain.TrackArtist
-			for i, ar := range enrichment.Artists {
+			newArtists := []*domain.TrackArtist{}
+			for _, ar := range enrichment.Artists {
+				if ar.Name == "" {
+					continue
+				}
 				a := h.findOrCreateArtist(r.Context(), ar.Name, ar.ExternalID, enrichment.Source)
 				if a == nil {
-					continue
+					writeCodedError(w, http.StatusInternalServerError, domain.ErrMetaUpdateArtists)
+					return
 				}
 				newArtists = append(newArtists, &domain.TrackArtist{
 					ArtistID:  a.ID,
 					Role:      "performer",
-					SortOrder: i,
+					SortOrder: len(newArtists),
 					Artist:    a,
 				})
 			}
 			if len(newArtists) == 0 {
 				unknown := h.findOrCreateArtist(r.Context(), "Unknown Artist", "", "")
-				if unknown != nil {
-					newArtists = append(newArtists, &domain.TrackArtist{
-						ArtistID:  unknown.ID,
-						Role:      "performer",
-						SortOrder: 0,
-						Artist:    unknown,
-					})
+				if unknown == nil {
+					writeCodedError(w, http.StatusInternalServerError, domain.ErrMetaUpdateArtists)
+					return
 				}
+				newArtists = append(newArtists, &domain.TrackArtist{ArtistID: unknown.ID, Role: "performer", Artist: unknown})
 			}
-			// ReplaceTrackArtists does DELETE + INSERT atomically.
-			// When newArtists is empty it only deletes; when non-empty it
-			// replaces — either way, a failure rolls back the entire operation.
-			if err := h.trackRepo.ReplaceTrackArtists(r.Context(), track.ID, newArtists); err != nil {
-				logger.Error("[metadata] reidentify set artists error: %v", err)
-				writeCodedError(w, http.StatusInternalServerError, domain.ErrMetaUpdateArtists)
-				return
-			}
-			track.Artists = nil // prevent Update from duplicating the work
+			replaceArtists = newArtists
+			track.Artists = newArtists
 
 			// Re-apply album from enrichment
-			var trackAlbum []*domain.TrackAlbum
-			if enrichment.AlbumExternalID != "" {
-				if album, err := h.albumRepo.FindBySourceAndID(r.Context(), enrichment.Source, enrichment.AlbumExternalID); err == nil {
-					trackAlbum = []*domain.TrackAlbum{{
-						AlbumID: album.ID, TrackNumber: 1, DiscNumber: 1,
-					}}
-				} else {
-					logger.Error("[metadata] reidentify album: FindBySourceAndID(%q,%q) failed: %v", enrichment.Source, enrichment.AlbumExternalID, err)
-					// Fallback: create album via enrichment data
-					artistID := ""
-					if len(enrichment.Artists) > 0 {
-						if a := h.findOrCreateArtist(r.Context(), enrichment.Artists[0].Name, enrichment.Artists[0].ExternalID, enrichment.Source); a != nil {
-							artistID = a.ID
-						}
-					}
-					if album, err := h.entities.FindOrCreateAlbum(r.Context(), enrichment.Source, enrichment.AlbumExternalID, enrichment.Album, artistID, 0, "", ""); err == nil {
-						trackAlbum = []*domain.TrackAlbum{{
-							AlbumID: album.ID, TrackNumber: 1, DiscNumber: 1,
-						}}
-					}
+			replaceAlbums = []*domain.TrackAlbum{}
+			var restoredAlbumTitle string
+			if enrichment.AlbumExternalID != "" || enrichment.Album != "" {
+				album, err := h.resolveReidentifiedAlbum(r.Context(), enrichment, newArtists)
+				if err != nil {
+					logger.Error("[metadata] reidentify resolve album: %v", err)
+					writeCodedError(w, http.StatusInternalServerError, domain.ErrMetaUpdateAlbum)
+					return
 				}
-			} else {
-				// enrichment.AlbumExternalID is empty — no album to restore
+				restoredAlbumTitle = album.Title
+				replaceAlbums = append(replaceAlbums, &domain.TrackAlbum{AlbumID: album.ID, Album: album, TrackNumber: meta.TrackNumber, DiscNumber: meta.DiscNumber})
 			}
-			// ReplaceTrackAlbums does DELETE + INSERT atomically.
-			// When trackAlbum is nil it only deletes; when non-empty it replaces.
-			if err := h.trackRepo.ReplaceTrackAlbums(r.Context(), track.ID, trackAlbum); err != nil {
-				logger.Error("[metadata] reidentify album: ReplaceTrackAlbums failed: %v", err)
-				writeCodedError(w, http.StatusInternalServerError, domain.ErrMetaUpdateAlbum)
-				return
-			}
-			track.Albums = nil // prevent Update from duplicating the work
 
 			// Update track metadata
 			track.MetadataSource = enrichment.Source
 			if enrichment.TrackExternalID != "" {
 				track.SetExternalID(enrichment.TrackExternalID)
 			}
-			if enrichment.Title != "" {
-				track.Title = enrichment.Title
-			}
-			if err := h.trackRepo.Update(r.Context(), track); err != nil {
+			track.Title, track.TitleSource = scanner.SelectTrackTitle(meta, enrichment, newArtists, restoredAlbumTitle)
+			if err := h.trackRepo.CommitReidentification(r.Context(), track, &previous, replaceArtists, replaceAlbums, cacheUserID); err != nil {
 				logger.Error("[metadata] reidentify (changed) update error: %v", err)
 				writeCodedError(w, http.StatusInternalServerError, domain.ErrMetaUpdateTrack)
 				return
@@ -1113,8 +1163,6 @@ func (h *MetadataHandler) Reidentify(w http.ResponseWriter, r *http.Request) {
 			if h.covers != nil {
 				if err := h.covers.ClearAutomaticTrackCover(r.Context(), track); err != nil {
 					logger.Info("[metadata] reidentify delete old covers for %s: %v", track.ID, err)
-					writeCodedError(w, http.StatusInternalServerError, domain.ErrMetaDeleteCovers)
-					return
 				}
 			}
 
@@ -1154,7 +1202,30 @@ func (h *MetadataHandler) Reidentify(w http.ResponseWriter, r *http.Request) {
 			}
 		} else {
 			// Same external id and source — apply enrichment incrementally.
-			scanner.ApplyEnrichment(r.Context(), track, meta, enrichment, true, h.trackRepo, h.artistRepo, h.albumRepo, h.entities)
+			var savedArtists []*domain.TrackArtist
+			if len(enrichment.Artists) > 0 && !hasKnownPerformer(track.Artists) {
+				for _, ar := range enrichment.Artists {
+					if ar.Name == "" {
+						continue
+					}
+					a := h.findOrCreateArtist(r.Context(), ar.Name, ar.ExternalID, enrichment.Source)
+					if a == nil {
+						writeCodedError(w, http.StatusInternalServerError, domain.ErrMetaUpdateArtists)
+						return
+					}
+					savedArtists = append(savedArtists, &domain.TrackArtist{ArtistID: a.ID, Artist: a, Role: "performer", SortOrder: len(savedArtists)})
+				}
+				if len(savedArtists) > 0 {
+					for _, link := range track.Artists {
+						if link.Role != "performer" {
+							other := *link
+							other.SortOrder = len(savedArtists)
+							savedArtists = append(savedArtists, &other)
+						}
+					}
+					replaceArtists = savedArtists
+				}
+			}
 			if track.MetadataSource != enrichment.Source && track.ExternalID != "" {
 				track.SetExternalID("")
 			}
@@ -1162,26 +1233,36 @@ func (h *MetadataHandler) Reidentify(w http.ResponseWriter, r *http.Request) {
 			if enrichment.TrackExternalID != "" {
 				track.SetExternalID(enrichment.TrackExternalID)
 			}
-			if enrichment.Title != "" {
-				track.Title = enrichment.Title
+			if savedArtists == nil {
+				savedArtists = track.Artists
 			}
-			if err := h.trackRepo.Update(r.Context(), track); err != nil {
+			if enrichment.AlbumExternalID != "" {
+				album, err := h.resolveReidentifiedAlbum(r.Context(), enrichment, savedArtists)
+				if err != nil {
+					logger.Error("[metadata] reidentify resolve album: %v", err)
+					writeCodedError(w, http.StatusInternalServerError, domain.ErrMetaUpdateAlbum)
+					return
+				}
+				replaceAlbums = []*domain.TrackAlbum{{AlbumID: album.ID, Album: album, TrackNumber: meta.TrackNumber, DiscNumber: meta.DiscNumber}}
+				for _, link := range track.Albums {
+					if link.AlbumID == album.ID {
+						replaceAlbums[0].TrackNumber, replaceAlbums[0].DiscNumber = link.TrackNumber, link.DiscNumber
+						break
+					}
+				}
+				track.Albums = replaceAlbums
+			}
+			var albumTitles []string
+			for _, link := range track.Albums {
+				if link.Album != nil {
+					albumTitles = append(albumTitles, link.Album.Title)
+				}
+			}
+			track.Title, track.TitleSource = scanner.SelectTrackTitle(meta, enrichment, savedArtists, albumTitles...)
+			if err := h.trackRepo.CommitReidentification(r.Context(), track, &previous, replaceArtists, replaceAlbums, cacheUserID); err != nil {
 				logger.Error("[metadata] reidentify (incremental) update error: %v", err)
 				writeCodedError(w, http.StatusInternalServerError, domain.ErrMetaUpdateTrack)
 				return
-			}
-
-			// Reset track_albums to the enriched album
-			if enrichment.AlbumExternalID != "" {
-				if album, err := h.albumRepo.FindBySourceAndID(r.Context(), enrichment.Source, enrichment.AlbumExternalID); err == nil {
-					if err := h.trackRepo.ReplaceTrackAlbums(r.Context(), track.ID, []*domain.TrackAlbum{{
-						AlbumID: album.ID, TrackNumber: 1, DiscNumber: 1,
-					}}); err != nil {
-						logger.Error("[metadata] reidentify (incremental) replace albums error: %v", err)
-						writeCodedError(w, http.StatusInternalServerError, domain.ErrMetaUpdateAlbum)
-						return
-					}
-				}
 			}
 
 			// Restore cover
@@ -1207,92 +1288,74 @@ func (h *MetadataHandler) Reidentify(w http.ResponseWriter, r *http.Request) {
 		track.ExternalID = ""
 		track.MetadataSource = ""
 		track.ExternalIDs = map[string]string{}
-		if meta.Title != "" {
-			track.Title = meta.Title
+		if previous.ExternalID != "" {
+			track.Version, track.VersionLabel = 0, ""
 		}
-		if err := h.trackRepo.Update(r.Context(), track); err != nil {
+		names := meta.Artists
+		if len(names) == 0 {
+			names = []string{domain.UnknownArtistName}
+		}
+		for _, name := range names {
+			a := h.findOrCreateArtist(r.Context(), name, "", "")
+			if a == nil {
+				writeCodedError(w, http.StatusInternalServerError, domain.ErrMetaUpdateArtists)
+				return
+			}
+			replaceArtists = append(replaceArtists, &domain.TrackArtist{ArtistID: a.ID, Artist: a, Role: "performer", SortOrder: len(replaceArtists)})
+		}
+		album, err := h.entities.FindOrCreateAlbum(r.Context(), "", "", meta.Album, replaceArtists[0].ArtistID, meta.Year, meta.Genre, "")
+		if err != nil {
+			logger.Error("[metadata] prepare local album: %v", err)
+			writeCodedError(w, http.StatusInternalServerError, domain.ErrMetaUpdateAlbum)
+			return
+		}
+		replaceAlbums = []*domain.TrackAlbum{{AlbumID: album.ID, Album: album, TrackNumber: meta.TrackNumber, DiscNumber: meta.DiscNumber}}
+		track.Title, track.TitleSource = scanner.SelectTrackTitle(meta, nil, replaceArtists, album.Title)
+		if err := h.trackRepo.CommitReidentification(r.Context(), track, &previous, replaceArtists, replaceAlbums, cacheUserID); err != nil {
 			logger.Error("[metadata] reidentify (no-match) update error: %v", err)
 			writeCodedError(w, http.StatusInternalServerError, domain.ErrMetaUpdateTrack)
 			return
 		}
-
-		if len(meta.Artists) > 0 {
-			var newArtists []*domain.TrackArtist
-			for i, name := range meta.Artists {
-				a := h.findOrCreateArtist(r.Context(), name, "", "")
-				if a == nil {
-					continue
-				}
-				newArtists = append(newArtists, &domain.TrackArtist{
-					ArtistID:  a.ID,
-					Role:      "performer",
-					SortOrder: i,
-					Artist:    a,
-				})
-			}
-			if len(newArtists) > 0 {
-				if err := h.trackRepo.ReplaceTrackArtists(r.Context(), track.ID, newArtists); err != nil {
-					logger.Error("[metadata] reidentify (no-match) set artists error: %v", err)
-					writeCodedError(w, http.StatusInternalServerError, domain.ErrMetaUpdateArtists)
-					return
-				}
-			}
-		} else {
-			// No artists from probe either — reset to Unknown Artist
-			unknown := h.findOrCreateArtist(r.Context(), "Unknown Artist", "", "")
-			if unknown != nil {
-				if err := h.trackRepo.ReplaceTrackArtists(r.Context(), track.ID, []*domain.TrackArtist{{
-					ArtistID:  unknown.ID,
-					Role:      "performer",
-					SortOrder: 0,
-					Artist:    unknown,
-				}}); err != nil {
-					logger.Error("[metadata] reidentify (no-match) set unknown artist error: %v", err)
-					writeCodedError(w, http.StatusInternalServerError, domain.ErrMetaUpdateArtists)
-					return
-				}
+		if previous.ExternalID != "" {
+			if err := h.reResolveVersions(r.Context(), track.LibraryID, previous.ExternalID, "", track.ID, previous.MetadataSource); err != nil {
+				logger.Error("[metadata] reidentify refresh old versions: %v", err)
 			}
 		}
-
-		// Reset track_albums to single "Unknown Album"
-		albumName := meta.Album
-		if albumName == "" {
-			albumName = "Unknown Album"
-		}
-		artistID := ""
-		if len(track.Artists) > 0 {
-			artistID = track.Artists[0].ArtistID
-		}
-		if artistID == "" {
-			if a := h.findOrCreateArtist(r.Context(), "Unknown Artist", "", ""); a != nil {
-				artistID = a.ID
-			}
-		}
-		var album *domain.Album
-		album, _ = h.albumRepo.FindByName(r.Context(), albumName)
-		if album == nil {
-			album = &domain.Album{ID: domain.NewID(), Title: albumName, ArtistID: artistID}
-			h.albumRepo.BatchCreate(r.Context(), []domain.Album{*album})
-		}
-		if album != nil {
-			if err := h.trackRepo.ReplaceTrackAlbums(r.Context(), track.ID, []*domain.TrackAlbum{{
-				AlbumID:     album.ID,
-				TrackNumber: 1,
-				DiscNumber:  1,
-			}}); err != nil {
-				logger.Error("[metadata] reidentify (no-match) replace albums error: %v", err)
-				writeCodedError(w, http.StatusInternalServerError, domain.ErrMetaUpdateAlbum)
-				return
-			}
-			if album.CoverImageID == nil && album.Title != "Unknown Album" && h.covers != nil {
-				if err := h.covers.BackfillAlbumCover(r.Context(), album, false); err != nil {
-					logger.Info("[metadata] reidentify backfill cover for %s: %v", album.ID, err)
-				}
+		if album.CoverImageID == nil && album.Title != domain.UnknownAlbumName && h.covers != nil {
+			if err := h.covers.BackfillAlbumCover(r.Context(), album, false); err != nil {
+				logger.Info("[metadata] reidentify backfill cover for %s: %v", album.ID, err)
 			}
 		}
 	}
 
 	writeJSON(w, http.StatusOK, map[string]string{"status": "updated"})
+}
+
+func hasKnownPerformer(artists []*domain.TrackArtist) bool {
+	for _, link := range artists {
+		if link.Role == "performer" && link.Artist != nil && link.Artist.Name != "" && link.Artist.Name != domain.UnknownArtistName {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *MetadataHandler) resolveReidentifiedAlbum(ctx context.Context, enrichment *metadata.EnrichmentResult, artists []*domain.TrackArtist) (*domain.Album, error) {
+	var artistID string
+	for _, link := range artists {
+		if link.Role == "performer" {
+			artistID = link.ArtistID
+			break
+		}
+	}
+	if artistID == "" {
+		artist, err := h.entities.FindOrCreateArtist(ctx, "", "", domain.UnknownArtistName, "")
+		if err != nil {
+			return nil, err
+		}
+		artistID = artist.ID
+	}
+	return h.entities.FindOrCreateAlbum(ctx, enrichment.Source, enrichment.AlbumExternalID, enrichment.Album, artistID, enrichment.Year, enrichment.Genre, enrichment.AlbumCountry)
 }
 
 func (h *MetadataHandler) SearchArtist(w http.ResponseWriter, r *http.Request) {
@@ -1524,6 +1587,9 @@ func (h *MetadataHandler) reResolveVersions(ctx context.Context, libraryID, oldE
 		}
 	}
 
+	if newExtID == "" {
+		return nil
+	}
 	ids := h.externalIDGroupIDs(ctx, newSource, newExtID, libraryID)
 	if len(ids) >= 2 {
 		if err := h.renumberGroup(ctx, newSource, ids, newExtID, libraryID); err != nil {

@@ -83,10 +83,10 @@ func findOrCreateAlbum(ctx context.Context, er *metadata.EntityResolver, albumRe
 	// backfill below, which then only serves pre-existing records).
 	effYear, effGenre := year, genre
 	if enrichment != nil {
-		if effYear == 0 && enrichment.Year != 0 {
+		if enrichment.Year != 0 && (effYear == 0 || enrichment.UserYear) {
 			effYear = enrichment.Year
 		}
-		if effGenre == "" && enrichment.Genre != "" {
+		if enrichment.Genre != "" && (effGenre == "" || enrichment.UserGenre) {
 			effGenre = enrichment.Genre
 		}
 	}
@@ -107,11 +107,11 @@ func findOrCreateAlbum(ctx context.Context, er *metadata.EntityResolver, albumRe
 			album.Title = enrichment.Album
 			updated = true
 		}
-		if album.Year == 0 && enrichment.Year != 0 {
+		if enrichment.Year != 0 && album.Year != enrichment.Year && (album.Year == 0 || enrichment.UserYear) {
 			album.Year = enrichment.Year
 			updated = true
 		}
-		if album.Genre == "" && enrichment.Genre != "" {
+		if enrichment.Genre != "" && album.Genre != enrichment.Genre && (album.Genre == "" || enrichment.UserGenre) {
 			album.Genre = enrichment.Genre
 			updated = true
 		}

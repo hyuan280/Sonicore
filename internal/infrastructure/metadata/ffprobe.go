@@ -1,15 +1,21 @@
 package metadata
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"unicode/utf8"
 
+	"github.com/sonicore/server/internal/core/domain"
+
 	"github.com/sonicore/server/internal/core/port"
 )
+
+var recordingMBID = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
 type ProbeResult struct {
 	Format  ProbeFormat   `json:"format"`
@@ -61,6 +67,13 @@ type AudioMeta struct {
 	AcoustID    string
 
 	TitleFromFilename bool
+}
+
+func (m *AudioMeta) TitleSource() domain.TitleSource {
+	if m.TitleFromFilename {
+		return domain.TitleSourceFilename
+	}
+	return domain.TitleSourceEmbedded
 }
 
 // QueryFromAudioMeta builds a metadata identification query from ffprobe
@@ -123,7 +136,11 @@ func IsAudioFile(path string) bool {
 }
 
 func Probe(path string) (*AudioMeta, error) {
-	cmd := exec.Command("ffprobe",
+	return ProbeContext(context.Background(), path)
+}
+
+func ProbeContext(ctx context.Context, path string) (*AudioMeta, error) {
+	cmd := exec.CommandContext(ctx, "ffprobe",
 		"-v", "quiet",
 		"-print_format", "json",
 		"-show_format",
@@ -133,6 +150,9 @@ func Probe(path string) (*AudioMeta, error) {
 
 	output, err := cmd.Output()
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, fmt.Errorf("ffprobe failed on %s: %w", path, err)
 	}
 
@@ -187,9 +207,12 @@ func buildAudioMeta(path string, result *ProbeResult) *AudioMeta {
 		meta.Lyricist = tags["lyricist"]
 		meta.Lyrics = lyricsTag(tags)
 		meta.Arranger = tags["arranger"]
-		meta.MBID = tags["musicbrainz_trackid"]
+		meta.MBID = strings.TrimSpace(tags["musicbrainz_trackid"])
 		if meta.MBID == "" {
-			meta.MBID = tags["musicbrainz track id"]
+			meta.MBID = strings.TrimSpace(tags["musicbrainz track id"])
+		}
+		if !recordingMBID.MatchString(meta.MBID) {
+			meta.MBID = ""
 		}
 
 		parseInt(tags["track"], &meta.TrackNumber)

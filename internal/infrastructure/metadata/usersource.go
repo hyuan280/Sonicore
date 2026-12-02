@@ -73,13 +73,19 @@ func (s *userSource) Identify(ctx context.Context, q port.MetadataQuery) (*port.
 		src = utils.DefaultSource
 	}
 	c := &port.MetadataCandidate{
-		Source:     src,
-		ExternalID: um.ExternalID,
-		Title:      um.Title,
-		Album:      um.Album,
-		Year:       um.Year,
-		Genre:      um.Genre,
-		Score:      1.0,
+		UserTrackID:   um.ExternalID != "",
+		UserArtists:   um.Artist != "",
+		UserAlbum:     um.Album != "",
+		UserYear:      um.Year != 0,
+		UserGenre:     um.Genre != "",
+		Source:        src,
+		ExternalID:    um.ExternalID,
+		Title:         um.Title,
+		TitleFromUser: um.Title != "",
+		Album:         um.Album,
+		Year:          um.Year,
+		Genre:         um.Genre,
+		Score:         1.0,
 	}
 	if um.Artist != "" {
 		// The cache stores an artist list encoded by utils.JoinArtistNames

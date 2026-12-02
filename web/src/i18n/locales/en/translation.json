@@ -523,7 +523,7 @@
       "UPDATE_ROLE_FAILED": "Failed to update role",
       "LIST_MEMBERS_FAILED": "Failed to list members",
       "DELETE_LIBRARY_FAILED": "Failed to delete library",
-      "LIBRARY_SCAN_BUSY": "Library scan is still stopping; retry in a moment"
+      "LIBRARY_SCAN_BUSY": "Library is busy. Wait for the current operation to finish and try again."
     },
     "user": {
       "USER_NOT_FOUND": "User not found",

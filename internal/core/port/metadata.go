@@ -144,9 +144,15 @@ func FieldsPresent(c *MetadataCandidate) MetadataFields {
 
 // MetadataCandidate is a single identification hit from a metadata source.
 type MetadataCandidate struct {
+	UserTrackID     bool // external ID explicitly supplied by the user cache
+	UserArtists     bool // artist credits explicitly supplied by the user cache
+	UserAlbum       bool // album title explicitly supplied by the user cache
+	UserYear        bool
+	UserGenre       bool
 	Source          string // matches MetadataSource.Name(), e.g. "musicbrainz"
 	ExternalID      string // track-level external identifier (MBID, platform id)
 	Title           string
+	TitleFromUser   bool // independent of the external ID's source
 	Artists         []ArtistInfo
 	Album           string
 	AlbumExternalID string

@@ -523,7 +523,7 @@
       "UPDATE_ROLE_FAILED": "更新角色失败",
       "LIST_MEMBERS_FAILED": "获取成员列表失败",
       "DELETE_LIBRARY_FAILED": "删除音乐库失败",
-      "LIBRARY_SCAN_BUSY": "扫描仍在停止中，请稍后重试"
+      "LIBRARY_SCAN_BUSY": "音乐库正忙，请等待当前操作完成后重试"
     },
     "user": {
       "USER_NOT_FOUND": "用户不存在",

@@ -8,6 +8,8 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/sonicore/server/internal/core/domain"
+
 	"github.com/sonicore/server/internal/infrastructure/logger"
 )
 
@@ -27,6 +29,12 @@ type ArtistResult struct {
 }
 
 type EnrichmentResult struct {
+	UserTrackID      bool
+	UserArtists      bool
+	UserAlbum        bool
+	UserYear         bool
+	UserGenre        bool
+	TitleFromUser    bool
 	Source           string // metadata source that produced this result ("musicbrainz"/"netease")
 	ArtistExternalID string
 	AlbumExternalID  string
@@ -41,6 +49,13 @@ type EnrichmentResult struct {
 	Title            string // MB-corrected title (if ffprobe was wrong)
 	Artist           string // MB-corrected artist (first performer)
 	Album            string // MB-corrected album
+}
+
+func (r *EnrichmentResult) TitleSource() domain.TitleSource {
+	if r.TitleFromUser {
+		return domain.TitleSourceUser
+	}
+	return domain.TitleSourceNetwork
 }
 
 type Resolver struct {
@@ -75,7 +90,10 @@ func (r *Resolver) Enrich(ctx context.Context, meta *AudioMeta) (*EnrichmentResu
 		return nil, nil
 	}
 
-	recordings := r.searchRecordings(ctx, title, artists, album)
+	recordings, err := r.mb.SearchRecordings(ctx, title, artists, album)
+	if err != nil {
+		return nil, err
+	}
 	if len(recordings) == 0 {
 		return nil, nil
 	}
@@ -488,14 +506,6 @@ func (r *Resolver) bestArtistMatch(queryTitle string, artists []string, recordin
 		}
 	}
 	return best
-}
-
-func (r *Resolver) searchRecordings(ctx context.Context, title string, artists []string, album string) []MBRecording {
-	recs, err := r.mb.SearchRecordings(ctx, title, artists, album)
-	if err != nil {
-		return nil
-	}
-	return recs
 }
 
 // IdentifyTrack does a full MB lookup by recording MBID for manual identification.

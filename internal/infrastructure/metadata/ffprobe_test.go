@@ -126,7 +126,7 @@ func sampleProbeResult() *ProbeResult {
 				"track":               "3/10",
 				"disc":                "1/1",
 				"date":                "1999-05-10",
-				"musicbrainz_trackid": "mbid-1",
+				"musicbrainz_trackid": "b3e2b6ab-bfa1-475f-a6bd-a73d399cc111",
 			},
 		},
 		Streams: []ProbeStream{
@@ -183,7 +183,7 @@ func TestBuildAudioMetaFullMapping(t *testing.T) {
 	assert.Equal(t, 3, meta.TrackNumber)
 	assert.Equal(t, 1, meta.DiscNumber)
 	assert.Equal(t, 1999, meta.Year)
-	assert.Equal(t, "mbid-1", meta.MBID)
+	assert.Equal(t, "b3e2b6ab-bfa1-475f-a6bd-a73d399cc111", meta.MBID)
 	assert.False(t, meta.TitleFromFilename)
 }
 
@@ -199,10 +199,10 @@ func TestBuildAudioMetaAlbumArtistFallback(t *testing.T) {
 func TestBuildAudioMetaMbidFallback(t *testing.T) {
 	result := sampleProbeResult()
 	delete(result.Format.Tags, "musicbrainz_trackid")
-	result.Format.Tags["musicbrainz track id"] = "mbid-spaced"
+	result.Format.Tags["musicbrainz track id"] = " b3e2b6ab-bfa1-475f-a6bd-a73d399cc111 "
 
 	meta := buildAudioMeta("/x.flac", result)
-	assert.Equal(t, "mbid-spaced", meta.MBID)
+	assert.Equal(t, "b3e2b6ab-bfa1-475f-a6bd-a73d399cc111", meta.MBID)
 }
 
 func TestBuildAudioMetaYearFallback(t *testing.T) {
@@ -245,6 +245,14 @@ func TestBuildAudioMetaEmptyResult(t *testing.T) {
 	assert.Equal(t, "x", meta.Title)
 	assert.True(t, meta.TitleFromFilename)
 	assert.Equal(t, "", meta.FileFormat)
+}
+
+func TestInvalidRecordingIDIsNotUsedForIdentification(t *testing.T) {
+	meta := buildAudioMeta("Song.flac", &ProbeResult{Format: ProbeFormat{Tags: map[string]string{
+		"musicbrainz_trackid": "%invalid",
+	}}})
+	assert.Empty(t, meta.MBID)
+	assert.Empty(t, QueryFromAudioMeta(meta).ExternalID)
 }
 
 func TestProbeFailsWithoutFFprobe(t *testing.T) {

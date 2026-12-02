@@ -251,6 +251,8 @@ export default function TrackCoverModal({ track, onClose, onSaved }: TrackCoverM
           return;
         } else if (status === 400 || status === 413) message = "cover.invalidImage";
         else if (code === ERROR_CODES.META_TRACK_NOT_FOUND) message = "cover.trackMissing";
+        else if (code === ERROR_CODES.LIBRARY_SCAN_BUSY)
+          message = "errors.library.LIBRARY_SCAN_BUSY";
         setNotice({ text: message, error: true });
         return;
       }

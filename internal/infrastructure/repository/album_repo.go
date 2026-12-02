@@ -216,6 +216,13 @@ func (r *AlbumRepo) FindAccessible(ctx context.Context, userID string) ([]domain
 	return albums, rows.Err()
 }
 
+func (r *AlbumRepo) ApplyUserYearGenre(ctx context.Context, id string, year int, genre string, setYear, setGenre bool) error {
+	_, err := r.db.ExecContext(ctx, `UPDATE albums SET year=CASE WHEN $2 THEN $3 ELSE year END,
+		genre=CASE WHEN $4 THEN $5 ELSE genre END, updated_at=NOW()
+		WHERE id=$1 AND (($2 AND year IS DISTINCT FROM $3) OR ($4 AND genre IS DISTINCT FROM $5))`, id, setYear, year, setGenre, genre)
+	return err
+}
+
 func (r *AlbumRepo) Update(ctx context.Context, album *domain.Album) error {
 	ext, err := marshalExternalIDs(album.ExternalIDs)
 	if err != nil {

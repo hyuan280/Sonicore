@@ -25,6 +25,34 @@ func newMetadataHandler(t *testing.T) (*MetadataHandler, sqlmock.Sqlmock) {
 	return NewMetadataHandler(db, metadata.MBConfig{RateLimit: 10000, Enabled: true}, nil, nil, false, nil), mock
 }
 
+type busyMetadataLibrary struct{}
+
+func (busyMetadataLibrary) TryBeginLibraryEdit(string) (func(), bool) { return nil, false }
+
+func TestMetadataWritesRejectedBeforeSideEffects(t *testing.T) {
+	h, mock := newMetadataHandler(t)
+	h.LibraryEdits = busyMetadataLibrary{}
+	for path, handler := range map[string]http.HandlerFunc{
+		"save": h.Save, "identify": h.Identify, "reidentify": h.Reidentify,
+	} {
+		t.Run(path, func(t *testing.T) {
+			if path == "identify" {
+				mock.ExpectQuery(regexp.QuoteMeta(`SELECT library_id FROM tracks WHERE id=$1`)).
+					WithArgs("t-001").WillReturnRows(sqlmock.NewRows([]string{"library_id"}).AddRow("lib-001"))
+			} else {
+				mock.ExpectQuery(regexp.QuoteMeta(`SELECT t.library_id, l.owner_id FROM tracks t JOIN libraries l ON l.id=t.library_id WHERE t.id=$1`)).
+					WithArgs("t-001").WillReturnRows(sqlmock.NewRows([]string{"library_id", "owner_id"}).AddRow("lib-001", "u-owner"))
+			}
+			req := httptest.NewRequest(http.MethodPost, "/api/metadata/"+path, strings.NewReader(`{"track_id":"t-001","file_hash":"hash","external_id":"mbid-1"}`))
+			res := httptest.NewRecorder()
+			handler(res, req.WithContext(contextWithUserID(req.Context(), "u-001")))
+			assert.Equal(t, http.StatusConflict, res.Code)
+			assert.Contains(t, res.Body.String(), `"code":215`)
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
+
 // expectMBSettings mocks the settings reads done by mbConfig() and
 // newRegistry() (enabled switch, API URL, rate limit, NetEase switch).
 func expectMBSettings(mock sqlmock.Sqlmock) {
@@ -46,9 +74,9 @@ func metadataTrackRows() *sqlmock.Rows {
 	return sqlmock.NewRows([]string{"id", "library_id", "title", "cover_image_id",
 		"duration", "bit_rate", "sample_rate", "channels",
 		"file_path", "file_size", "file_format", "audio_codec", "external_id", "metadata_source", "external_ids", "acoust_id", "hash",
-		"lyrics_mask", "lyrics_offset", "heat", "play_count", "last_played_at", "metadata", "version", "version_label", "created_at", "updated_at"}).
+		"lyrics_mask", "lyrics_offset", "heat", "play_count", "last_played_at", "metadata", "version", "version_label", "created_at", "updated_at", "title_source"}).
 		AddRow("t-001", "lib-001", "Song", nil, 200, 320, 44100, 2, "/m/song.flac", 1000, "flac", "flac", "", "musicbrainz", "{}", "", "h",
-			0, 0, 0, 0, nil, nil, 1, "", time.Now(), time.Now())
+			0, 0, 0, 0, nil, nil, 1, "", time.Now(), time.Now(), "")
 }
 
 // newMBTestServer starts a fake MusicBrainz API server for metadata handlers.
@@ -132,12 +160,7 @@ func TestMetadataIdentifySuccess(t *testing.T) {
 
 	// trackRepo.Update (transaction) — also replaces track_albums
 	mock.ExpectBegin()
-	mock.ExpectExec(regexp.QuoteMeta(`UPDATE tracks SET title=$1,
-		 duration=$2, bit_rate=$3, sample_rate=$4, channels=$5,
-		 file_path=$6, file_size=$7, file_format=$8, audio_codec=$9, external_id=$10, metadata_source=$11, external_ids=$12, acoust_id=$13,
-		 hash=$14, lyrics_mask=($15::smallint & ~$23::smallint) | (lyrics_mask & $23::smallint), heat=$16, play_count=$17,
-		 last_played_at=$18, metadata=$19, version=$20, version_label=$21, updated_at=NOW()
-		 WHERE id=$22`)).
+	mock.ExpectExec(regexp.QuoteMeta(`title=$20, title_source=$21 WHERE id=$18`)).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectQuery(regexp.QuoteMeta(`SELECT album_id FROM track_albums WHERE track_id = $1`)).
 		WithArgs("t-001").

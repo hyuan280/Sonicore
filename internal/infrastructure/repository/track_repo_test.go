@@ -16,6 +16,57 @@ import (
 	"github.com/sonicore/server/internal/core/domain"
 )
 
+func TestUpdateFromScanChecksPreviousTitle(t *testing.T) {
+	for _, count := range []int64{0, 1} {
+		db, mock := newMockDB(t)
+		mock.ExpectBegin()
+		mock.ExpectExec(regexp.QuoteMeta(`title=$20, title_source=$21 WHERE id=$18 AND title=$22 AND title_source=$23 AND hash=$24`)).
+			WillReturnResult(sqlmock.NewResult(0, count))
+		previous := &domain.Track{ID: "t-001", Hash: "hash-1", Title: "Artist - Song", TitleSource: domain.TitleSourceEmbedded}
+		track := *previous
+		track.Title = "Song"
+		if count == 0 {
+			mock.ExpectRollback()
+			require.Error(t, NewTrackRepo(db).UpdateFromScan(t.Context(), &track, previous))
+		} else {
+			mock.ExpectCommit()
+			require.NoError(t, NewTrackRepo(db).UpdateFromScan(t.Context(), &track, previous))
+		}
+		require.NoError(t, mock.ExpectationsWereMet())
+	}
+}
+
+func TestUpdateFromScanLeavesUnchangedTitleOutOfSQL(t *testing.T) {
+	db, mock := newMockDB(t)
+	previous := &domain.Track{ID: "t-001", Title: "Original", TitleSource: domain.TitleSourceEmbedded}
+	track := *previous
+	track.Duration = 180
+	mock.ExpectBegin()
+	mock.ExpectExec(regexp.QuoteMeta(`version_label=$17, updated_at=NOW() WHERE id=$18`)).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+	require.NoError(t, NewTrackRepo(db).UpdateFromScan(t.Context(), &track, previous))
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestCommitReidentificationRollsBackOnCacheError(t *testing.T) {
+	db, mock := newMockDB(t)
+	previous := &domain.Track{ID: "t-001", Hash: "hash-1", Title: "Confirmed", TitleSource: domain.TitleSourceUser}
+	track := *previous
+	track.Title, track.TitleSource = "Local", domain.TitleSourceEmbedded
+	mock.ExpectBegin()
+	mock.ExpectExec(regexp.QuoteMeta(`title=$20, title_source=$21 WHERE id=$18 AND title=$22 AND title_source=$23 AND hash=$24`)).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(regexp.QuoteMeta(`DELETE FROM track_artists WHERE track_id = $1`)).WithArgs(track.ID).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectPrepare(regexp.QuoteMeta(`INSERT INTO track_artists`))
+	mock.ExpectExec(regexp.QuoteMeta(`DELETE FROM user_metadata WHERE user_id=$1 AND file_hash=$2`)).
+		WithArgs("owner", track.Hash).WillReturnError(sqlmock.ErrCancelled)
+	mock.ExpectRollback()
+	require.ErrorIs(t, NewTrackRepo(db).CommitReidentification(t.Context(), &track, previous, []*domain.TrackArtist{}, nil, "owner"), sqlmock.ErrCancelled)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
 func testTrack() *domain.Track {
 	now := time.Date(2024, 10, 1, 20, 0, 0, 0, time.UTC)
 	return &domain.Track{
@@ -48,7 +99,7 @@ func trackColumns() []string {
 	return []string{"id", "library_id", "title", "cover_image_id",
 		"duration", "bit_rate", "sample_rate", "channels",
 		"file_path", "file_size", "file_format", "audio_codec", "external_id", "metadata_source", "external_ids", "acoust_id", "hash",
-		"lyrics_mask", "lyrics_offset", "heat", "play_count", "last_played_at", "metadata", "version", "version_label", "created_at", "updated_at"}
+		"lyrics_mask", "lyrics_offset", "heat", "play_count", "last_played_at", "metadata", "version", "version_label", "created_at", "updated_at", "title_source"}
 }
 
 func trackValues(t *domain.Track) []driver.Value {
@@ -61,7 +112,7 @@ func trackValues(t *domain.Track) []driver.Value {
 		t.ID, t.LibraryID, t.Title, t.CoverImageID,
 		t.Duration, t.BitRate, t.SampleRate, t.Channels,
 		t.FilePath, t.FileSize, t.FileFormat, t.AudioCodec, t.ExternalID, "musicbrainz", extIDs, t.AcoustID, t.Hash,
-		t.LyricsMask, t.LyricsOffset, t.Heat, t.PlayCount, t.LastPlayedAt, t.Metadata, t.Version, t.VersionLabel, t.CreatedAt, t.UpdatedAt,
+		t.LyricsMask, t.LyricsOffset, t.Heat, t.PlayCount, t.LastPlayedAt, t.Metadata, t.Version, t.VersionLabel, t.CreatedAt, t.UpdatedAt, string(t.TitleSource),
 	}
 	return vals
 }
@@ -398,7 +449,7 @@ func TestTrackRepoBatchCreate(t *testing.T) {
 			track.ID, track.LibraryID, track.Title, track.CoverImageID,
 			track.Duration, track.BitRate, track.SampleRate, track.Channels,
 			track.FilePath, track.FileSize, track.FileFormat, track.AudioCodec, track.ExternalID, "musicbrainz", []byte("{}"), track.AcoustID, track.Hash,
-			track.LyricsMask, track.LyricsOffset, track.Heat, track.PlayCount, track.Metadata, track.Version, track.VersionLabel, track.CreatedAt, track.UpdatedAt).
+			track.LyricsMask, track.LyricsOffset, track.Heat, track.PlayCount, track.Metadata, track.Version, track.VersionLabel, track.CreatedAt, track.UpdatedAt, track.TitleSource).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectExec(regexp.QuoteMeta(`INSERT INTO track_artists`)).
 		WithArgs("t-001", "a-1", "main", 0).

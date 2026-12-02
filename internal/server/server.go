@@ -612,6 +612,7 @@ func registerRoutes(r *mux.Router, db *sql.DB, jwtService *auth.JWTService, toke
 		AppName:   cfg.Metadata.MusicBrainzAppName,
 		AppVer:    cfg.Metadata.MusicBrainzAppVersion,
 	}, mbClient, neteaseProvider, cfg.Metadata.NeteaseEnabled, covers)
+	metadataHandler.LibraryEdits = scannerService
 	protected.HandleFunc("/metadata/identify", middleware.RequireTrackMetadataPermission(metadataHandler.Identify)).Methods("POST")
 	protected.HandleFunc("/metadata/reidentify", middleware.RequireTrackMetadataPermission(metadataHandler.Reidentify)).Methods("POST")
 	protected.HandleFunc("/metadata/search/track", metadataHandler.SearchTrack).Methods("POST")
@@ -638,6 +639,7 @@ func registerRoutes(r *mux.Router, db *sql.DB, jwtService *auth.JWTService, toke
 
 	lyricsStore := lyrics.NewStore(cfg.Data.LyricsDir)
 	lyricsHandler := rest.NewLyricsHandler(db, lyricsStore)
+	lyricsHandler.LibraryEdits = scannerService
 	protected.HandleFunc("/data/tracks/lyrics", lyricsHandler.GetLyrics).Methods("GET")
 	protected.HandleFunc("/data/tracks/lyrics", lyricsHandler.UpdateLyrics).Methods("POST")
 	protected.HandleFunc("/data/tracks/lyrics/slots", lyricsHandler.GetSlots).Methods("GET")
@@ -648,6 +650,7 @@ func registerRoutes(r *mux.Router, db *sql.DB, jwtService *auth.JWTService, toke
 	api.HandleFunc("/s/{session}/{id}/transcode-status", streamHandler.ServeTranscodeStatus).Methods("GET")
 
 	coverHandler := rest.NewCoverHandler(db, cfg.Data.ImagesDir, cfg.Data.CacheDir, sessionStore, covers)
+	coverHandler.LibraryEdits = scannerService
 	api.HandleFunc("/c/{session}/{imageId}", coverHandler.Serve).Methods("GET")
 	protected.HandleFunc("/data/tracks/{trackId}/cover", coverHandler.EditState).Methods("GET")
 	protected.HandleFunc("/data/tracks/{trackId}/cover", coverHandler.SaveCover).Methods("PUT")

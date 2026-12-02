@@ -29,16 +29,15 @@ func matchArtistEnrichment(name string, enrichment *metadata.EnrichmentResult) *
 	return nil
 }
 
-// ApplyEnrichment applies enrichment results to an existing track. When
-// overwrite is true, all fields are replaced; when false, only empty/unknown
-// fields are filled.
-func ApplyEnrichment(ctx context.Context, track *domain.Track, meta *metadata.AudioMeta, enrichment *metadata.EnrichmentResult, overwrite bool, trackRepo *repository.TrackRepo, artistRepo *repository.ArtistRepo, albumRepo *repository.AlbumRepo, er *metadata.EntityResolver) (changed bool) {
+// ApplyEnrichment applies non-title enrichment and returns the current artist
+// snapshot if this call changed artist records or associations.
+func ApplyEnrichment(ctx context.Context, track *domain.Track, meta *metadata.AudioMeta, enrichment *metadata.EnrichmentResult, overwrite bool, trackRepo *repository.TrackRepo, artistRepo *repository.ArtistRepo, albumRepo *repository.AlbumRepo, er *metadata.EntityResolver) (changed bool, savedArtists []*domain.TrackArtist) {
 	// A file MBID only makes sense as the primary id under the musicbrainz
 	// namespace. When the track is already keyed by another source (and this
 	// scan did not re-identify it), adopting the MBID would mix namespaces
 	// into (netease, MBID); the scanner records such MBIDs as a musicbrainz
 	// alias instead.
-	if meta.MBID != "" && (track.ExternalID == "" || overwrite) &&
+	if meta.MBID != "" && (enrichment == nil || !enrichment.UserTrackID) && (track.ExternalID == "" || overwrite) &&
 		(track.MetadataSource == "" || track.MetadataSource == "musicbrainz") {
 		track.SetExternalID(meta.MBID)
 		changed = true
@@ -52,7 +51,7 @@ func ApplyEnrichment(ctx context.Context, track *domain.Track, meta *metadata.Au
 		// group once MB matches them. In missing mode only empty or the
 		// legacy default source is written.
 		if enrichment.Source != "" && track.MetadataSource != enrichment.Source {
-			if overwrite || track.MetadataSource == "" || track.MetadataSource == "musicbrainz" {
+			if overwrite || enrichment.UserTrackID || track.MetadataSource == "" || track.MetadataSource == "musicbrainz" {
 				// Source switch: the current external id belongs to the old
 				// namespace. Record it as an alias under the OLD source BEFORE
 				// switching, so it survives the new primary id replacing the
@@ -91,11 +90,7 @@ func ApplyEnrichment(ctx context.Context, track *domain.Track, meta *metadata.Au
 				changed = true
 			}
 		}
-		if enrichment.Title != "" && (track.Title == "" || meta.TitleFromFilename || overwrite) {
-			track.Title = enrichment.Title
-			changed = true
-		}
-		if enrichment.TrackExternalID != "" && (track.ExternalID == "" || overwrite) {
+		if enrichment.TrackExternalID != "" && (track.ExternalID == "" || overwrite || enrichment.UserTrackID) {
 			track.SetExternalID(enrichment.TrackExternalID)
 			changed = true
 		}
@@ -117,7 +112,7 @@ func ApplyEnrichment(ctx context.Context, track *domain.Track, meta *metadata.Au
 						lookupFailed = true
 						continue
 					}
-					if artist.Name != "" && artist.Name != "Unknown Artist" {
+					if ta.Role == "performer" && artist.Name != "" && artist.Name != "Unknown Artist" {
 						allUnknown = false
 					}
 					match := matchArtistEnrichment(artist.Name, enrichment)
@@ -161,13 +156,15 @@ func ApplyEnrichment(ctx context.Context, track *domain.Track, meta *metadata.Au
 						if err := artistRepo.Update(ctx, artist); err != nil {
 							logger.Error("[scan] artist enrichment update error for %s: %v", artist.ID, err)
 						} else {
+							ta.Artist = artist
+							savedArtists = trackArtists
 							changed = true
 						}
 					}
 				}
-				if allUnknown && !lookupFailed {
+				if (allUnknown || enrichment.UserArtists) && !lookupFailed {
 					var newArtists []*domain.TrackArtist
-					for i, ar := range enrichment.Artists {
+					for _, ar := range enrichment.Artists {
 						if ar.Name == "" {
 							continue
 						}
@@ -185,14 +182,24 @@ func ApplyEnrichment(ctx context.Context, track *domain.Track, meta *metadata.Au
 						newArtists = append(newArtists, &domain.TrackArtist{
 							ArtistID:  artist.ID,
 							Role:      "performer",
-							SortOrder: i,
+							SortOrder: len(newArtists),
 							Artist:    artist,
 						})
 					}
 					if len(newArtists) > 0 {
-						if err := trackRepo.ReplaceTrackArtists(ctx, track.ID, newArtists); err != nil {
+						for _, ta := range trackArtists {
+							if ta.Role != "performer" {
+								other := *ta
+								other.SortOrder = len(newArtists)
+								newArtists = append(newArtists, &other)
+							}
+						}
+						if sameArtistLinks(trackArtists, newArtists) {
+							savedArtists = newArtists
+						} else if err := trackRepo.ReplaceTrackArtists(ctx, track.ID, newArtists); err != nil {
 							logger.Error("[scan] replace track artists error for %s: %v", track.ID, err)
 						} else {
+							savedArtists = newArtists
 							changed = true
 						}
 					}
@@ -257,4 +264,16 @@ func ApplyEnrichment(ctx context.Context, track *domain.Track, meta *metadata.Au
 		}
 	}
 	return
+}
+
+func sameArtistLinks(previous, next []*domain.TrackArtist) bool {
+	if len(previous) != len(next) {
+		return false
+	}
+	for i, link := range previous {
+		if link.ArtistID != next[i].ArtistID || link.Role != next[i].Role || link.SortOrder != next[i].SortOrder {
+			return false
+		}
+	}
+	return true
 }
