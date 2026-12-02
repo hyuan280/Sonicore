@@ -6,12 +6,39 @@ import (
 	"encoding/json"
 	"fmt"
 
+	"github.com/lib/pq"
+
 	"github.com/sonicore/server/internal/core/domain"
 	"github.com/sonicore/server/pkg/utils"
 )
 
 type AlbumRepo struct {
 	db *sql.DB
+	tx *sql.Tx
+}
+
+func (r *AlbumRepo) WithTx(tx *sql.Tx) *AlbumRepo { return &AlbumRepo{db: r.db, tx: tx} }
+
+// LockAlbumsForUpdate locks shared album rows in a consistent order.
+func LockAlbumsForUpdate(ctx context.Context, tx *sql.Tx, ids []string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT id FROM albums WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE`, pq.Array(ids))
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+	}
+	return rows.Err()
+}
+
+func (r *AlbumRepo) queries() entityQueries {
+	if r.tx != nil {
+		return r.tx
+	}
+	return r.db
 }
 
 func NewAlbumRepo(db *sql.DB) *AlbumRepo {
@@ -51,12 +78,21 @@ func scanAlbum(scanner interface {
 }
 
 func (r *AlbumRepo) BatchCreate(ctx context.Context, albums []domain.Album) error {
+	if r.tx != nil {
+		return insertAlbums(ctx, r.tx, albums)
+	}
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	if err := insertAlbums(ctx, tx, albums); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
 
+func insertAlbums(ctx context.Context, tx *sql.Tx, albums []domain.Album) error {
 	stmt, err := tx.PrepareContext(ctx,
 		`INSERT INTO albums (id, title, artist_id, external_id, metadata_source, external_ids, title_normalized, country, year, genre, cover_image_id, song_count, duration, created_at, updated_at)
 		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
@@ -81,11 +117,11 @@ func (r *AlbumRepo) BatchCreate(ctx context.Context, albums []domain.Album) erro
 		}
 	}
 
-	return tx.Commit()
+	return nil
 }
 
 func (r *AlbumRepo) FindByID(ctx context.Context, id string) (*domain.Album, error) {
-	row := r.db.QueryRowContext(ctx,
+	row := r.queries().QueryRowContext(ctx,
 		`SELECT `+albumCols+`
 		 FROM albums WHERE id = $1`, id)
 	return scanAlbum(row)
@@ -157,7 +193,7 @@ func (r *AlbumRepo) FindByTitleAndArtist(ctx context.Context, title, artistID st
 // the owning artist. ORDER BY makes the pick deterministic when duplicates
 // exist (no unique constraint on (artist_id, title_normalized)).
 func (r *AlbumRepo) FindByTitleNormalizedAndArtist(ctx context.Context, title, artistID string) (*domain.Album, error) {
-	row := r.db.QueryRowContext(ctx,
+	row := r.queries().QueryRowContext(ctx,
 		`SELECT `+albumCols+` FROM albums WHERE title_normalized = $1 AND artist_id = $2
 		 ORDER BY created_at, id LIMIT 1`,
 		utils.NormalizeName(title), artistID)
@@ -173,7 +209,7 @@ func (r *AlbumRepo) FindByMBID(ctx context.Context, externalID string) (*domain.
 // FindBySourceAndID looks up an album by its primary external ID within a
 // source (metadata_source + external_id).
 func (r *AlbumRepo) FindBySourceAndID(ctx context.Context, source, id string) (*domain.Album, error) {
-	row := r.db.QueryRowContext(ctx,
+	row := r.queries().QueryRowContext(ctx,
 		`SELECT `+albumCols+` FROM albums WHERE metadata_source = $1 AND external_id = $2`,
 		sourceOrDefault(source), id)
 	return scanAlbum(row)
@@ -186,7 +222,7 @@ func (r *AlbumRepo) FindByExternalID(ctx context.Context, source, id string) (*d
 	if err != nil {
 		return nil, err
 	}
-	row := r.db.QueryRowContext(ctx,
+	row := r.queries().QueryRowContext(ctx,
 		`SELECT `+albumCols+` FROM albums WHERE external_ids @> $1::jsonb`, ext)
 	return scanAlbum(row)
 }
@@ -228,7 +264,7 @@ func (r *AlbumRepo) Update(ctx context.Context, album *domain.Album) error {
 	if err != nil {
 		return err
 	}
-	_, err = r.db.ExecContext(ctx,
+	_, err = r.queries().ExecContext(ctx,
 		`UPDATE albums SET title=$1, artist_id=$2, external_id=$3, metadata_source=$4, external_ids=$5,
 		 title_normalized=$6, country=$7, year=$8, genre=$9,
 		 cover_image_id=$10, song_count=$11, duration=$12, updated_at=NOW()

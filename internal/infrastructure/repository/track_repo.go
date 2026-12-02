@@ -163,7 +163,7 @@ func (r *TrackRepo) LoadTrackAlbums(ctx context.Context, trackID string) ([]*dom
 		 FROM track_albums ta
 		 JOIN albums al ON al.id = ta.album_id
 		 WHERE ta.track_id = $1
-		 ORDER BY ta.disc_number, ta.track_number`, trackID)
+		 ORDER BY ta.sort_order NULLS LAST, ta.disc_number, ta.track_number, ta.album_id`, trackID)
 	if err != nil {
 		return nil, err
 	}
@@ -190,7 +190,7 @@ func (r *TrackRepo) LoadTrackAlbumsBulk(ctx context.Context, trackIDs []string) 
 		 FROM track_albums ta
 		 JOIN albums al ON al.id = ta.album_id
 		 WHERE ta.track_id = ANY($1)
-		 ORDER BY ta.track_id, ta.disc_number, ta.track_number`, pq.Array(trackIDs))
+		 ORDER BY ta.track_id, ta.sort_order NULLS LAST, ta.disc_number, ta.track_number, ta.album_id`, pq.Array(trackIDs))
 	if err != nil {
 		return nil, err
 	}
@@ -495,25 +495,89 @@ func (r *TrackRepo) UpdateWithoutTitle(ctx context.Context, track *domain.Track)
 	return r.update(ctx, track, false, nil)
 }
 
-func (r *TrackRepo) UpdateWithUserCorrection(ctx context.Context, track *domain.Track, correction *UserMetadata, writeTitle bool) error {
-	tx, err := r.db.BeginTx(ctx, nil)
+// SaveUserCorrection writes a prepared edit in the caller's transaction.
+// Nil associations leave the existing links intact.
+func (r *TrackRepo) SaveUserCorrection(ctx context.Context, tx *sql.Tx, track, previous *domain.Track, correction *UserMetadata, writeTitle bool, artists []*domain.TrackArtist, albums []*domain.TrackAlbum) error {
+	identityChanged := track.ExternalID != previous.ExternalID || sourceOrDefault(track.MetadataSource) != sourceOrDefault(previous.MetadataSource)
+	if identityChanged {
+		track.Version = 0
+	}
+	if err := updateTrack(ctx, tx, track, writeTitle, previous); err != nil {
+		return err
+	}
+	if identityChanged {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM track_version_groups WHERE track_id = $1`, track.ID); err != nil {
+			return err
+		}
+		if err := invalidateAutomaticCover(ctx, tx, track.ID); err != nil {
+			return err
+		}
+	}
+	if artists != nil {
+		if err := replaceTrackArtists(ctx, tx, track.ID, artists); err != nil {
+			return err
+		}
+	}
+	if albums != nil {
+		if err := replaceTrackAlbumsOrdered(ctx, tx, track.ID, albums, true); err != nil {
+			return err
+		}
+	}
+	return upsertUserCorrection(ctx, tx, correction)
+}
+
+// The cover foreign keys clear the pointers on deletion. Retire album
+// covers that borrow this original: a new automatic cover can reuse its path.
+// Queue files in the same transaction for reference-aware cleanup.
+func invalidateAutomaticCover(ctx context.Context, tx *sql.Tx, trackID string) error {
+	_, err := tx.ExecContext(ctx, `WITH automatic AS (
+		SELECT i.id, i.path FROM images i JOIN tracks t ON t.cover_image_id = i.id
+		WHERE t.id = $1 AND i.owner_type = 'track'
+		  AND i.owner_id = t.id AND NOT i.manually_selected
+		  AND regexp_replace(i.path, '^.*/', '') <> ('edit_' || i.id || '.jpg')
+	), removed AS (
+		DELETE FROM images i USING automatic c
+		WHERE i.id = c.id OR (i.owner_type = 'album' AND i.path = c.path AND NOT i.manually_selected)
+		RETURNING i.path, i.variants
+	), paths AS (
+		SELECT path FROM removed
+		UNION SELECT variant->>'path' FROM removed,
+			jsonb_array_elements(COALESCE(NULLIF(variants, 'null'::jsonb), '[]'::jsonb)) AS variant
+	)
+	INSERT INTO obsolete_cover_files(path) SELECT path FROM paths WHERE path <> '' ON CONFLICT DO NOTHING`, trackID)
+	return err
+}
+
+// BorrowedCoverAlbumIDs returns the albums whose automatic covers borrow
+// the track's original, so a save can lock them along with its other albums.
+func BorrowedCoverAlbumIDs(ctx context.Context, tx *sql.Tx, trackID string) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT a.id FROM tracks t
+		JOIN images original ON original.id = t.cover_image_id
+		JOIN images borrowed ON borrowed.path = original.path AND borrowed.owner_type = 'album'
+		JOIN albums a ON a.cover_image_id = borrowed.id WHERE t.id = $1`, trackID)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer tx.Rollback()
-	if err := updateTrack(ctx, tx, track, writeTitle, nil); err != nil {
-		return err
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
 	}
-	if err := upsertUserCorrection(ctx, tx, correction); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return ids, rows.Err()
 }
 
 func (r *TrackRepo) UpdateFromScan(ctx context.Context, track, previous *domain.Track) error {
 	next := *track
+	if next.Hash != previous.Hash {
+		// Labels describe the file; let version resolution derive a fresh one.
+		next.VersionLabel = ""
+	}
 	if scanReplacementChangesIdentity(&next, previous) {
-		next.Version, next.VersionLabel = 0, ""
+		next.Version = 0
 	}
 	if err := r.update(ctx, &next, next.Title != previous.Title || next.TitleSource != previous.TitleSource, previous); err != nil {
 		return err
@@ -811,6 +875,10 @@ func (r *TrackRepo) ReplaceTrackAlbums(ctx context.Context, trackID string, albu
 }
 
 func replaceTrackAlbums(ctx context.Context, tx *sql.Tx, trackID string, albums []*domain.TrackAlbum) error {
+	return replaceTrackAlbumsOrdered(ctx, tx, trackID, albums, false)
+}
+
+func replaceTrackAlbumsOrdered(ctx context.Context, tx *sql.Tx, trackID string, albums []*domain.TrackAlbum, ordered bool) error {
 	// Collect old album IDs before DELETE so their stats are recalculated too
 	allIDs := make(map[string]struct{})
 	rows, err := tx.QueryContext(ctx, `SELECT album_id FROM track_albums WHERE track_id = $1`, trackID)
@@ -836,17 +904,25 @@ func replaceTrackAlbums(ctx context.Context, tx *sql.Tx, trackID string, albums 
 		return err
 	}
 
-	stmt, err := tx.PrepareContext(ctx,
-		`INSERT INTO track_albums (track_id, album_id, track_number, disc_number)
-		 VALUES ($1,$2,$3,$4)`)
+	query := `INSERT INTO track_albums (track_id, album_id, track_number, disc_number)
+		 VALUES ($1,$2,$3,$4)`
+	if ordered {
+		query = `INSERT INTO track_albums (track_id, album_id, track_number, disc_number, sort_order)
+		 VALUES ($1,$2,$3,$4,$5)`
+	}
+	stmt, err := tx.PrepareContext(ctx, query)
 	if err != nil {
 		return err
 	}
 	defer stmt.Close()
 
-	for _, tal := range albums {
+	for i, tal := range albums {
 		allIDs[tal.AlbumID] = struct{}{}
-		_, err = stmt.ExecContext(ctx, trackID, tal.AlbumID, tal.TrackNumber, tal.DiscNumber)
+		args := []any{trackID, tal.AlbumID, tal.TrackNumber, tal.DiscNumber}
+		if ordered {
+			args = append(args, i)
+		}
+		_, err = stmt.ExecContext(ctx, args...)
 		if err != nil {
 			return err
 		}
@@ -1159,15 +1235,30 @@ func (r *TrackRepo) TrackIDsInVersionGroups(ctx context.Context, libraryID strin
 	return set, rows.Err()
 }
 
-// UpdateMergeFields writes the merged source, primary external id and the
-// external_ids map of a track.
+// UpdateMergeFields aligns the identity of an unconfirmed track and adds
+// aliases. The group wins alias conflicts, then the final primary identity
+// (including any user correction) wins its own source key.
 func (r *TrackRepo) UpdateMergeFields(ctx context.Context, id, metadataSource, externalID string, externalIDs map[string]string) error {
 	ext, err := externalIDsArg(externalIDs)
 	if err != nil {
 		return err
 	}
 	_, err = r.db.ExecContext(ctx,
-		`UPDATE tracks SET metadata_source = $1, external_id = $2, external_ids = $3, updated_at = NOW() WHERE id = $4`,
+		`WITH identity AS (
+			SELECT t.id, COALESCE(u.metadata_source, $1) AS source,
+			       COALESCE(u.external_id, $2) AS external_id
+			FROM tracks t JOIN libraries l ON l.id = t.library_id
+			LEFT JOIN user_metadata u ON u.user_id = l.owner_id AND u.file_hash = t.hash
+				AND t.hash <> '' AND u.external_id <> ''
+			WHERE t.id = $4
+		)
+		UPDATE tracks t SET metadata_source = i.source, external_id = i.external_id,
+			external_ids = CASE WHEN t.external_id <> '' THEN jsonb_build_object(t.metadata_source, t.external_id) ELSE '{}'::jsonb END ||
+				t.external_ids ||
+				$3::jsonb ||
+				CASE WHEN i.external_id <> '' THEN jsonb_build_object(i.source, i.external_id) ELSE '{}'::jsonb END,
+			updated_at = NOW()
+		FROM identity i WHERE t.id = i.id`,
 		sourceOrDefault(metadataSource), externalID, ext, id)
 	return err
 }
@@ -1228,6 +1319,51 @@ func (r *TrackRepo) UpdateAlbumStats(ctx context.Context, albumIDs []string) err
 	}
 	defer tx.Rollback()
 	if err := updateAlbumStats(ctx, tx, albumIDs); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// RefreshAlbumsAfterRegroup refreshes the saved track's old and current albums
+// and the albums of every track in either affected version group.
+func (r *TrackRepo) RefreshAlbumsAfterRegroup(ctx context.Context, track, previous *domain.Track) error {
+	rows, err := r.db.QueryContext(ctx, `SELECT DISTINCT ta.album_id
+		FROM track_albums ta JOIN tracks t ON t.id = ta.track_id
+		WHERE t.library_id = $1 AND (t.id = $2
+		 OR ($4 <> '' AND t.metadata_source = $3 AND t.external_id = $4)
+		 OR ($6 <> '' AND t.metadata_source = $5 AND t.external_id = $6))`,
+		track.LibraryID, track.ID, sourceOrDefault(previous.MetadataSource), previous.ExternalID,
+		sourceOrDefault(track.MetadataSource), track.ExternalID)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	ids := make([]string, 0, len(previous.Albums))
+	for _, link := range previous.Albums {
+		ids = append(ids, link.AlbumID)
+	}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := LockAlbumsForUpdate(ctx, tx, ids); err != nil {
+		return err
+	}
+	if err := updateAlbumStats(ctx, tx, ids); err != nil {
 		return err
 	}
 	return tx.Commit()

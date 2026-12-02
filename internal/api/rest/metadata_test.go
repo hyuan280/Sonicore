@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/lib/pq"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -64,16 +65,16 @@ func TestMetadataSaveRegroupsSameExternalIDAcrossSources(t *testing.T) {
 	mock.ExpectQuery(`FROM track_artists ta`).WithArgs("t-001").
 		WillReturnRows(sqlmock.NewRows([]string{"track_id"}))
 	mock.ExpectBegin()
-	mock.ExpectExec(`UPDATE tracks SET`).WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectExec(`INSERT INTO user_metadata`).WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectCommit()
 	mock.ExpectQuery(`FROM artists WHERE name_normalized`).WithArgs("band").
 		WillReturnRows(sqlmock.NewRows([]string{"id", "name", "sort_name", "external_id", "metadata_source", "external_ids", "country", "biography", "cover_image_id", "created_at", "updated_at", "track_count", "roles"}).
 			AddRow("a-1", "Band", "Band", "", "user", `{}`, "", "", nil, time.Now(), time.Now(), 0, ""))
-	mock.ExpectBegin()
+	mock.ExpectExec(`UPDATE tracks SET`).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(regexp.QuoteMeta(`DELETE FROM track_version_groups WHERE track_id = $1`)).WithArgs("t-001").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(`INSERT INTO obsolete_cover_files`).WithArgs("t-001").WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectExec(`DELETE FROM track_artists`).WithArgs("t-001").WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectPrepare(`INSERT INTO track_artists`).ExpectExec().
 		WithArgs("t-001", "a-1", "performer", 0).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(`INSERT INTO user_metadata`).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
 
 	mock.ExpectQuery(regexp.QuoteMeta(`SELECT metadata_source FROM tracks WHERE id = $1`)).WithArgs("t-001").
@@ -82,7 +83,7 @@ func TestMetadataSaveRegroupsSameExternalIDAcrossSources(t *testing.T) {
 	mock.ExpectExec(regexp.QuoteMeta(oldGroup+` AND track_id = $4`)).
 		WithArgs("netease", externalID, "lib-001", "t-001").WillReturnResult(sqlmock.NewResult(0, 1))
 	groupMembers := regexp.QuoteMeta(`SELECT id FROM tracks WHERE metadata_source = $1 AND external_id = $2 AND library_id = $3`)
-	resetVersion := regexp.QuoteMeta(`UPDATE tracks SET version = 0, version_label = '' WHERE id = $1`)
+	resetVersion := regexp.QuoteMeta(`UPDATE tracks SET version = 0 WHERE id = $1`)
 	mock.ExpectQuery(groupMembers).WithArgs("netease", externalID, "lib-001").
 		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow("t-old"))
 	mock.ExpectExec(resetVersion).WithArgs("t-old").WillReturnResult(sqlmock.NewResult(0, 1))
@@ -91,12 +92,90 @@ func TestMetadataSaveRegroupsSameExternalIDAcrossSources(t *testing.T) {
 	mock.ExpectQuery(groupMembers).WithArgs("musicbrainz", externalID, "lib-001").
 		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow("t-001"))
 	mock.ExpectExec(resetVersion).WithArgs("t-001").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery(`SELECT DISTINCT ta.album_id`).WithArgs("lib-001", "t-001", "netease", externalID, "musicbrainz", externalID).
+		WillReturnRows(sqlmock.NewRows([]string{"album_id"}).AddRow("album-after-regroup"))
+	mock.ExpectBegin()
+	mock.ExpectQuery(regexp.QuoteMeta(`SELECT id FROM albums WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE`)).
+		WithArgs(pq.Array([]string{"album-after-regroup"})).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow("album-after-regroup"))
+	mock.ExpectExec(`UPDATE albums al`).WithArgs(pq.Array([]string{"album-after-regroup"})).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
 
 	req := httptest.NewRequest(http.MethodPost, "/api/metadata/save", strings.NewReader(
 		`{"track_id":"t-001","file_hash":"h","track_external_id":"shared-id","source":"musicbrainz","artists":[{"name":"Band"}],"album":"Album","album_external_id":"release-id"}`))
 	rec := httptest.NewRecorder()
 	h.Save(rec, req.WithContext(contextWithUserID(req.Context(), "u-001")))
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestMetadataSaveRejectsEmptyAssociationLists(t *testing.T) {
+	for _, field := range []string{"artists", "albums"} {
+		t.Run(field, func(t *testing.T) {
+			h, mock := newMetadataHandler(t)
+			for _, trackID := range []string{"t-001", ""} {
+				body := fmt.Sprintf(`{"track_id":%q,"file_hash":"h",%q:[]}`, trackID, field)
+				req := httptest.NewRequest(http.MethodPost, "/api/metadata/save", strings.NewReader(body))
+				rec := httptest.NewRecorder()
+				h.Save(rec, req.WithContext(contextWithUserID(req.Context(), "u-001")))
+				require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+			}
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
+
+func TestMetadataSaveRejectsSourceChangeWithoutExternalID(t *testing.T) {
+	for _, input := range []string{
+		`{"track_id":"t-001","file_hash":"h","source":"musicbrainz"}`,
+		`{"track_id":"t-001","file_hash":"h","source":"musicbrainz","track_external_id":"  "}`,
+	} {
+		h, mock := newMetadataHandler(t)
+		expectMBSettings(mock)
+		for range 2 {
+			mock.ExpectQuery(regexp.QuoteMeta(`FROM tracks WHERE id = $1`)).WithArgs("t-001").
+				WillReturnRows(metadataTrackRowsWithIdentity("netease", "existing-id"))
+			mock.ExpectQuery(`FROM track_albums ta`).WithArgs("t-001").WillReturnRows(sqlmock.NewRows([]string{"track_id"}))
+			mock.ExpectQuery(`FROM track_artists ta`).WithArgs("t-001").WillReturnRows(sqlmock.NewRows([]string{"track_id"}))
+		}
+
+		req := httptest.NewRequest(http.MethodPost, "/api/metadata/save", strings.NewReader(input))
+		rec := httptest.NewRecorder()
+		h.Save(rec, req.WithContext(contextWithUserID(req.Context(), "u-001")))
+		require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+		require.NoError(t, mock.ExpectationsWereMet())
+	}
+}
+
+func TestMetadataSaveRollsBackWhenAlbumLinkWriteFails(t *testing.T) {
+	h, mock := newMetadataHandler(t)
+	expectMBSettings(mock)
+	mock.ExpectQuery(regexp.QuoteMeta(`FROM tracks WHERE id = $1`)).WithArgs("t-001").
+		WillReturnRows(metadataTrackRowsWithIdentity("musicbrainz", "shared-id"))
+	mock.ExpectQuery(`FROM track_albums ta`).WithArgs("t-001").
+		WillReturnRows(sqlmock.NewRows([]string{"track_id", "album_id", "track_number", "disc_number", "title", "cover_image_id", "year", "genre"}).
+			AddRow("t-001", "old-album", 1, 1, "Old album", nil, 0, ""))
+	mock.ExpectQuery(`FROM track_artists ta`).WithArgs("t-001").WillReturnRows(sqlmock.NewRows([]string{"track_id"}))
+	mock.ExpectBegin()
+	mock.ExpectQuery(`FROM artists WHERE name_normalized`).WithArgs("band").
+		WillReturnRows(sqlmock.NewRows([]string{"id", "name", "sort_name", "external_id", "metadata_source", "external_ids", "country", "biography", "cover_image_id", "created_at", "updated_at", "track_count", "roles"}).
+			AddRow("a-1", "Band", "Band", "", "user", `{}`, "", "", nil, time.Now(), time.Now(), 0, ""))
+	mock.ExpectQuery(regexp.QuoteMeta(`SELECT id FROM albums WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE`)).
+		WithArgs(pq.Array([]string{"old-album", "missing-album"})).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow("old-album"))
+	mock.ExpectExec(`UPDATE tracks SET`).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(`DELETE FROM track_artists`).WithArgs("t-001").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectPrepare(`INSERT INTO track_artists`).ExpectExec().
+		WithArgs("t-001", "a-1", "performer", 0).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery(`SELECT album_id FROM track_albums`).WithArgs("t-001").WillReturnRows(sqlmock.NewRows([]string{"album_id"}))
+	mock.ExpectExec(`DELETE FROM track_albums`).WithArgs("t-001").WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectPrepare(`INSERT INTO track_albums`).ExpectExec().
+		WithArgs("t-001", "missing-album", 0, 1, 0).WillReturnError(&pq.Error{Code: "23503"})
+	mock.ExpectRollback()
+
+	req := httptest.NewRequest(http.MethodPost, "/api/metadata/save", strings.NewReader(
+		`{"track_id":"t-001","file_hash":"h","track_external_id":"shared-id","source":"musicbrainz","title":"Edited","artists":[{"name":"Band"}],"album":"Album","album_external_id":"release-id","albums":[{"id":"missing-album"}]}`))
+	rec := httptest.NewRecorder()
+	h.Save(rec, req.WithContext(contextWithUserID(req.Context(), "u-001")))
+	require.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
@@ -209,22 +288,9 @@ func TestMetadataIdentifySuccess(t *testing.T) {
 	// mbConfig settings reads (when the resolver is created)
 	expectMBSettings(mock)
 
-	// trackRepo.Update (transaction) — also replaces track_albums
+	// Identification updates track fields without touching album links.
 	mock.ExpectBegin()
 	mock.ExpectExec(regexp.QuoteMeta(`title=$20, title_source=$21 WHERE id=$18`)).
-		WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectQuery(regexp.QuoteMeta(`SELECT album_id FROM track_albums WHERE track_id = $1`)).
-		WithArgs("t-001").
-		WillReturnRows(sqlmock.NewRows([]string{"album_id"}).AddRow("alb-1"))
-	mock.ExpectExec(regexp.QuoteMeta(`DELETE FROM track_albums WHERE track_id = $1`)).
-		WithArgs("t-001").
-		WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectPrepare(regexp.QuoteMeta(`INSERT INTO track_albums (track_id, album_id, track_number, disc_number)`))
-	mock.ExpectExec(regexp.QuoteMeta(`INSERT INTO track_albums`)).
-		WithArgs("t-001", "alb-1", 1, 1).
-		WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectExec(regexp.QuoteMeta(`UPDATE albums al`)).
-		WithArgs(sqlmock.AnyArg()).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
 

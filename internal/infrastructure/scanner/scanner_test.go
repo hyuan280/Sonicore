@@ -493,7 +493,7 @@ func TestSyncVersionGroupsMainVersionUnion(t *testing.T) {
 	// The secondary already carries the union → no member write; the main
 	// version must be written with ids ∪ groupExternalIDs.
 	union := []byte(`{"musicbrainz":"mbid-main","netease":"ne-1"}`)
-	mock.ExpectExec(regexp.QuoteMeta("UPDATE tracks SET metadata_source = $1, external_id = $2, external_ids = $3, updated_at = NOW() WHERE id = $4")).
+	mock.ExpectExec(regexp.QuoteMeta("UPDATE tracks t SET metadata_source = i.source, external_id = i.external_id")).
 		WithArgs("musicbrainz", "mbid-main", union, "m-1").
 		WillReturnResult(sqlmock.NewResult(0, 1))
 

@@ -637,7 +637,6 @@ func (e *Engine) ScanLibrary(ctx context.Context, lib *domain.Library, opts Scan
 			track.LastPlayedAt = existing.LastPlayedAt
 			track.CoverImageID = existing.CoverImageID
 			track.Version = existing.Version
-			track.VersionLabel = existing.VersionLabel
 		}
 
 		// Cover: reuse the recognition chain's cover URL, else the unified

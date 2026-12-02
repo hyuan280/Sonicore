@@ -199,6 +199,7 @@ func RunMigrations(db *sql.DB) error {
 		PRIMARY KEY (track_id, album_id)
 	);
 	CREATE INDEX IF NOT EXISTS idx_track_albums_album ON track_albums(album_id);
+	ALTER TABLE track_albums ADD COLUMN IF NOT EXISTS sort_order INTEGER;
 
 	CREATE TABLE IF NOT EXISTS track_version_groups (
 		metadata_source VARCHAR(20) NOT NULL DEFAULT 'musicbrainz',

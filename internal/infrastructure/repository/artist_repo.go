@@ -14,6 +14,21 @@ import (
 
 type ArtistRepo struct {
 	db *sql.DB
+	tx *sql.Tx
+}
+
+type entityQueries interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+func (r *ArtistRepo) WithTx(tx *sql.Tx) *ArtistRepo { return &ArtistRepo{db: r.db, tx: tx} }
+
+func (r *ArtistRepo) queries() entityQueries {
+	if r.tx != nil {
+		return r.tx
+	}
+	return r.db
 }
 
 func NewArtistRepo(db *sql.DB) *ArtistRepo {
@@ -91,12 +106,21 @@ func scanArtist(scanner interface {
 }
 
 func (r *ArtistRepo) BatchCreate(ctx context.Context, artists []domain.Artist) error {
+	if r.tx != nil {
+		return insertArtists(ctx, r.tx, artists)
+	}
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	if err := insertArtists(ctx, tx, artists); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
 
+func insertArtists(ctx context.Context, tx *sql.Tx, artists []domain.Artist) error {
 	// On a conflicting id, the incoming record wins for name and identity
 	// fields (metadata_source/external_ids). Callers of BatchCreate supply
 	// complete entities (scanner/entity-resolver), so a conflict refresh is
@@ -124,11 +148,11 @@ func (r *ArtistRepo) BatchCreate(ctx context.Context, artists []domain.Artist) e
 		}
 	}
 
-	return tx.Commit()
+	return nil
 }
 
 func (r *ArtistRepo) FindByID(ctx context.Context, id string) (*domain.Artist, error) {
-	row := r.db.QueryRowContext(ctx,
+	row := r.queries().QueryRowContext(ctx,
 		`SELECT `+artistCols+`, 0 AS track_count,
 		 COALESCE((SELECT string_agg(DISTINCT ta.role, ',' ORDER BY ta.role) FROM track_artists ta WHERE ta.artist_id = $1), '') AS roles
 		 FROM artists WHERE id = $1`, id)
@@ -203,7 +227,7 @@ func (r *ArtistRepo) FindByMBID(ctx context.Context, externalID string) (*domain
 // FindBySourceAndID looks up an artist by its primary external ID within a
 // source (metadata_source + external_id).
 func (r *ArtistRepo) FindBySourceAndID(ctx context.Context, source, id string) (*domain.Artist, error) {
-	row := r.db.QueryRowContext(ctx,
+	row := r.queries().QueryRowContext(ctx,
 		`SELECT `+artistCols+`, 0 AS track_count, '' AS roles
 		 FROM artists WHERE metadata_source = $1 AND external_id = $2`, sourceOrDefault(source), id)
 	return scanArtist(row)
@@ -216,7 +240,7 @@ func (r *ArtistRepo) FindByExternalID(ctx context.Context, source, id string) (*
 	if err != nil {
 		return nil, err
 	}
-	row := r.db.QueryRowContext(ctx,
+	row := r.queries().QueryRowContext(ctx,
 		`SELECT `+artistCols+`, 0 AS track_count, '' AS roles
 		 FROM artists WHERE external_ids @> $1::jsonb`, ext)
 	return scanArtist(row)
@@ -225,7 +249,7 @@ func (r *ArtistRepo) FindByExternalID(ctx context.Context, source, id string) (*
 // FindByNameNormalized looks up an artist by its canonical name (NFKC,
 // lowercase, punctuation stripped).
 func (r *ArtistRepo) FindByNameNormalized(ctx context.Context, name string) (*domain.Artist, error) {
-	row := r.db.QueryRowContext(ctx,
+	row := r.queries().QueryRowContext(ctx,
 		`SELECT `+artistCols+`, 0 AS track_count, '' AS roles
 		 FROM artists WHERE name_normalized = $1`, utils.NormalizeName(name))
 	return scanArtist(row)
@@ -245,12 +269,17 @@ func (r *ArtistRepo) FindByName(ctx context.Context, name string) (*domain.Artis
 	return scanArtist(row)
 }
 
+func (r *ArtistRepo) FillMissingCountry(ctx context.Context, id, country string) error {
+	_, err := r.queries().ExecContext(ctx, `UPDATE artists SET country = $2, updated_at = NOW() WHERE id = $1 AND country = ''`, id, country)
+	return err
+}
+
 func (r *ArtistRepo) Update(ctx context.Context, artist *domain.Artist) error {
 	ext, err := marshalExternalIDs(artist.ExternalIDs)
 	if err != nil {
 		return err
 	}
-	_, err = r.db.ExecContext(ctx,
+	_, err = r.queries().ExecContext(ctx,
 		`UPDATE artists SET name=$1, sort_name=$2, external_id=$3, metadata_source=$4, external_ids=$5,
 		 name_normalized=$6, country=$7, biography=$8, cover_image_id=$9, updated_at=NOW()
 		 WHERE id=$10`,

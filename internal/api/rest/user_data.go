@@ -107,7 +107,7 @@ func (h *UserDataHandler) ListFavorites(w http.ResponseWriter, r *http.Request) 
 				     FROM track_albums tal
 				     JOIN albums al ON al.id = tal.album_id
 				     WHERE tal.track_id = t.id
-				     ORDER BY tal.disc_number, tal.track_number
+				     ORDER BY tal.sort_order NULLS LAST, tal.disc_number, tal.track_number, tal.album_id
 				     LIMIT 1
 				 ) sub ON true
 				 WHERE f.user_id = $1 AND f.item_type = 'track' AND t.version <= 1 AND t.title ILIKE $2
@@ -127,7 +127,7 @@ func (h *UserDataHandler) ListFavorites(w http.ResponseWriter, r *http.Request) 
 			     FROM track_albums tal
 			     JOIN albums al ON al.id = tal.album_id
 			     WHERE tal.track_id = t.id
-			     ORDER BY tal.disc_number, tal.track_number
+			     ORDER BY tal.sort_order NULLS LAST, tal.disc_number, tal.track_number, tal.album_id
 			     LIMIT 1
 			 ) sub ON true
 			 WHERE f.user_id = $1 AND f.item_type = 'track' AND t.version <= 1
@@ -393,7 +393,7 @@ func (h *UserDataHandler) ListHistory(w http.ResponseWriter, r *http.Request) {
 			     FROM track_albums tal
 			     JOIN albums al ON al.id = tal.album_id
 			     WHERE tal.track_id = t.id
-			     ORDER BY tal.disc_number, tal.track_number
+				     ORDER BY tal.sort_order NULLS LAST, tal.disc_number, tal.track_number, tal.album_id
 			     LIMIT 1
 			 ) sub ON true
 			 WHERE ph.user_id = $1 AND t.title ILIKE $2
@@ -412,7 +412,7 @@ func (h *UserDataHandler) ListHistory(w http.ResponseWriter, r *http.Request) {
 			     FROM track_albums tal
 			     JOIN albums al ON al.id = tal.album_id
 			     WHERE tal.track_id = t.id
-			     ORDER BY tal.disc_number, tal.track_number
+			     ORDER BY tal.sort_order NULLS LAST, tal.disc_number, tal.track_number, tal.album_id
 			     LIMIT 1
 			 ) sub ON true
 			 WHERE ph.user_id = $1
@@ -1144,7 +1144,7 @@ func (h *UserDataHandler) GetQueue(w http.ResponseWriter, r *http.Request) {
 		     FROM track_albums tal
 		     JOIN albums al ON al.id = tal.album_id
 		     WHERE tal.track_id = t.id
-		     ORDER BY tal.disc_number, tal.track_number
+		     ORDER BY tal.sort_order NULLS LAST, tal.disc_number, tal.track_number, tal.album_id
 		     LIMIT 1
 		 ) sub ON true
 		 WHERE t.id = ANY($1)

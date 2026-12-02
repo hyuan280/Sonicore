@@ -59,7 +59,7 @@ func TestUpdateFromScanRebuildsLinksForReplacedFile(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db, mock := newMockDB(t)
-			previous := &domain.Track{ID: "track", Hash: "old-hash", Title: "Song"}
+			previous := &domain.Track{ID: "track", Hash: "old-hash", Title: "Song", VersionLabel: "Live · FLAC"}
 			track := *previous
 			track.Hash = "new-hash"
 			track.Artists = []*domain.TrackArtist{{ArtistID: "new-artist", Role: "performer"}}
@@ -89,8 +89,10 @@ func TestUpdateFromScanRebuildsLinksForReplacedFile(t *testing.T) {
 			err := NewTrackRepo(db).UpdateFromScan(t.Context(), &track, previous)
 			if tc.albumErr != nil {
 				require.ErrorIs(t, err, tc.albumErr)
+				require.Equal(t, previous.VersionLabel, track.VersionLabel)
 			} else {
 				require.NoError(t, err)
+				require.Empty(t, track.VersionLabel, "a new file must not inherit the old label even when the identity is unchanged")
 			}
 			require.NoError(t, mock.ExpectationsWereMet())
 		})

@@ -75,7 +75,7 @@ func ExtractVersionLabel(ctx context.Context, db *sql.DB, trackID string) (strin
 		        COALESCE((SELECT string_agg(a2.name, ',' ORDER BY ta2.sort_order)
 		                  FROM track_artists ta2 JOIN artists a2 ON a2.id = ta2.artist_id
 		                  WHERE ta2.track_id = t.id), ''),
-		        COALESCE((SELECT al.title FROM track_albums tal JOIN albums al ON al.id = tal.album_id WHERE tal.track_id = t.id ORDER BY tal.disc_number, tal.track_number LIMIT 1), '')
+		        COALESCE((SELECT al.title FROM track_albums tal JOIN albums al ON al.id = tal.album_id WHERE tal.track_id = t.id ORDER BY tal.sort_order NULLS LAST, tal.disc_number, tal.track_number, tal.album_id LIMIT 1), '')
 		 FROM tracks t WHERE t.id = $1`, trackID).Scan(&info.FilePath, &info.FileFormat, &info.BitRate, &info.Title, &info.Artist, &info.Album); err != nil {
 		if err == sql.ErrNoRows {
 			return "", nil
@@ -245,7 +245,9 @@ func BatchUpdateVersionLabels(ctx context.Context, db batchDB, updates []Version
 		}
 		batch := updates[i:end]
 		var sb strings.Builder
-		sb.WriteString("UPDATE tracks SET version = v.version, version_label = v.label FROM (VALUES ")
+		// Grouping can fill an empty label, but cannot overwrite a label
+		// already associated with this file.
+		sb.WriteString("UPDATE tracks SET version = v.version, version_label = COALESCE(NULLIF(tracks.version_label, ''), v.label) FROM (VALUES ")
 		args := make([]interface{}, 0, len(batch)*3)
 		for j, u := range batch {
 			if j > 0 {

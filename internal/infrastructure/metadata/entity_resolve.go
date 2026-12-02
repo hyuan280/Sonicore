@@ -18,8 +18,9 @@ import (
 // tables (metadata_source + external_id primary, external_ids aliases,
 // normalized name fallback).
 type EntityResolver struct {
-	artists *repository.ArtistRepo
-	albums  *repository.AlbumRepo
+	artists       *repository.ArtistRepo
+	albums        *repository.AlbumRepo
+	transactional bool
 }
 
 func NewEntityResolver(db *sql.DB) *EntityResolver {
@@ -27,6 +28,10 @@ func NewEntityResolver(db *sql.DB) *EntityResolver {
 		artists: repository.NewArtistRepo(db),
 		albums:  repository.NewAlbumRepo(db),
 	}
+}
+
+func (e *EntityResolver) WithTx(tx *sql.Tx) *EntityResolver {
+	return &EntityResolver{artists: e.artists.WithTx(tx), albums: e.albums.WithTx(tx), transactional: true}
 }
 
 // FindArtist resolves an artist through the lookup chain:
@@ -63,6 +68,9 @@ func (e *EntityResolver) FindArtist(ctx context.Context, source, externalID, nam
 		return nil, nil
 	}
 	if err := mergeArtistID(ctx, e.artists, a, source, externalID); err != nil {
+		if e.transactional {
+			return nil, err
+		}
 		logger.Error("[metadata] merge artist id error: %v", err)
 	}
 	return a, nil
@@ -108,6 +116,10 @@ func (e *EntityResolver) FindOrCreateArtist(ctx context.Context, source, externa
 //
 // Returns nil when no record matches.
 func (e *EntityResolver) FindAlbum(ctx context.Context, source, externalID, title, artistID string) (*domain.Album, error) {
+	return e.findAlbum(ctx, source, externalID, title, artistID, true)
+}
+
+func (e *EntityResolver) findAlbum(ctx context.Context, source, externalID, title, artistID string, mergeID bool) (*domain.Album, error) {
 	if externalID != "" {
 		if a, err := e.albums.FindBySourceAndID(ctx, source, externalID); err == nil {
 			return a, nil
@@ -141,7 +153,13 @@ func (e *EntityResolver) FindAlbum(ctx context.Context, source, externalID, titl
 			return nil, nil
 		}
 	}
+	if !mergeID {
+		return a, nil
+	}
 	if err := mergeAlbumID(ctx, e.albums, a, source, externalID); err != nil {
+		if e.transactional {
+			return nil, err
+		}
 		logger.Error("[metadata] merge album id error: %v", err)
 	}
 	return a, nil
@@ -150,12 +168,27 @@ func (e *EntityResolver) FindAlbum(ctx context.Context, source, externalID, titl
 // FindOrCreateAlbum resolves like FindAlbum and creates a new record when
 // nothing matched.
 func (e *EntityResolver) FindOrCreateAlbum(ctx context.Context, source, externalID, title, artistID string, year int, genre, country string) (*domain.Album, error) {
+	return e.findOrCreateAlbum(ctx, source, externalID, title, artistID, year, genre, country, true)
+}
+
+// PrepareAlbumForSave resolves an existing album without updating it. New
+// albums can be inserted before locking because their IDs are not yet shared.
+func (e *EntityResolver) PrepareAlbumForSave(ctx context.Context, source, externalID, title, artistID string, year int, genre, country string) (*domain.Album, error) {
+	return e.findOrCreateAlbum(ctx, source, externalID, title, artistID, year, genre, country, false)
+}
+
+// AttachAlbumIDForSave applies a resolved alias after the caller locks the albums.
+func (e *EntityResolver) AttachAlbumIDForSave(ctx context.Context, album *domain.Album, source, externalID string) error {
+	return mergeAlbumID(ctx, e.albums, album, source, externalID)
+}
+
+func (e *EntityResolver) findOrCreateAlbum(ctx context.Context, source, externalID, title, artistID string, year int, genre, country string, mergeID bool) (*domain.Album, error) {
 	// Apply the placeholder before lookup so existing "Unknown Album" rows
 	// are reused instead of creating one per track.
 	if title == "" {
 		title = "Unknown Album"
 	}
-	a, err := e.FindAlbum(ctx, source, externalID, title, artistID)
+	a, err := e.findAlbum(ctx, source, externalID, title, artistID, mergeID)
 	if err != nil || a != nil {
 		return a, err
 	}

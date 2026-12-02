@@ -52,7 +52,7 @@ func (e *Engine) resolveVersions(ctx context.Context, libraryID string) error {
 		}
 
 		if len(ids) < 2 {
-			updates = append(updates, VersionUpdate{ID: ids[0], Version: 0, Label: ""})
+			updates = append(updates, VersionUpdate{ID: ids[0], Version: 0})
 			staleGroups = append(staleGroups, VersionGroupDelete{Source: source, ExternalID: externalID, LibraryID: libraryID})
 			continue
 		}
@@ -118,7 +118,7 @@ func (e *Engine) loadVersionTrackInfo(ctx context.Context, libraryID string) (ma
 			        COALESCE((SELECT string_agg(a2.name, ',' ORDER BY ta2.sort_order)
 			                  FROM track_artists ta2 JOIN artists a2 ON a2.id = ta2.artist_id
 			                  WHERE ta2.track_id = t.id), ''),
-			        COALESCE((SELECT al.title FROM track_albums tal JOIN albums al ON al.id = tal.album_id WHERE tal.track_id = t.id ORDER BY tal.disc_number, tal.track_number LIMIT 1), '')
+			        COALESCE((SELECT al.title FROM track_albums tal JOIN albums al ON al.id = tal.album_id WHERE tal.track_id = t.id ORDER BY tal.sort_order NULLS LAST, tal.disc_number, tal.track_number, tal.album_id LIMIT 1), '')
 			 FROM tracks t WHERE t.library_id = $1 AND t.external_id != '' AND t.id > $2
 			 ORDER BY t.id LIMIT $3`, libraryID, lastID, pageSize)
 		if err != nil {
