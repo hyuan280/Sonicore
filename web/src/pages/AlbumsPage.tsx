@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import { coverImageUrl } from "../lib/utils";
 import { usePerPage } from "../hooks/usePerPage";
+import { useViewLayout } from "../hooks/useViewLayout";
 import { useScan } from "../stores/scan";
 
 interface AlbumItem {
@@ -37,7 +38,7 @@ export default function AlbumsPage() {
   const [perPage, setPerPage] = usePerPage("albums", 10);
   const { t } = useTranslation();
   const [total, setTotal] = useState(0);
-  const [layout, setLayout] = useState<"grid" | "list">("grid");
+  const { layout, toggleLayout } = useViewLayout("albums");
   const [searchQ, setSearchQ] = useState("");
   const [pageEditing, setPageEditing] = useState(false);
   const [perPageOpen, setPerPageOpen] = useState(false);
@@ -111,7 +112,7 @@ export default function AlbumsPage() {
           <div className="flex-1" />
           <div className="flex items-center gap-3">
             <button
-              onClick={() => setLayout((l) => (l === "grid" ? "list" : "grid"))}
+              onClick={toggleLayout}
               className="p-1.5 rounded-lg bg-zinc-800 text-zinc-400 hover:text-white cursor-pointer"
             >
               {layout === "grid" ? (
@@ -221,9 +222,9 @@ export default function AlbumsPage() {
         </div>
       </div>
 
-      <div className="px-6 pb-24 space-y-6">
+      <div className="@container px-6 pb-24 space-y-6">
         {layout === "grid" ? (
-          <CardGrid>
+          <CardGrid compact>
             {albums.map((a) => (
               <Link key={a.id} to={`${ROUTES.albums}/${a.id}`} className="block">
                 <Card className="hover:bg-zinc-800/50 transition-colors h-full p-0 overflow-hidden">
@@ -278,7 +279,7 @@ export default function AlbumsPage() {
                 to={`${ROUTES.albums}/${a.id}`}
                 className="flex items-center gap-3 px-3 py-2 rounded-lg hover:bg-zinc-800/50 transition-colors"
               >
-                <div className="w-8 h-8 rounded bg-zinc-800 flex items-center justify-center shrink-0 overflow-hidden">
+                <div className="size-12 rounded bg-zinc-800 flex items-center justify-center shrink-0 overflow-hidden">
                   {a.cover_image_id ? (
                     <img
                       src={coverImageUrl(a.cover_image_id, 256)}
@@ -292,7 +293,7 @@ export default function AlbumsPage() {
                       }}
                     />
                   ) : null}
-                  <Disc3 className={`w-4 h-4 text-zinc-500 ${a.cover_image_id ? "hidden" : ""}`} />
+                  <Disc3 className={`size-5 text-zinc-500 ${a.cover_image_id ? "hidden" : ""}`} />
                 </div>
                 <div className="flex-1 min-w-0">
                   <p className="text-sm truncate">{a.title || a.name}</p>

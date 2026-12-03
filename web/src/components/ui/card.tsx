@@ -9,11 +9,18 @@ export function Card({ className, ...props }: React.HTMLAttributes<HTMLDivElemen
   );
 }
 
-export function CardGrid({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
+export function CardGrid({
+  className,
+  compact = false,
+  ...props
+}: React.HTMLAttributes<HTMLDivElement> & { compact?: boolean }) {
   return (
     <div
       className={cn(
-        "grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4",
+        "grid",
+        compact
+          ? "compact-card-grid"
+          : "grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5",
         className,
       )}
       {...props}

@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import { coverImageUrl } from "../lib/utils";
 import { usePerPage } from "../hooks/usePerPage";
+import { useViewLayout } from "../hooks/useViewLayout";
 import { useScan } from "../stores/scan";
 
 export default function ArtistsPage() {
@@ -42,7 +43,7 @@ export default function ArtistsPage() {
   }
 
   const [total, setTotal] = useState(0);
-  const [layout, setLayout] = useState<"grid" | "list">("grid");
+  const { layout, toggleLayout } = useViewLayout("artists");
   const [searchQ, setSearchQ] = useState("");
   const [pageEditing, setPageEditing] = useState(false);
   const [perPageOpen, setPerPageOpen] = useState(false);
@@ -116,7 +117,7 @@ export default function ArtistsPage() {
           <div className="flex-1" />
           <div className="flex items-center gap-3">
             <button
-              onClick={() => setLayout((l) => (l === "grid" ? "list" : "grid"))}
+              onClick={toggleLayout}
               className="p-1.5 rounded-lg bg-zinc-800 text-zinc-400 hover:text-white cursor-pointer"
             >
               {layout === "grid" ? (
@@ -228,9 +229,9 @@ export default function ArtistsPage() {
         </div>
       </div>
 
-      <div className="px-6 pb-24 space-y-6">
+      <div className="@container px-6 pb-24 space-y-6">
         {layout === "grid" ? (
-          <CardGrid>
+          <CardGrid compact>
             {artists.map((a) => (
               <Link key={a.id} to={`${ROUTES.artists}/${a.id}`} className="block">
                 <Card className="flex flex-col hover:bg-zinc-800/50 transition-colors">
@@ -250,7 +251,7 @@ export default function ArtistsPage() {
                     ) : null}
                     <Mic2 className={`w-8 h-8 text-zinc-500 ${a.cover_image_id ? "hidden" : ""}`} />
                   </div>
-                  <p className="font-medium text-sm text-center">{a.name}</p>
+                  <p className="font-medium text-sm text-center wrap-anywhere">{a.name}</p>
                   <p className="text-xs text-zinc-500 text-center">
                     {t("artist.tracks", { count: a.track_count })}
                   </p>
@@ -269,7 +270,7 @@ export default function ArtistsPage() {
                 to={`${ROUTES.artists}/${a.id}`}
                 className="flex items-center gap-3 px-3 py-2 rounded-lg hover:bg-zinc-800/50 transition-colors"
               >
-                <div className="w-8 h-8 rounded-full bg-zinc-800 flex items-center justify-center shrink-0 overflow-hidden">
+                <div className="size-12 rounded-full bg-zinc-800 flex items-center justify-center shrink-0 overflow-hidden">
                   {a.cover_image_id ? (
                     <img
                       src={coverImageUrl(a.cover_image_id, 256)}
@@ -283,7 +284,7 @@ export default function ArtistsPage() {
                       }}
                     />
                   ) : null}
-                  <Mic2 className={`w-4 h-4 text-zinc-500 ${a.cover_image_id ? "hidden" : ""}`} />
+                  <Mic2 className={`size-5 text-zinc-500 ${a.cover_image_id ? "hidden" : ""}`} />
                 </div>
                 <div className="flex-1 min-w-0">
                   <p className="text-sm truncate">{a.name}</p>

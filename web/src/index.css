@@ -5,6 +5,65 @@
   clip-path: polygon(10px 0, 100% 0, calc(100% - 10px) 100%, 0 100%);
 }
 
+.compact-card-grid {
+  --card-max-width: 200px;
+  --card-gap: 16px;
+  gap: var(--card-gap);
+  grid-template-columns: repeat(
+    auto-fill,
+    minmax(min(100%, var(--card-max-width)), var(--card-max-width))
+  );
+}
+
+/* Match the compact column changes at common widths without CSS length division. */
+@container (width < 1280px) {
+  .compact-card-grid {
+    grid-template-columns: repeat(var(--fallback-columns, 1), minmax(0, var(--card-max-width)));
+  }
+
+  @container (width > 200px) {
+    .compact-card-grid {
+      --fallback-columns: 2;
+    }
+  }
+
+  @container (width > 416px) {
+    .compact-card-grid {
+      --fallback-columns: 3;
+    }
+  }
+
+  @container (width > 632px) {
+    .compact-card-grid {
+      --fallback-columns: 4;
+    }
+  }
+
+  @container (width > 848px) {
+    .compact-card-grid {
+      --fallback-columns: 5;
+    }
+  }
+
+  @container (width > 1064px) {
+    .compact-card-grid {
+      --fallback-columns: 6;
+    }
+  }
+}
+
+@supports (grid-template-columns: repeat(round(up, 100cqw / 216px, 1), minmax(0, 1fr))) {
+  .compact-card-grid {
+    /* Add a column as soon as the current columns would exceed the width cap. */
+    --column-count: round(
+      up,
+      (100cqw + var(--card-gap)) / (var(--card-max-width) + var(--card-gap)),
+      1
+    );
+    grid-template-columns: repeat(var(--column-count), minmax(0, 1fr));
+  }
+}
+
 /* fully hidden scrollbar (overrides the global *::-webkit-scrollbar rule) */
 .no-scrollbar::-webkit-scrollbar {
   display: none;
