@@ -308,7 +308,7 @@ func TestAlignGroupMainSourceFollowsRegistryPriority(t *testing.T) {
 		&fakePrioSource{name: "musicbrainz", enabled: true, priority: 10},
 		&fakePrioSource{name: "netease", enabled: true, priority: 5},
 	))}
-	mainSource, mainID := alignGroupMain(e, []mergeCandidate{
+	mainSource, mainID := e.groupIdentity([]mergeCandidate{
 		{mt: repository.MergeTrack{ID: "t1", MetadataSource: "netease", ExternalID: "ne-1"}},
 		{mt: repository.MergeTrack{ID: "t2", MetadataSource: "musicbrainz", ExternalID: "mb-1"}},
 	})
@@ -320,7 +320,7 @@ func TestAlignGroupMainSourceFollowsRegistryPriority(t *testing.T) {
 		&fakePrioSource{name: "musicbrainz", enabled: true, priority: 10},
 		&fakePrioSource{name: "netease", enabled: true, priority: 20},
 	))
-	mainSource, mainID = alignGroupMain(e, []mergeCandidate{
+	mainSource, mainID = e.groupIdentity([]mergeCandidate{
 		{mt: repository.MergeTrack{ID: "t1", MetadataSource: "netease", ExternalID: "ne-1"}},
 		{mt: repository.MergeTrack{ID: "t2", MetadataSource: "musicbrainz", ExternalID: "mb-1"}},
 	})
@@ -331,12 +331,32 @@ func TestAlignGroupMainSourceFollowsRegistryPriority(t *testing.T) {
 	e.sourcePrio = registrySourcePriorities(metadata.NewRegistry(
 		&fakePrioSource{name: "musicbrainz", enabled: true, priority: 10},
 	))
-	mainSource, mainID = alignGroupMain(e, []mergeCandidate{
+	mainSource, mainID = e.groupIdentity([]mergeCandidate{
 		{mt: repository.MergeTrack{ID: "t1", MetadataSource: "musicbrainz", ExternalID: ""}},
 		{mt: repository.MergeTrack{ID: "t2", MetadataSource: "netease", ExternalID: ""}},
 	})
 	assert.Equal(t, "", mainSource)
 	assert.Equal(t, "", mainID)
+}
+
+func TestGroupIdentityFallsBackToConfirmedUserID(t *testing.T) {
+	e := &Engine{sourcePrio: map[string]int{"user": 0, "netease": 20}}
+	legacy := mergeCandidate{mt: repository.MergeTrack{MetadataSource: "user", ExternalID: "legacy"}}
+	confirmed := mergeCandidate{mt: repository.MergeTrack{MetadataSource: "user", ExternalID: "confirmed", ConfirmedUserID: true}}
+	noID := mergeCandidate{mt: repository.MergeTrack{MetadataSource: "user"}}
+	platform := mergeCandidate{mt: repository.MergeTrack{MetadataSource: "netease", ExternalID: "track"}}
+
+	source, id := e.groupIdentity([]mergeCandidate{confirmed, noID})
+	assert.Equal(t, "user", source)
+	assert.Equal(t, "confirmed", id)
+
+	source, id = e.groupIdentity([]mergeCandidate{legacy, noID})
+	assert.Empty(t, source)
+	assert.Empty(t, id)
+
+	source, id = e.groupIdentity([]mergeCandidate{legacy, confirmed, platform})
+	assert.Equal(t, "netease", source)
+	assert.Equal(t, "track", id)
 }
 
 // registrySourcePriorities mirrors NewEngine's map build from a registry.
@@ -348,26 +368,6 @@ func registrySourcePriorities(r *metadata.Registry) map[string]int {
 		}
 	}
 	return m
-}
-
-// alignGroupMain extracts alignGroup's main-source selection so the priority
-// coupling can be asserted without a database.
-func alignGroupMain(e *Engine, members []mergeCandidate) (string, string) {
-	mainSource := ""
-	mainID := ""
-	best := 100
-	for _, c := range members {
-		if c.mt.ExternalID == "" {
-			continue
-		}
-		prio := e.sourcePriority(c.mt.MetadataSource)
-		if prio < best {
-			best = prio
-			mainSource = c.mt.MetadataSource
-			mainID = c.mt.ExternalID
-		}
-	}
-	return mainSource, mainID
 }
 
 type fakePrioSource struct {
@@ -497,6 +497,25 @@ func TestSyncVersionGroupsMainVersionUnion(t *testing.T) {
 		WithArgs("musicbrainz", "mbid-main", union, "m-1").
 		WillReturnResult(sqlmock.NewResult(0, 1))
 
-	e.syncVersionGroups(context.Background(), "lib-1")
+	e.syncVersionGroups(context.Background(), "lib-1", nil)
 	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestSyncVersionGroupsSkipsDeferredIdentity(t *testing.T) {
+	for _, deferred := range []string{"main", "secondary"} {
+		t.Run(deferred, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			defer db.Close()
+			e := &Engine{trackRepo: repository.NewTrackRepo(db)}
+			mock.ExpectQuery(regexp.QuoteMeta("FROM track_version_groups g JOIN tracks t ON t.id = g.track_id")).
+				WithArgs("lib").WillReturnRows(sqlmock.NewRows([]string{
+				"track_id", "version", "group_source", "group_id", "source", "id", "aliases",
+			}).AddRow("main", 1, "netease", "old", "musicbrainz", "mbid", `{"musicbrainz":"mbid"}`).
+				AddRow("secondary", 2, "netease", "old", "netease", "old", `{"netease":"old"}`))
+
+			e.syncVersionGroups(t.Context(), "lib", map[string]bool{deferred: true})
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
 }

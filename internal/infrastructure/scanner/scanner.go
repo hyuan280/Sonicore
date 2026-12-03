@@ -145,6 +145,9 @@ func (e *Engine) ScanLibrary(ctx context.Context, lib *domain.Library, opts Scan
 	}
 
 	seenPaths := make(map[string]bool)
+	// A failed identification could be a failed read of a user correction.
+	// Defer rewriting that track's identity in the post-scan merge as well.
+	identityDeferred := make(map[string]bool)
 	// pendingArtists collects the IDs of artists seen this scan that still
 	// lack an avatar; they are resolved in one post-scan pass after every
 	// track (and its artist associations) has been persisted.
@@ -241,11 +244,16 @@ func (e *Engine) ScanLibrary(ctx context.Context, lib *domain.Library, opts Scan
 			}
 			candidate, err := e.registry.Identify(ctx, q)
 			if err != nil {
+				if existing != nil {
+					identityDeferred[existing.ID] = true
+				}
 				if fileReplaced {
 					return recordIdentifyError(err)
 				}
 				identifyFailed = true
-				logger.Error("[scan] metadata identify error for %s: %v", path, err)
+				msg := fmt.Sprintf("metadata identify error for %s: %v", path, err)
+				logger.Error("[scan] %s", msg)
+				stats.Errors = append(stats.Errors, msg)
 			}
 			if candidate != nil {
 				identified = true
@@ -286,7 +294,7 @@ func (e *Engine) ScanLibrary(ctx context.Context, lib *domain.Library, opts Scan
 			// Apply a shared album correction to this track's links, never by
 			// renaming a shared album. Keep ambiguous multi-album links intact.
 			links := albumsByTrack[existing.ID]
-			enriched, savedArtists := ApplyEnrichment(ctx, existing, meta, enrichment, overwrite, e.trackRepo, e.artistRepo, e.albumRepo, e.entities)
+			enriched, savedArtists := ApplyEnrichment(ctx, existing, meta, enrichment, overwrite, identifyFailed, e.trackRepo, e.artistRepo, e.albumRepo, e.entities)
 			if enriched {
 				changed = true
 			}
@@ -441,7 +449,7 @@ func (e *Engine) ScanLibrary(ctx context.Context, lib *domain.Library, opts Scan
 			// external id) group so re-scans keep the primary source
 			// stable (a fresh overwrite identification of a secondary
 			// version must not re-crown the group).
-			if e.tryMergeByIdentifiedID(ctx, lib.ID, existing) {
+			if !identifyFailed && e.tryMergeByIdentifiedID(ctx, lib.ID, existing) {
 				if err := e.trackRepo.UpdateMergeFields(ctx, existing.ID, existing.MetadataSource, existing.ExternalID, existing.ExternalIDs); err != nil {
 					logger.Error("[scan] merge write error for %s: %v", existing.ID, err)
 				}
@@ -463,11 +471,6 @@ func (e *Engine) ScanLibrary(ctx context.Context, lib *domain.Library, opts Scan
 
 		year := meta.Year
 		genre := meta.Genre
-
-		metadataSource := ""
-		if enrichment != nil && enrichment.Source != "" {
-			metadataSource = enrichment.Source
-		}
 
 		// Collect performer names from ffprobe multi-artist or fallback
 		performerNames := meta.Artists
@@ -581,23 +584,22 @@ func (e *Engine) ScanLibrary(ctx context.Context, lib *domain.Library, opts Scan
 
 		title, titleSource := selectChangedTrackTitle(existing, meta, enrichment, identifyFailed, trackArtists, album.Title)
 		track := &domain.Track{
-			ID:             trackID,
-			LibraryID:      lib.ID,
-			MetadataSource: metadataSource,
-			Title:          title,
-			TitleSource:    titleSource,
-			Artists:        trackArtists,
-			Duration:       meta.Duration,
-			BitRate:        meta.BitRate,
-			SampleRate:     meta.SampleRate,
-			Channels:       meta.Channels,
-			FilePath:       path,
-			FileSize:       meta.FileSize,
-			FileFormat:     meta.FileFormat,
-			AudioCodec:     meta.AudioCodec,
-			Hash:           fileHash,
-			CreatedAt:      now,
-			UpdatedAt:      now,
+			ID:          trackID,
+			LibraryID:   lib.ID,
+			Title:       title,
+			TitleSource: titleSource,
+			Artists:     trackArtists,
+			Duration:    meta.Duration,
+			BitRate:     meta.BitRate,
+			SampleRate:  meta.SampleRate,
+			Channels:    meta.Channels,
+			FilePath:    path,
+			FileSize:    meta.FileSize,
+			FileFormat:  meta.FileFormat,
+			AudioCodec:  meta.AudioCodec,
+			Hash:        fileHash,
+			CreatedAt:   now,
+			UpdatedAt:   now,
 			Albums: []*domain.TrackAlbum{{
 				AlbumID:     album.ID,
 				TrackNumber: meta.TrackNumber,
@@ -605,25 +607,7 @@ func (e *Engine) ScanLibrary(ctx context.Context, lib *domain.Library, opts Scan
 			}},
 		}
 
-		if enrichment != nil {
-			track.SetExternalID(enrichment.TrackExternalID)
-		}
-		if meta.MBID != "" && (enrichment == nil || !enrichment.UserTrackID) {
-			// File MBID is always a MusicBrainz identifier. When no platform
-			// source has been assigned, adopt it as the primary ID under the
-			// musicbrainz namespace. When a non-MB source is active, store
-			// it as an alias so the MBID is reachable via external_ids.
-			if metadataSource == "" || metadataSource == "musicbrainz" {
-				metadataSource = "musicbrainz"
-				track.MetadataSource = "musicbrainz"
-				track.SetExternalID(meta.MBID)
-			} else if track.ExternalID != "" {
-				if track.ExternalIDs == nil {
-					track.ExternalIDs = map[string]string{}
-				}
-				track.ExternalIDs["musicbrainz"] = meta.MBID
-			}
-		}
+		applyTrackIdentity(track, meta, enrichment, false, identifyFailed)
 		if existing != nil {
 			// Old aliases can reconnect a different song to its previous group.
 			if track.ExternalID != "" && track.ExternalID == existing.ExternalID && track.MetadataSource == existing.MetadataSource && len(existing.ExternalIDs) > 0 {
@@ -732,7 +716,9 @@ func (e *Engine) ScanLibrary(ctx context.Context, lib *domain.Library, opts Scan
 		// The track is persisted; the recognized (source, external id) may
 		// already exist in the library (another version of the same song).
 		// Align to that version group and share external ids.
-		if e.tryMergeByIdentifiedID(ctx, lib.ID, track) {
+		if identifyFailed {
+			identityDeferred[track.ID] = true
+		} else if e.tryMergeByIdentifiedID(ctx, lib.ID, track) {
 			if err := e.trackRepo.UpdateMergeFields(ctx, track.ID, track.MetadataSource, track.ExternalID, track.ExternalIDs); err != nil {
 				logger.Error("[scan] merge write error for %s: %v", track.ID, err)
 			}
@@ -899,7 +885,7 @@ func (e *Engine) ScanLibrary(ctx context.Context, lib *domain.Library, opts Scan
 	if err := ctx.Err(); err != nil {
 		return stats, err
 	}
-	if err := e.mergeDuplicates(ctx, lib.ID); err != nil {
+	if err := e.mergeDuplicates(ctx, lib.ID, identityDeferred); err != nil {
 		logger.Error("[scan] duplicate merge error for %s: %v", lib.Name, err)
 	}
 

@@ -2,6 +2,7 @@ package scanner
 
 import (
 	"context"
+	"maps"
 	"strings"
 
 	"github.com/sonicore/server/internal/core/domain"
@@ -29,71 +30,56 @@ func matchArtistEnrichment(name string, enrichment *metadata.EnrichmentResult) *
 	return nil
 }
 
+// applyTrackIdentity keeps the primary ID and its source in the same namespace.
+// New, replaced and existing files use the same precedence for accepted IDs.
+func applyTrackIdentity(track *domain.Track, meta *metadata.AudioMeta, enrichment *metadata.EnrichmentResult, overwrite, identifyFailed bool) bool {
+	confirmed := enrichment != nil && enrichment.UserTrackID
+	if identifyFailed || (track.ExternalID != "" && !overwrite && !confirmed) {
+		return false
+	}
+
+	var source, id string
+	if enrichment != nil && enrichment.Source != "" && enrichment.TrackExternalID != "" {
+		source, id = enrichment.Source, enrichment.TrackExternalID
+	}
+	if !confirmed && meta.MBID != "" && (source == "" || source == "musicbrainz") {
+		source, id = "musicbrainz", meta.MBID
+	}
+	if id == "" {
+		return false
+	}
+	primaryChanged := track.MetadataSource != source || track.ExternalID != id
+	mbAliasChanged := !confirmed && source != "musicbrainz" && meta.MBID != "" && track.ExternalIDs["musicbrainz"] != meta.MBID
+	if !primaryChanged && !mbAliasChanged {
+		return false
+	}
+
+	oldSource := track.MetadataSource
+	if oldSource == "" {
+		oldSource = utils.DefaultSource
+	}
+	preserveOld := track.ExternalID != "" && oldSource != source
+	// The scan keeps a shallow snapshot of the previous track.
+	track.ExternalIDs = maps.Clone(track.ExternalIDs)
+	if track.ExternalIDs == nil && (preserveOld || mbAliasChanged) {
+		track.ExternalIDs = make(map[string]string)
+	}
+	if preserveOld {
+		track.ExternalIDs[oldSource] = track.ExternalID
+	}
+	if mbAliasChanged {
+		track.ExternalIDs["musicbrainz"] = meta.MBID
+	}
+	track.MetadataSource = source
+	track.SetExternalID(id)
+	return true
+}
+
 // ApplyEnrichment applies non-title enrichment and returns the current artist
 // snapshot if this call changed artist records or associations.
-func ApplyEnrichment(ctx context.Context, track *domain.Track, meta *metadata.AudioMeta, enrichment *metadata.EnrichmentResult, overwrite bool, trackRepo *repository.TrackRepo, artistRepo *repository.ArtistRepo, albumRepo *repository.AlbumRepo, er *metadata.EntityResolver) (changed bool, savedArtists []*domain.TrackArtist) {
-	// A file MBID only makes sense as the primary id under the musicbrainz
-	// namespace. When the track is already keyed by another source (and this
-	// scan did not re-identify it), adopting the MBID would mix namespaces
-	// into (netease, MBID); the scanner records such MBIDs as a musicbrainz
-	// alias instead.
-	if meta.MBID != "" && (enrichment == nil || !enrichment.UserTrackID) && (track.ExternalID == "" || overwrite) &&
-		(track.MetadataSource == "" || track.MetadataSource == "musicbrainz") {
-		track.SetExternalID(meta.MBID)
-		changed = true
-	}
+func ApplyEnrichment(ctx context.Context, track *domain.Track, meta *metadata.AudioMeta, enrichment *metadata.EnrichmentResult, overwrite, identifyFailed bool, trackRepo *repository.TrackRepo, artistRepo *repository.ArtistRepo, albumRepo *repository.AlbumRepo, er *metadata.EntityResolver) (changed bool, savedArtists []*domain.TrackArtist) {
+	changed = applyTrackIdentity(track, meta, enrichment, overwrite, identifyFailed)
 	if enrichment != nil {
-		// Record the producing source so later scans and the version
-		// grouping treat the external IDs correctly. An overwrite scan
-		// abandons the existing metadata and re-fills it, so the source
-		// follows the recognition result — including MusicBrainz, which
-		// lets NetEase-identified tracks rejoin the MusicBrainz version
-		// group once MB matches them. In missing mode only empty or the
-		// legacy default source is written.
-		if enrichment.Source != "" && track.MetadataSource != enrichment.Source {
-			if overwrite || enrichment.UserTrackID || track.MetadataSource == "" || track.MetadataSource == "musicbrainz" {
-				// Source switch: the current external id belongs to the old
-				// namespace. Record it as an alias under the OLD source BEFORE
-				// switching, so it survives the new primary id replacing the
-				// primary slot (SetExternalID keys the alias table on the new
-				// MetadataSource). The external_ids map is then persisted with
-				// the same row update, keeping (source, external_id) consistent
-				// and the old id reachable via aliases. An empty source means
-				// a legacy record — preserve the id under the default namespace
-				// instead of a garbage empty-key entry.
-				if track.ExternalID != "" {
-					if track.ExternalIDs == nil {
-						track.ExternalIDs = map[string]string{}
-					}
-					src := track.MetadataSource
-					if src == "" {
-						src = utils.DefaultSource
-					}
-					track.ExternalIDs[src] = track.ExternalID
-				}
-				oldSrc := track.MetadataSource
-				if oldSrc == "" {
-					oldSrc = utils.DefaultSource
-				}
-				track.MetadataSource = enrichment.Source
-				if enrichment.TrackExternalID != "" {
-					track.SetExternalID(enrichment.TrackExternalID)
-				} else if track.ExternalID != "" && oldSrc != enrichment.Source {
-					// A real namespace change with no new id: clear the old
-					// primary (already preserved as an alias above). When the
-					// old source normalizes to the new one (legacy empty →
-					// musicbrainz), the id already lives in the target
-					// namespace, so clearing it would delete the primary AND
-					// its just-written same-key alias together.
-					track.SetExternalID("")
-				}
-				changed = true
-			}
-		}
-		if enrichment.TrackExternalID != "" && (track.ExternalID == "" || overwrite || enrichment.UserTrackID) {
-			track.SetExternalID(enrichment.TrackExternalID)
-			changed = true
-		}
 		if len(enrichment.Artists) > 0 {
 			trackArtists, err := trackRepo.LoadTrackArtists(ctx, track.ID)
 			if err != nil {

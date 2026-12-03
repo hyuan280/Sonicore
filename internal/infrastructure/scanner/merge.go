@@ -12,6 +12,7 @@ import (
 	"github.com/sonicore/server/internal/infrastructure/logger"
 	"github.com/sonicore/server/internal/infrastructure/metadata"
 	"github.com/sonicore/server/internal/infrastructure/repository"
+	"github.com/sonicore/server/pkg/utils"
 )
 
 // resolveVersions groups tracks by (metadata_source, external_id) and sets
@@ -255,13 +256,6 @@ func (e *Engine) tryMergeByIdentifiedID(ctx context.Context, libraryID string, t
 	if existing == nil {
 		return false
 	}
-	// A match via the alias table may leave existing without a primary id.
-	// Aligning then would copy that empty id onto the freshly identified
-	// track, clearing its valid primary identity — so only align when the
-	// existing track actually carries one.
-	if existing.ExternalID == "" {
-		return false
-	}
 	mainSource := existing.MetadataSource
 	ids := mergeExternalIDs(existing.ExternalIDs, track.ExternalIDs)
 	ids[source] = track.ExternalID
@@ -301,15 +295,15 @@ type mergeCandidate struct {
 // Phase 1 (text match): tracks that already belong to a version group and
 // are not the group's main version (version=1) are skipped; the remaining
 // tracks are sorted by (title, album, artists) and adjacent tracks with an
-// identical normalized key merge into one group whose main source (lowest
-// source priority) and merged external ids are written back.
+// identical normalized key align to the best platform identity or an
+// owner-confirmed user identity, and share their merged external ids.
 //
 // Phase 2 (group sync, incremental): for every existing version group the
 // main version's current (source, external id) is propagated to its other
 // members and every member's external_ids is completed to the group-wide
 // union. Only members whose values differ are written.
 
-func (e *Engine) mergeDuplicates(ctx context.Context, libraryID string) error {
+func (e *Engine) mergeDuplicates(ctx context.Context, libraryID string, identityDeferred map[string]bool) error {
 	tracks, err := e.trackRepo.LoadMergeCandidates(ctx, libraryID)
 	if err != nil {
 		return fmt.Errorf("load merge candidates: %w", err)
@@ -325,6 +319,9 @@ func (e *Engine) mergeDuplicates(ctx context.Context, libraryID string) error {
 	// Phase 1: only main versions (version=1) and ungrouped tracks compare.
 	var cands []mergeCandidate
 	for _, mt := range tracks {
+		if identityDeferred[mt.ID] {
+			continue
+		}
 		if inGroup[mt.ID] && mt.Version > 1 {
 			continue // secondary versions never participate in comparison
 		}
@@ -358,34 +355,46 @@ func (e *Engine) mergeDuplicates(ctx context.Context, libraryID string) error {
 
 	// Phase 2: propagate main-version source to secondary versions and
 	// complete external_ids group-wide.
-	e.syncVersionGroups(ctx, libraryID)
+	e.syncVersionGroups(ctx, libraryID, identityDeferred)
 	return nil
 }
 
-// alignGroup writes the main source and merged external ids to every member
-// of a newly formed group (incremental: only differing members are written).
-
-func (e *Engine) alignGroup(ctx context.Context, members []mergeCandidate) {
-	if len(members) < 2 {
-		return
-	}
-	// Main source = lowest source priority among members carrying an id.
-	mainSource := ""
-	mainID := ""
+// groupIdentity prefers a usable platform identity. An owner-confirmed user
+// identity can seed a group when no platform identity is available.
+func (e *Engine) groupIdentity(members []mergeCandidate) (source, id string) {
+	var userID string
 	best := 100
 	for _, c := range members {
 		if c.mt.ExternalID == "" {
 			continue
 		}
+		if c.mt.MetadataSource == utils.DefaultSource {
+			if c.mt.ConfirmedUserID && userID == "" {
+				userID = c.mt.ExternalID
+			}
+			continue
+		}
 		prio := e.sourcePriority(c.mt.MetadataSource)
 		if prio < best {
 			best = prio
-			mainSource = c.mt.MetadataSource
-			mainID = c.mt.ExternalID
+			source, id = c.mt.MetadataSource, c.mt.ExternalID
 		}
 	}
+	if source == "" && userID != "" {
+		return utils.DefaultSource, userID
+	}
+	return source, id
+}
+
+// alignGroup writes the main source and merged external ids to every member
+// of a newly formed group (incremental: only differing members are written).
+func (e *Engine) alignGroup(ctx context.Context, members []mergeCandidate) {
+	if len(members) < 2 {
+		return
+	}
+	mainSource, mainID := e.groupIdentity(members)
 	if mainSource == "" {
-		return // no member carries any external id; nothing to align
+		return // no member carries an eligible external identity
 	}
 	ids := make(map[string]string)
 	for _, c := range members {
@@ -412,7 +421,7 @@ func (e *Engine) alignGroup(ctx context.Context, members []mergeCandidate) {
 // (version=1) and completes external_ids to the group-wide union. Only
 // members whose values differ are written. All members are loaded in one
 // query (no per-member version lookup or FindByID).
-func (e *Engine) syncVersionGroups(ctx context.Context, libraryID string) {
+func (e *Engine) syncVersionGroups(ctx context.Context, libraryID string, identityDeferred map[string]bool) {
 	rows, err := e.trackRepo.LoadVersionGroupMembers(ctx, libraryID)
 	if err != nil {
 		logger.Info("[scan] load version group members: %v", err)
@@ -443,7 +452,7 @@ func (e *Engine) syncVersionGroups(ctx context.Context, libraryID string) {
 				break
 			}
 		}
-		if mainID == "" {
+		if mainID == "" || identityDeferred[mainID] {
 			continue
 		}
 		// The group key in track_version_groups records the source from the
@@ -473,7 +482,7 @@ func (e *Engine) syncVersionGroups(ctx context.Context, libraryID string) {
 		groupExternalIDs := make(map[string]string)
 		for i := range members {
 			m := &members[i]
-			if m.TrackID == mainID {
+			if m.TrackID == mainID || identityDeferred[m.TrackID] {
 				continue
 			}
 			groupExternalIDs = mergeExternalIDs(groupExternalIDs, m.ExternalIDs)
@@ -493,7 +502,7 @@ func (e *Engine) syncVersionGroups(ctx context.Context, libraryID string) {
 		// all members immediately instead of converging on a later scan.
 		for i := range members {
 			m := &members[i]
-			if m.TrackID == mainID {
+			if m.TrackID == mainID || identityDeferred[m.TrackID] {
 				continue
 			}
 			merged := mergeExternalIDs(ids, groupExternalIDs)

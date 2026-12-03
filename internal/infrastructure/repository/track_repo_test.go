@@ -16,6 +16,33 @@ import (
 	"github.com/sonicore/server/internal/core/domain"
 )
 
+func TestFindByExternalIDFiltersBeforeChoosingMainVersion(t *testing.T) {
+	db, mock := newMockDB(t)
+	now := time.Now()
+	mock.ExpectQuery(regexp.QuoteMeta(`WHERE library_id = $1 AND id != $4 AND external_id <> ''
+		   AND (metadata_source <> $6 OR $2 = $6) AND (
+		   (metadata_source = $2 AND external_id = $3) OR
+		   external_ids @> $5::jsonb
+		 )
+		 ORDER BY (version = 1) DESC, version ASC, created_at ASC
+		 LIMIT 1`)).
+		WithArgs("lib", "musicbrainz", "mbid", "new-track", `{"musicbrainz":"mbid"}`, "user").
+		WillReturnRows(sqlmock.NewRows([]string{
+			"id", "library_id", "title", "cover_image_id", "duration", "bit_rate", "sample_rate", "channels",
+			"file_path", "file_size", "file_format", "audio_codec", "external_id", "metadata_source", "external_ids", "acoust_id",
+			"hash", "lyrics_mask", "lyrics_offset", "heat", "play_count", "last_played_at", "metadata", "version", "version_label",
+			"created_at", "updated_at", "title_source",
+		}).AddRow("netease-track", "lib", "Song", nil, 180, 320, 44100, 2,
+			"song.mp3", 1000, "mp3", "mp3", "123", "netease", `{"musicbrainz":"mbid"}`, "",
+			"hash", 0, 0, 0, 0, nil, nil, 2, "", now, now, "embedded"))
+
+	track, err := NewTrackRepo(db).FindByExternalID(t.Context(), "lib", "musicbrainz", "mbid", "new-track")
+	require.NoError(t, err)
+	require.NotNil(t, track)
+	assert.Equal(t, "netease-track", track.ID)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
 func TestUpdateFromScanChecksPreviousTitle(t *testing.T) {
 	for _, count := range []int64{0, 1} {
 		db, mock := newMockDB(t)
@@ -119,6 +146,24 @@ func TestUpdateFromScanDetachesReplacedRecording(t *testing.T) {
 	require.NoError(t, NewTrackRepo(db).UpdateFromScan(t.Context(), &track, previous))
 	require.Zero(t, track.Version)
 	require.Empty(t, track.VersionLabel)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestUpdateFromScanDetachesWhenExternalSourceChanges(t *testing.T) {
+	db, mock := newMockDB(t)
+	previous := &domain.Track{ID: "track", Hash: "same-file", MetadataSource: "user", ExternalID: "123", Version: 2, VersionLabel: "Live"}
+	track := *previous
+	track.MetadataSource = "netease"
+	mock.ExpectBegin()
+	mock.ExpectExec(regexp.QuoteMeta(`WHERE id=$18`)).
+		WithArgs(track.Duration, track.BitRate, track.SampleRate, track.Channels, track.FilePath, track.FileSize, track.FileFormat, track.AudioCodec,
+			"123", "netease", sqlmock.AnyArg(), track.AcoustID, track.Hash, track.LyricsMask, track.Metadata, 0, "Live", track.ID, sqlmock.AnyArg()).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(regexp.QuoteMeta(`DELETE FROM track_version_groups WHERE track_id = $1`)).WithArgs(track.ID).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+	require.NoError(t, NewTrackRepo(db).UpdateFromScan(t.Context(), &track, previous))
+	require.Zero(t, track.Version)
+	require.Equal(t, "Live", track.VersionLabel)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 

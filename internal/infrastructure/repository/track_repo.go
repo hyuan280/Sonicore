@@ -11,6 +11,7 @@ import (
 
 	"github.com/sonicore/server/internal/core/domain"
 	"github.com/sonicore/server/internal/infrastructure/lyrics"
+	"github.com/sonicore/server/pkg/utils"
 )
 
 type TrackRepo struct {
@@ -576,7 +577,7 @@ func (r *TrackRepo) UpdateFromScan(ctx context.Context, track, previous *domain.
 		// Labels describe the file; let version resolution derive a fresh one.
 		next.VersionLabel = ""
 	}
-	if scanReplacementChangesIdentity(&next, previous) {
+	if scanChangesIdentity(&next, previous) {
 		next.Version = 0
 	}
 	if err := r.update(ctx, &next, next.Title != previous.Title || next.TitleSource != previous.TitleSource, previous); err != nil {
@@ -586,8 +587,8 @@ func (r *TrackRepo) UpdateFromScan(ctx context.Context, track, previous *domain.
 	return nil
 }
 
-func scanReplacementChangesIdentity(track, previous *domain.Track) bool {
-	return previous != nil && track.Hash != previous.Hash &&
+func scanChangesIdentity(track, previous *domain.Track) bool {
+	return previous != nil &&
 		(track.ExternalID != previous.ExternalID ||
 			(track.ExternalID != "" && sourceOrDefault(track.MetadataSource) != sourceOrDefault(previous.MetadataSource)))
 }
@@ -604,7 +605,8 @@ func (r *TrackRepo) update(ctx context.Context, track *domain.Track, writeTitle 
 	// A different file at the same path gets a fresh set of artist and
 	// album links. Commit both with the new hash so a failed rebuild can retry.
 	fileReplaced := previous != nil && track.Hash != previous.Hash
-	if scanReplacementChangesIdentity(track, previous) {
+	// Detach before group synchronization can restore the previous identity.
+	if scanChangesIdentity(track, previous) {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM track_version_groups WHERE track_id = $1`, track.ID); err != nil {
 			return err
 		}
@@ -1060,20 +1062,20 @@ func scanTrackWithExtID(scanner interface {
 
 // MergeTrack is a lightweight track projection for the duplicate-merge pass.
 type MergeTrack struct {
-	ID             string
-	Title          string
-	Artists        string // \x1f-separated, ordered (unit separator cannot appear in names)
-	Albums         string // \x1f-separated, ordered (unit separator cannot appear in titles)
-	MetadataSource string
-	ExternalID     string
-	ExternalIDs    map[string]string
-	Version        int
+	ID              string
+	Title           string
+	Artists         string // \x1f-separated, ordered (unit separator cannot appear in names)
+	Albums          string // \x1f-separated, ordered (unit separator cannot appear in titles)
+	MetadataSource  string
+	ExternalID      string
+	ExternalIDs     map[string]string
+	Version         int
+	ConfirmedUserID bool // primary user identity confirmed by the library owner for this file hash
 }
 
-// FindByExternalID locates the track in the library whose primary id or
-// external_ids map holds the given (source, externalID) pair, preferring the
-// group's main version (version=1) and excluding excludeID (the track being
-// identified). Returns nil when no existing track carries the id.
+// FindByExternalID finds an eligible alignment target by primary ID or alias,
+// preferring version 1. Targets need a primary ID, and a platform identity
+// never aligns to the default source just because an alias matches.
 func (r *TrackRepo) FindByExternalID(ctx context.Context, libraryID, source, externalID, excludeID string) (*domain.Track, error) {
 	extJSON, err := externalIDsJSON(map[string]string{source: externalID})
 	if err != nil {
@@ -1086,13 +1088,14 @@ func (r *TrackRepo) FindByExternalID(ctx context.Context, libraryID, source, ext
 		 file_path, file_size, file_format, audio_codec, external_id, metadata_source, external_ids, acoust_id, hash,
 		 lyrics_mask, lyrics_offset, heat, play_count, last_played_at, metadata, version, version_label, created_at, updated_at, title_source
 		 FROM tracks
-		 WHERE library_id = $1 AND id != $4 AND (
+		 WHERE library_id = $1 AND id != $4 AND external_id <> ''
+		   AND (metadata_source <> $6 OR $2 = $6) AND (
 		   (metadata_source = $2 AND external_id = $3) OR
 		   external_ids @> $5::jsonb
 		 )
 		 ORDER BY (version = 1) DESC, version ASC, created_at ASC
 		 LIMIT 1`,
-		libraryID, source, externalID, excludeID, extJSON)
+		libraryID, source, externalID, excludeID, extJSON, utils.DefaultSource)
 	t, err := scanTrack(row)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -1189,8 +1192,14 @@ func (r *TrackRepo) LoadMergeCandidates(ctx context.Context, libraryID string) (
 		 )
 		 SELECT t.id, t.title, t.metadata_source, t.external_id, t.external_ids, t.version,
 		        COALESCE(arts.artists, '') AS artists,
-		        COALESCE(albs.albums, '') AS albums
+		        COALESCE(albs.albums, '') AS albums,
+		        t.metadata_source = 'user' AND t.external_id <> '' AND t.hash <> '' AND EXISTS (
+		            SELECT 1 FROM user_metadata u
+		            WHERE u.user_id = l.owner_id AND u.file_hash = t.hash
+		              AND u.metadata_source = t.metadata_source AND u.external_id = t.external_id
+		        ) AS confirmed_user_id
 		 FROM tracks t
+		 JOIN libraries l ON l.id = t.library_id
 		 LEFT JOIN arts ON arts.track_id = t.id
 		 LEFT JOIN albs ON albs.track_id = t.id
 		 WHERE t.library_id = $1`, libraryID)
@@ -1203,7 +1212,7 @@ func (r *TrackRepo) LoadMergeCandidates(ctx context.Context, libraryID string) (
 	for rows.Next() {
 		var mt MergeTrack
 		var extIDs []byte
-		if err := rows.Scan(&mt.ID, &mt.Title, &mt.MetadataSource, &mt.ExternalID, &extIDs, &mt.Version, &mt.Artists, &mt.Albums); err != nil {
+		if err := rows.Scan(&mt.ID, &mt.Title, &mt.MetadataSource, &mt.ExternalID, &extIDs, &mt.Version, &mt.Artists, &mt.Albums, &mt.ConfirmedUserID); err != nil {
 			return nil, err
 		}
 		if err := parseExternalIDs(extIDs, &mt.ExternalIDs); err != nil {
