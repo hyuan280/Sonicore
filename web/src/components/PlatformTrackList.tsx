@@ -42,7 +42,7 @@ export default function PlatformTrackList({
             <span className="w-24 shrink-0 text-center hidden sm:block">
               {t("trackTable.artist")}
             </span>
-            <span className="min-w-[120px] max-w-[280px] shrink-0 text-center hidden sm:block">
+            <span className="w-[120px] shrink-0 text-center hidden sm:block">
               {t("trackTable.album")}
             </span>
             <span className="w-16 shrink-0 text-center">
@@ -107,8 +107,11 @@ export default function PlatformTrackList({
                   tr.artist
                 )}
               </span>
-              <span className="min-w-[120px] max-w-[280px] shrink-0 text-center hidden sm:block">
-                <span className="text-sm text-zinc-500 truncate">{tr.album || ""}</span>
+              <span
+                className="w-[120px] shrink-0 truncate text-center text-sm text-zinc-500 hidden sm:block"
+                title={tr.album}
+              >
+                {tr.album}
               </span>
               <span className="w-16 shrink-0 text-center text-sm text-zinc-400">
                 {tr.duration !== undefined && tr.duration !== null

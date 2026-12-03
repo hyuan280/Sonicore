@@ -626,7 +626,7 @@ export default function TrackTable({
               </span>
             )}
             {showAlbum && (
-              <span className="min-w-[120px] max-w-[280px] shrink-0 text-center hidden sm:block">
+              <span className="w-[120px] shrink-0 text-center hidden sm:block">
                 {t("trackTable.album")}
               </span>
             )}
@@ -650,6 +650,7 @@ export default function TrackTable({
           const tId = t.trackId || t.id;
           const isCurrent = currentTrackId === tId;
           const displayIdx = displayOffset + i;
+          const album = t.albums?.[0];
           return (
             <div
               key={t.id}
@@ -748,19 +749,20 @@ export default function TrackTable({
                   </span>
                 )}
                 {showAlbum && (
-                  <span className="min-w-[120px] max-w-[280px] shrink-0 text-center hidden sm:block">
-                    {t.albums?.[0]?.id ? (
+                  <span
+                    className="w-[120px] shrink-0 truncate text-center text-sm text-zinc-500 hidden sm:block"
+                    title={album?.title}
+                  >
+                    {album?.id ? (
                       <Link
-                        to={`${ROUTES.albums}/${t.albums[0].id}`}
-                        className="text-sm text-zinc-500 truncate hover:text-white transition-colors"
+                        to={`${ROUTES.albums}/${album.id}`}
+                        className="hover:text-white transition-colors"
                         onClick={(e) => e.stopPropagation()}
                       >
-                        {t.albums[0].title || ""}
+                        {album.title}
                       </Link>
                     ) : (
-                      <span className="text-sm text-zinc-500 truncate">
-                        {t.albums?.[0]?.title || ""}
-                      </span>
+                      album?.title
                     )}
                   </span>
                 )}
