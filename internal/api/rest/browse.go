@@ -82,8 +82,9 @@ func (h *DataHandler) Tracks(w http.ResponseWriter, r *http.Request) {
 
 	var allTracks []domain.Track
 	var err error
-	manage := r.URL.Query().Get("manage") == "1"
-	if libID := r.URL.Query().Get("libId"); libID != "" {
+	query := r.URL.Query()
+	manage := query.Get("manage") == "1"
+	if libID := query.Get("libId"); libID != "" {
 		allowed := false
 		if manage {
 			allowed = middleware.CanManageTrackMetadata(r.Context())
@@ -94,7 +95,23 @@ func (h *DataHandler) Tracks(w http.ResponseWriter, r *http.Request) {
 			writeCodedError(w, http.StatusForbidden, domain.ErrLibAccessDenied)
 			return
 		}
-		allTracks, err = h.trackRepo.FindByLibraryID(r.Context(), libID)
+		if manage {
+			filters := repository.ManagedTrackFilters{
+				NoSource:      query.Get("no_source") == "1",
+				MissingLyrics: query.Get("missing_lyrics") == "1",
+				MissingCover:  query.Get("missing_cover") == "1",
+				MissingArtist: query.Get("missing_artist") == "1",
+				MissingAlbum:  query.Get("missing_album") == "1",
+			}
+			for source := range strings.SplitSeq(query.Get("sources"), ",") {
+				if source = strings.ToLower(strings.TrimSpace(source)); source != "" {
+					filters.Sources = append(filters.Sources, source)
+				}
+			}
+			allTracks, err = h.trackRepo.FindManagedByLibrary(r.Context(), libID, filters)
+		} else {
+			allTracks, err = h.trackRepo.FindByLibraryID(r.Context(), libID)
+		}
 	} else if manage {
 		writeCodedError(w, http.StatusBadRequest, domain.ErrInvalidBody)
 		return
@@ -111,8 +128,8 @@ func (h *DataHandler) Tracks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	showAll := r.URL.Query().Get("all") == "1"
-	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	showAll := query.Get("all") == "1"
+	q := strings.TrimSpace(query.Get("q"))
 	qLower := strings.ToLower(q)
 
 	var filtered []domain.Track
@@ -126,7 +143,7 @@ func (h *DataHandler) Tracks(w http.ResponseWriter, r *http.Request) {
 		filtered = append(filtered, t)
 	}
 
-	sortBy := r.URL.Query().Get("sort")
+	sortBy := query.Get("sort")
 	if manage {
 		sortBy = "title"
 	}

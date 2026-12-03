@@ -244,6 +244,17 @@
     "noJukeboxesHint": "No jukeboxes configured. Create one first.",
     "disabled": "Disabled",
     "loadingTracks": "Loading tracks...",
+    "trackFilters": {
+      "title": "Filters",
+      "sources": "Data sources (match any)",
+      "no_source": "No data source",
+      "missing": "Missing fields (match all)",
+      "missing_lyrics": "No available lyrics",
+      "missing_cover": "No cover art",
+      "missing_artist": "No artist / unknown artist",
+      "missing_album": "No album / unknown album",
+      "clear": "Clear filters"
+    },
     "failedToLoadJukebox": "Failed to load jukebox settings",
     "failedToSaveJukebox": "Failed to save jukebox setting",
     "searchFailed": "Search failed",

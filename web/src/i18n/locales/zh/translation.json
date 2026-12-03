@@ -244,6 +244,17 @@
     "noJukeboxesHint": "未配置点唱机。请先创建一个。",
     "disabled": "已禁用",
     "loadingTracks": "加载曲目...",
+    "trackFilters": {
+      "title": "筛选",
+      "sources": "数据源（任一匹配）",
+      "no_source": "无数据源",
+      "missing": "缺失项（全部满足）",
+      "missing_lyrics": "无可用歌词",
+      "missing_cover": "无封面",
+      "missing_artist": "无艺术家／未知艺术家",
+      "missing_album": "无专辑／未知专辑",
+      "clear": "清除筛选"
+    },
     "failedToLoadJukebox": "加载点唱机设置失败",
     "failedToSaveJukebox": "保存点唱机设置失败",
     "searchFailed": "搜索失败",

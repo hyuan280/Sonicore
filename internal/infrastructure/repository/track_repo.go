@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/lib/pq"
 
@@ -157,6 +158,8 @@ func (r *TrackRepo) BatchCreate(ctx context.Context, tracks []domain.Track) erro
 	return tx.Commit()
 }
 
+const trackAlbumOrder = `ta.sort_order NULLS LAST, ta.disc_number, ta.track_number, ta.album_id`
+
 func (r *TrackRepo) LoadTrackAlbums(ctx context.Context, trackID string) ([]*domain.TrackAlbum, error) {
 	rows, err := r.db.QueryContext(ctx,
 		`SELECT ta.track_id, ta.album_id, ta.track_number, ta.disc_number,
@@ -164,7 +167,7 @@ func (r *TrackRepo) LoadTrackAlbums(ctx context.Context, trackID string) ([]*dom
 		 FROM track_albums ta
 		 JOIN albums al ON al.id = ta.album_id
 		 WHERE ta.track_id = $1
-		 ORDER BY ta.sort_order NULLS LAST, ta.disc_number, ta.track_number, ta.album_id`, trackID)
+		 ORDER BY `+trackAlbumOrder, trackID)
 	if err != nil {
 		return nil, err
 	}
@@ -191,7 +194,7 @@ func (r *TrackRepo) LoadTrackAlbumsBulk(ctx context.Context, trackIDs []string) 
 		 FROM track_albums ta
 		 JOIN albums al ON al.id = ta.album_id
 		 WHERE ta.track_id = ANY($1)
-		 ORDER BY ta.track_id, ta.sort_order NULLS LAST, ta.disc_number, ta.track_number, ta.album_id`, pq.Array(trackIDs))
+		 ORDER BY ta.track_id, `+trackAlbumOrder, pq.Array(trackIDs))
 	if err != nil {
 		return nil, err
 	}
@@ -387,16 +390,77 @@ func (r *TrackRepo) LoadTrackArtistsBulk(ctx context.Context, trackIDs []string)
 }
 
 func (r *TrackRepo) FindByLibraryID(ctx context.Context, libraryIDs ...string) ([]domain.Track, error) {
+	return r.findByLibrary(ctx, libraryIDs, ManagedTrackFilters{})
+}
+
+type ManagedTrackFilters struct {
+	Sources       []string
+	NoSource      bool
+	MissingLyrics bool
+	MissingCover  bool
+	MissingArtist bool
+	MissingAlbum  bool
+}
+
+func (r *TrackRepo) FindManagedByLibrary(ctx context.Context, libraryID string, filters ManagedTrackFilters) ([]domain.Track, error) {
+	return r.findByLibrary(ctx, []string{libraryID}, filters)
+}
+
+func (r *TrackRepo) findByLibrary(ctx context.Context, libraryIDs []string, filters ManagedTrackFilters) ([]domain.Track, error) {
 	if len(libraryIDs) == 0 {
 		return nil, nil
 	}
-	rows, err := r.db.QueryContext(ctx,
-		`SELECT id, library_id, title,
+	query := `SELECT id, library_id, title,
 		 cover_image_id,
 		 duration, bit_rate, sample_rate, channels,
 		 file_path, file_size, file_format, audio_codec, external_id, metadata_source, external_ids, acoust_id, hash,
 		 lyrics_mask, lyrics_offset, heat, play_count, last_played_at, metadata, version, version_label, created_at, updated_at, title_source
-		 FROM tracks WHERE library_id = ANY($1)`, pq.Array(libraryIDs))
+		 FROM tracks WHERE library_id = ANY($1)`
+	args := []any{pq.Array(libraryIDs)}
+	if filters.NoSource || len(filters.Sources) > 0 {
+		// The local user namespace is a fallback, not an external data source.
+		// An external identity can be stored as either the primary ID or an alias.
+		sources := `SELECT metadata_source AS source WHERE external_id <> ''
+			UNION ALL
+			SELECT key FROM jsonb_each_text(NULLIF(external_ids, 'null'::jsonb)) WHERE value <> ''`
+		available := `SELECT 1 FROM (` + sources + `) AS identities WHERE source NOT IN ('', $2)`
+		args = append(args, utils.DefaultSource)
+		var matches []string
+		if filters.NoSource {
+			matches = append(matches, `NOT EXISTS (`+available+`)`)
+		}
+		if len(filters.Sources) > 0 {
+			matches = append(matches, `EXISTS (`+available+` AND source = ANY($3))`)
+			args = append(args, pq.Array(filters.Sources))
+		}
+		query += ` AND (` + strings.Join(matches, ` OR `) + `)`
+	}
+	if filters.MissingLyrics {
+		query += ` AND lyrics_mask = 0`
+	}
+	if filters.MissingCover {
+		query += ` AND cover_image_id IS NULL`
+	}
+	if filters.MissingArtist {
+		args = append(args, domain.UnknownArtistName)
+		// Match the list: show performers when present, otherwise all credits.
+		query += fmt.Sprintf(` AND NOT EXISTS (
+			SELECT 1 FROM track_artists ta JOIN artists a ON a.id = ta.artist_id
+			WHERE ta.track_id = tracks.id AND BTRIM(a.name) NOT IN ('', $%d)
+			AND (ta.role = 'performer' OR NOT EXISTS (
+				SELECT 1 FROM track_artists performer
+				WHERE performer.track_id = tracks.id AND performer.role = 'performer'
+			))
+		)`, len(args))
+	}
+	if filters.MissingAlbum {
+		args = append(args, domain.UnknownAlbumName)
+		query += fmt.Sprintf(` AND COALESCE((
+			SELECT BTRIM(a.title) FROM track_albums ta JOIN albums a ON a.id = ta.album_id
+			WHERE ta.track_id = tracks.id ORDER BY %s LIMIT 1
+		), '') IN ('', $%d)`, trackAlbumOrder, len(args))
+	}
+	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

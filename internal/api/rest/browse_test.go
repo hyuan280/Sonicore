@@ -105,6 +105,32 @@ func TestDataTracksManagementUsesSitePermission(t *testing.T) {
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
+func TestDataTracksManagementCombinesFiltersAndSearchBeforePagination(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	t.Cleanup(func() { db.Close() })
+	h := NewDataHandler(db)
+	req := httptest.NewRequest(http.MethodGet, "/api/data/tracks?libId=lib-001&manage=1&all=1&sources=musicbrainz,netease&no_source=1&missing_lyrics=1&missing_cover=1&missing_artist=1&missing_album=1&q=song&page=3&per_page=1", nil)
+	ctx := contextWithRole(contextWithUserID(req.Context(), "admin"), "admin")
+	rows := sqlmock.NewRows([]string{"id", "library_id", "title", "cover_image_id",
+		"duration", "bit_rate", "sample_rate", "channels", "file_path", "file_size", "file_format", "audio_codec",
+		"external_id", "metadata_source", "external_ids", "acoust_id", "hash", "lyrics_mask", "lyrics_offset",
+		"heat", "play_count", "last_played_at", "metadata", "version", "version_label", "created_at", "updated_at", "title_source"})
+	now := time.Now()
+	for _, title := range []string{"Song A", "Song B", "Other"} {
+		rows.AddRow(title, "lib-001", title, nil, 200, 128000, 44100, 2, "/m/a.mp3", 8, "mp3", "mp3",
+			"", "user", "{}", "", "h", 0, 0, 0, 0, nil, nil, 2, "", now, now, "")
+	}
+	mock.ExpectQuery(`FROM tracks WHERE library_id = ANY\(\$1\).*NOT EXISTS.*OR EXISTS.*source = ANY\(\$3\).*AND lyrics_mask = 0 AND cover_image_id IS NULL.*FROM track_artists.*\$4.*ta.role = 'performer' OR NOT EXISTS .*performer.role = 'performer'.*FROM track_albums.*ORDER BY ta.sort_order NULLS LAST, ta.disc_number, ta.track_number, ta.album_id LIMIT 1.*\$5`).
+		WithArgs(`{"lib-001"}`, "user", `{"musicbrainz","netease"}`, "Unknown Artist", "Unknown Album").
+		WillReturnRows(rows)
+	rec := httptest.NewRecorder()
+	h.Tracks(rec, req.WithContext(ctx))
+	require.NoError(t, mock.ExpectationsWereMet())
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.JSONEq(t, `{"items":[],"page":3,"per_page":1,"total":2}`, rec.Body.String())
+}
+
 func TestDataTracksByLibrary(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	require.NoError(t, err)

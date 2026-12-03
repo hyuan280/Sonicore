@@ -93,19 +93,22 @@ func (h *MetadataHandler) newMBClient(ctx context.Context) *metadata.MBClient {
 
 // newRegistry assembles the recognition chain from the latest settings.
 func (h *MetadataHandler) newRegistry(ctx context.Context) *metadata.Registry {
+	sources := h.platformSources(ctx)
+	sources = append(sources, metadata.NewUserSource(h.umRepo))
+	return metadata.BuildRegistry(sources...)
+}
+
+func (h *MetadataHandler) platformSources(ctx context.Context) []port.MetadataSource {
 	mbCfg := h.mbConfig(ctx)
 
 	neteaseEnabled := h.neteaseEnabled
 	if enabled, err := h.settingsRepo.Get(ctx, repository.CategorySource, "netease.enabled"); err == nil && enabled != "" {
 		neteaseEnabled = enabled == "true"
 	}
-	var sources []port.MetadataSource
-	sources = append(sources, metadata.NewMBSource(mbCfg))
-	if neteaseEnabled && h.neteaseProvider != nil {
-		sources = append(sources, metadata.NewNeteaseSource(h.neteaseProvider, true))
+	return []port.MetadataSource{
+		metadata.NewMBSource(mbCfg),
+		metadata.NewNeteaseSource(h.neteaseProvider, neteaseEnabled && h.neteaseProvider != nil),
 	}
-	sources = append(sources, metadata.NewUserSource(h.umRepo))
-	return metadata.BuildRegistry(sources...)
 }
 
 // lookupEnrichment resolves an external ID through the registry. The caller
@@ -1545,15 +1548,17 @@ func (h *MetadataHandler) findOrCreateArtist(ctx context.Context, name string, e
 }
 
 func (h *MetadataHandler) ListSources(w http.ResponseWriter, r *http.Request) {
-	reg := h.newRegistry(r.Context())
+	platformSources := h.platformSources(r.Context())
 	var sources []map[string]string
-	for _, s := range reg.Sources() {
-		if s.Name() == "user" {
-			continue
-		}
+	for _, s := range metadata.BuildRegistry(platformSources...).Sources() {
 		sources = append(sources, map[string]string{"name": s.Name(), "label": s.Label()})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"sources": sources})
+	// Saved references remain filterable even when their provider is disabled.
+	filterSources := make([]map[string]string, 0, len(platformSources))
+	for _, s := range platformSources {
+		filterSources = append(filterSources, map[string]string{"name": s.Name(), "label": s.Label()})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"sources": sources, "filter_sources": filterSources})
 }
 
 func sourceOrDefaultSource(s string) string {

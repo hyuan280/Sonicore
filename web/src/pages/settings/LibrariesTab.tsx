@@ -40,6 +40,7 @@ import {
   ChevronRight,
   ChevronDown,
   FileText,
+  Funnel,
 } from "lucide-react";
 import { formatDuration, performerNames } from "../../lib/utils";
 import ArtistLink from "../../components/ArtistLink";
@@ -47,6 +48,15 @@ import ArtistSelector, { type SelectedArtist } from "../../components/ArtistSele
 import ExtIDEditor from "../../components/ExtIDEditor";
 import DirectoryPicker from "../../components/DirectoryPicker";
 import { usePerPage } from "../../hooks/usePerPage";
+
+const missingTrackFilters = [
+  "missing_lyrics",
+  "missing_cover",
+  "missing_artist",
+  "missing_album",
+] as const;
+type TrackFilter = "no_source" | (typeof missingTrackFilters)[number];
+type MetadataSource = { name: string; label: string };
 
 export default function LibrariesTab() {
   const { t } = useTranslation();
@@ -90,11 +100,20 @@ export default function LibrariesTab() {
   const [scanOverwrite, setScanOverwrite] = useState(false);
   const [manageLib, setManageLib] = useState<ManagedLibrary | null>(null);
   const [manageTracks, setManageTracks] = useState<ManageTrack[]>([]);
-  const [availableSources, setAvailableSources] = useState<{ name: string; label: string }[]>([]);
+  const [availableSources, setAvailableSources] = useState<MetadataSource[]>([]);
+  const [filterSources, setFilterSources] = useState<MetadataSource[]>([]);
   const [managePage, setManagePage] = useState(1);
   const [managePerPage, setManagePerPage] = usePerPage("manage", 20);
   const [manageTotal, setManageTotal] = useState(0);
   const [manageSearch, setManageSearch] = useState("");
+  const [appliedSearch, setAppliedSearch] = useState("");
+  const [manageRefreshRevision, setManageRefreshRevision] = useState(0);
+  const [sourceFilters, setSourceFilters] = useState<string[]>([]);
+  const [trackFilters, setTrackFilters] = useState<TrackFilter[]>([]);
+  const filterCount = sourceFilters.length + trackFilters.length;
+  const managePanelRef = useRef<HTMLDivElement>(null);
+  const filterMenuRef = useRef<HTMLDetailsElement>(null);
+  const [filterPanelLayout, setFilterPanelLayout] = useState({ above: false, maxHeight: 0 });
   const [manageLoading, setManageLoading] = useState(false);
   const [managePageEditing, setManagePageEditing] = useState(false);
   const [manageEditValue, setManageEditValue] = useState("");
@@ -111,13 +130,47 @@ export default function LibrariesTab() {
   const loadSeqRef = useRef(0);
   const searchSeqRef = useRef(0);
 
+  const positionFilterPanel = useCallback(() => {
+    const menu = filterMenuRef.current;
+    const managePanel = managePanelRef.current;
+    if (!menu?.open || !managePanel) return;
+
+    const { top, bottom } = menu.getBoundingClientRect();
+    const panel = managePanel.getBoundingClientRect();
+    const gap = 4;
+    const spaceBelow = panel.bottom - bottom - gap * 2;
+    const spaceAbove = top - panel.top - gap * 2;
+    const above = spaceBelow < 240 && spaceAbove > spaceBelow;
+    setFilterPanelLayout({ above, maxHeight: Math.max(0, above ? spaceAbove : spaceBelow) });
+  }, []);
+
+  useEffect(() => {
+    if (!manageLib) return;
+
+    function closeFilterMenuOnOutsidePress(event: MouseEvent) {
+      const menu = filterMenuRef.current;
+      if (menu?.open && event.target instanceof Node && !menu.contains(event.target)) {
+        menu.open = false;
+      }
+    }
+
+    document.addEventListener("mousedown", closeFilterMenuOnOutsidePress, true);
+    window.addEventListener("resize", positionFilterPanel);
+    return () => {
+      document.removeEventListener("mousedown", closeFilterMenuOnOutsidePress, true);
+      window.removeEventListener("resize", positionFilterPanel);
+    };
+  }, [manageLib, positionFilterPanel]);
+
   useEffect(() => {
     if (!manageLib) return;
     let cancelled = false;
     api.metadata
       .sources()
       .then((d) => {
-        if (!cancelled) setAvailableSources(d.sources || []);
+        if (cancelled) return;
+        setAvailableSources(d.sources || []);
+        setFilterSources(d.filter_sources || d.sources || []);
       })
       .catch((err) => {
         console.error("Failed to load metadata sources:", err);
@@ -128,14 +181,6 @@ export default function LibrariesTab() {
   }, [manageLib]);
 
   const timerRef = useRef<ReturnType<typeof setTimeout>>(undefined);
-  const searchRef = useRef(manageSearch);
-  const skipDebounceRef = useRef(false);
-
-  // Keep the ref in sync via an effect — assigning refs during render is a
-  // render-phase side effect and can diverge under concurrent rendering.
-  useEffect(() => {
-    searchRef.current = manageSearch;
-  }, [manageSearch]);
 
   const manageTotalPages = Math.ceil(manageTotal / managePerPage);
   const manageCommitPage = (val: string) => {
@@ -148,67 +193,84 @@ export default function LibrariesTab() {
     setManagePageEditing(true);
   };
 
-  const doLoad = useCallback(
-    (pageOverride?: number) => {
-      if (!manageLib) {
-        setManageTracks([]);
-        return;
-      }
-      // Sequence guard: a slow stale response must not overwrite a newer one
-      // when the user flips pages or types in the search box quickly.
-      const seq = ++loadSeqRef.current;
-      setManageLoading(true);
-      setManageError("");
-      const params: Record<string, string> = {
-        libId: manageLib.id,
-        page: String(pageOverride ?? managePage),
-        per_page: String(managePerPage),
-        all: "1",
-        manage: "1",
-      };
-      const q = searchRef.current.trim();
-      if (q) params.q = q;
-      api.data
-        .tracksQuery(params)
-        .then((d) => {
-          if (seq !== loadSeqRef.current) return;
-          setManageTracks(d.items || []);
-          setManageTotal(d.total || 0);
-        })
-        .catch((err: unknown) => {
-          if (seq !== loadSeqRef.current) return;
-          setManageTracks([]);
-          setManageTotal(0);
-          setManageError(translateApiError(t, err));
-        })
-        .finally(() => {
-          if (seq === loadSeqRef.current) setManageLoading(false);
-        });
-    },
-    [manageLib, managePage, managePerPage, t],
-  );
-
-  useEffect(() => {
-    doLoad();
-    // scanRevision refetches the track list when a (background) scan finishes.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [doLoad, scanRevision]);
-
   useEffect(() => {
     if (!manageLib) return;
-    if (skipDebounceRef.current) {
-      skipDebounceRef.current = false;
-      return;
-    }
-    clearTimeout(timerRef.current);
-    timerRef.current = setTimeout(() => {
-      // Reset to page 1 inside the debounced callback so typing never
-      // triggers an immediate request via the managePage dependency.
-      setManagePage(1);
-      doLoad(1);
-    }, 500);
+    // Sequence guard: a slow stale response must not overwrite a newer one
+    // when the user flips pages or types in the search box quickly.
+    const seq = ++loadSeqRef.current;
+    setManageLoading(true);
+    setManageError("");
+    const params: Record<string, string> = {
+      libId: manageLib.id,
+      page: String(managePage),
+      per_page: String(managePerPage),
+      all: "1",
+      manage: "1",
+    };
+    if (appliedSearch) params.q = appliedSearch;
+    if (sourceFilters.length) params.sources = sourceFilters.join(",");
+    for (const filter of trackFilters) params[filter] = "1";
+    api.data
+      .tracksQuery(params)
+      .then((d) => {
+        if (seq !== loadSeqRef.current) return;
+        const total = d.total || 0;
+        const lastPage = Math.max(1, Math.ceil(total / managePerPage));
+        setManageTracks(d.items || []);
+        setManageTotal(total);
+        if (managePage > lastPage) setManagePage(lastPage);
+      })
+      .catch((err: unknown) => {
+        if (seq !== loadSeqRef.current) return;
+        setManageTracks([]);
+        setManageTotal(0);
+        setManageError(translateApiError(t, err));
+      })
+      .finally(() => {
+        if (seq === loadSeqRef.current) setManageLoading(false);
+      });
+  }, [
+    manageLib,
+    managePage,
+    managePerPage,
+    appliedSearch,
+    sourceFilters,
+    trackFilters,
+    manageRefreshRevision,
+    scanRevision,
+    t,
+  ]);
+
+  useEffect(() => {
     return () => clearTimeout(timerRef.current);
-  }, [manageSearch]);
+  }, []);
+
+  function applySearch(value: string) {
+    clearTimeout(timerRef.current);
+    setAppliedSearch(value.trim());
+    setManagePage(1);
+  }
+
+  const refreshManageTracks = () => setManageRefreshRevision((revision) => revision + 1);
+
+  function submitSearch() {
+    if (managePage === 1 && manageSearch.trim() === appliedSearch) refreshManageTracks();
+    applySearch(manageSearch);
+  }
+
+  function toggleTrackFilter(filter: TrackFilter) {
+    setTrackFilters((current) =>
+      current.includes(filter) ? current.filter((value) => value !== filter) : [...current, filter],
+    );
+    applySearch(manageSearch);
+  }
+
+  function toggleSourceFilter(source: string) {
+    setSourceFilters((current) =>
+      current.includes(source) ? current.filter((value) => value !== source) : [...current, source],
+    );
+    applySearch(manageSearch);
+  }
 
   useEffect(() => {
     if (!showForm) return;
@@ -622,7 +684,10 @@ export default function LibrariesTab() {
 
       {/* Library manage modal (full-screen) */}
       {manageLib && (
-        <div className="fixed inset-0 bottom-16 z-50 bg-zinc-950 flex flex-col">
+        <div
+          ref={managePanelRef}
+          className="fixed inset-0 bottom-16 z-50 bg-zinc-950 flex flex-col"
+        >
           {/* Header */}
           <div className="relative flex items-center px-6 py-4 border-b border-zinc-800 shrink-0">
             <div className="shrink-0">
@@ -634,15 +699,13 @@ export default function LibrariesTab() {
                 placeholder={t("search.searchTracks")}
                 value={manageSearch}
                 onChange={(e) => {
-                  setManageSearch(e.target.value);
+                  const value = e.target.value;
+                  setManageSearch(value);
+                  clearTimeout(timerRef.current);
+                  timerRef.current = setTimeout(() => applySearch(value), 500);
                 }}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    clearTimeout(timerRef.current);
-                    skipDebounceRef.current = true;
-                    setManagePage(1);
-                    doLoad(1);
-                  }
+                  if (e.key === "Enter" && !e.nativeEvent.isComposing) submitSearch();
                 }}
                 className="w-full px-3 py-1.5 pr-8 text-sm bg-zinc-800 text-zinc-300 border-none outline-none placeholder-zinc-500"
               />
@@ -650,11 +713,7 @@ export default function LibrariesTab() {
                 <button
                   onClick={() => {
                     setManageSearch("");
-                    setManagePage(1);
-                    searchRef.current = "";
-                    clearTimeout(timerRef.current);
-                    skipDebounceRef.current = true;
-                    doLoad(1);
+                    applySearch("");
                   }}
                   className="absolute right-7 top-1/2 -translate-y-1/2 p-1 text-zinc-500 hover:text-white cursor-pointer"
                 >
@@ -665,12 +724,15 @@ export default function LibrariesTab() {
             <div className="flex-1" />
             <button
               onClick={() => {
+                loadSeqRef.current++;
                 setManageLib(null);
                 setLyricsTrack(null);
                 setCoverTrack(null);
                 setManageTracks([]);
                 setManageSearch("");
-                setManagePage(1);
+                applySearch("");
+                setSourceFilters([]);
+                setTrackFilters([]);
                 setManageTotal(0);
                 setManageError("");
               }}
@@ -679,14 +741,79 @@ export default function LibrariesTab() {
               <X className="w-5 h-5" />
             </button>
           </div>
-          {/* Pagination + Table header + Track list (shared scroll) */}
-          <div className="flex-1 overflow-y-auto pb-6">
-            <div className="sticky top-0 z-10 bg-zinc-950 py-2">
-              <div className="flex items-center justify-end px-6 mb-2">
+          {/* Keep the toolbar outside the track list's scroll clipping. */}
+          <div className="relative z-10 shrink-0 bg-zinc-950 py-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 px-6 mb-2">
+              <details ref={filterMenuRef} onToggle={positionFilterPanel} className="relative">
+                <summary className="flex cursor-pointer list-none items-center gap-2 rounded-lg bg-zinc-800 px-3 py-2 text-sm text-zinc-300 hover:text-white">
+                  <Funnel className="h-4 w-4" />
+                  {t("settings.trackFilters.title")}
+                  {filterCount > 0 && <span className="text-green-400">{filterCount}</span>}
+                </summary>
+                <div
+                  className={`absolute left-0 z-20 grid w-56 gap-3 overflow-y-auto rounded-lg border border-zinc-700 bg-zinc-900 p-3 text-sm shadow-xl ${filterPanelLayout.above ? "bottom-full mb-1" : "top-full mt-1"}`}
+                  style={{ maxHeight: filterPanelLayout.maxHeight }}
+                >
+                  <fieldset className="space-y-1">
+                    <legend className="mb-1 text-xs text-zinc-400">
+                      {t("settings.trackFilters.sources")}
+                    </legend>
+                    <label className="flex cursor-pointer items-center gap-2">
+                      <input
+                        type="checkbox"
+                        className="accent-green-500"
+                        checked={trackFilters.includes("no_source")}
+                        onChange={() => toggleTrackFilter("no_source")}
+                      />
+                      {t("settings.trackFilters.no_source")}
+                    </label>
+                    {filterSources.map(({ name, label }) => (
+                      <label key={name} className="flex cursor-pointer items-center gap-2">
+                        <input
+                          type="checkbox"
+                          className="accent-green-500"
+                          checked={sourceFilters.includes(name)}
+                          onChange={() => toggleSourceFilter(name)}
+                        />
+                        {label}
+                      </label>
+                    ))}
+                  </fieldset>
+                  <fieldset className="space-y-1">
+                    <legend className="mb-1 text-xs text-zinc-400">
+                      {t("settings.trackFilters.missing")}
+                    </legend>
+                    {missingTrackFilters.map((filter) => (
+                      <label key={filter} className="flex cursor-pointer items-center gap-2">
+                        <input
+                          type="checkbox"
+                          className="accent-green-500"
+                          checked={trackFilters.includes(filter)}
+                          onChange={() => toggleTrackFilter(filter)}
+                        />
+                        {t(`settings.trackFilters.${filter}`)}
+                      </label>
+                    ))}
+                  </fieldset>
+                  <button
+                    type="button"
+                    disabled={!filterCount}
+                    className="w-fit cursor-pointer text-zinc-400 hover:text-white disabled:cursor-default disabled:opacity-50"
+                    onClick={() => {
+                      setSourceFilters([]);
+                      setTrackFilters([]);
+                      applySearch(manageSearch);
+                    }}
+                  >
+                    {t("settings.trackFilters.clear")}
+                  </button>
+                </div>
+              </details>
+              <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
                 <span className="text-sm text-zinc-400">
                   {t("settings.trackCount", { count: manageTotal })}
                 </span>
-                <div className="flex items-center bg-zinc-800 rounded-lg ml-2">
+                <div className="flex items-center rounded-lg bg-zinc-800">
                   <div className="relative">
                     <button
                       onClick={() => setManagePerPageOpen(!managePerPageOpen)}
@@ -717,7 +844,7 @@ export default function LibrariesTab() {
                   </div>
                   <span className="w-px h-4 bg-zinc-700" />
                   <div className="w-24 flex items-center justify-center relative shrink-0">
-                    {managePageEditing ? (
+                    {managePageEditing && (
                       <>
                         <input
                           type="text"
@@ -758,14 +885,17 @@ export default function LibrariesTab() {
                           </div>
                         )}
                       </>
-                    ) : manageTotalPages > 1 ? (
-                      <span
+                    )}
+                    {!managePageEditing && manageTotalPages > 1 && (
+                      <button
+                        type="button"
                         onClick={manageStartEdit}
                         className="text-sm text-zinc-400 cursor-pointer hover:text-white hover:bg-zinc-700 w-full text-center py-2 transition-colors"
                       >
                         {managePage} / {manageTotalPages}
-                      </span>
-                    ) : (
+                      </button>
+                    )}
+                    {!managePageEditing && manageTotalPages <= 1 && (
                       <span className="text-sm text-zinc-400 w-full text-center py-2">1 / 1</span>
                     )}
                   </div>
@@ -789,20 +919,22 @@ export default function LibrariesTab() {
                   </button>
                 </div>
               </div>
-              <div className="flex items-center gap-1 text-xs text-zinc-500 px-6 py-1">
-                <span className="flex-1 min-w-0">{t("trackTable.title")}</span>
-                <span className="w-24 shrink-0 text-center">{t("trackTable.version")}</span>
-                <span className="w-32 shrink-0 text-center hidden sm:block">
-                  {t("trackTable.artist")}
-                </span>
-                <span className="w-32 shrink-0 text-center hidden sm:block">
-                  {t("trackTable.album")}
-                </span>
-                <span className="w-16 shrink-0 text-center">{t("trackTable.format")}</span>
-                <span className="w-16 shrink-0 text-center">{t("trackTable.duration")}</span>
-                <span className="w-36 shrink-0 text-center">{t("trackTable.actions")}</span>
-              </div>
             </div>
+            <div className="flex items-center gap-1 text-xs text-zinc-500 px-6 py-1">
+              <span className="flex-1 min-w-0">{t("trackTable.title")}</span>
+              <span className="w-24 shrink-0 text-center">{t("trackTable.version")}</span>
+              <span className="w-32 shrink-0 text-center hidden sm:block">
+                {t("trackTable.artist")}
+              </span>
+              <span className="w-32 shrink-0 text-center hidden sm:block">
+                {t("trackTable.album")}
+              </span>
+              <span className="w-16 shrink-0 text-center">{t("trackTable.format")}</span>
+              <span className="w-16 shrink-0 text-center">{t("trackTable.duration")}</span>
+              <span className="w-36 shrink-0 text-center">{t("trackTable.actions")}</span>
+            </div>
+          </div>
+          <div className="min-h-0 flex-1 overflow-y-auto pb-6">
             {manageError && (
               <p className="text-sm text-red-400 px-6 py-2 text-center">{manageError}</p>
             )}
@@ -911,6 +1043,7 @@ export default function LibrariesTab() {
           key={lyricsTrack.id}
           track={lyricsTrack}
           onClose={() => setLyricsTrack(null)}
+          onSaved={refreshManageTracks}
         />
       )}
       {manageLib && coverTrack && (
@@ -931,6 +1064,7 @@ export default function LibrariesTab() {
             }));
             if (usePlayer.getState().track?.id === id) savePlayerState();
             saveLocalQueue();
+            refreshManageTracks();
           }}
         />
       )}
@@ -955,7 +1089,7 @@ export default function LibrariesTab() {
           }
           onSaved={() => {
             if (searchModal.sessionID !== searchSeqRef.current) return;
-            doLoad();
+            refreshManageTracks();
           }}
           availableSources={availableSources}
         />
@@ -1052,7 +1186,15 @@ const UTF8_BOM_BYTES = 3;
 const LYRICS_FILE_FORMATS = ["lrc", "txt"] as const;
 const LYRICS_FILE_ACCEPT = LYRICS_FILE_FORMATS.map((format) => `.${format}`).join(",");
 
-function LyricsModal({ track, onClose }: { track: ManageTrack; onClose: () => void }) {
+function LyricsModal({
+  track,
+  onClose,
+  onSaved,
+}: {
+  track: ManageTrack;
+  onClose: () => void;
+  onSaved: () => void;
+}) {
   const { t } = useTranslation();
   const [slots, setSlots] = useState<LyricsSlots | null>(null);
   const [loading, setLoading] = useState(true);
@@ -1139,6 +1281,7 @@ function LyricsModal({ track, onClose }: { track: ManageTrack; onClose: () => vo
       }
       await api.data.saveUserLyrics(track.id, payload);
       setSaved(true);
+      onSaved();
       reload();
       void refreshPlayer();
     } catch (err) {
