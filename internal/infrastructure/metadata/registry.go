@@ -6,6 +6,7 @@ import (
 
 	"github.com/sonicore/server/internal/core/port"
 	"github.com/sonicore/server/internal/infrastructure/logger"
+	"github.com/sonicore/server/pkg/utils"
 )
 
 // BuildRegistry assembles a registry from the given sources. The caller is
@@ -234,28 +235,26 @@ func mergeCandidate(src, dst *port.MetadataCandidate, mask port.MetadataFields) 
 	if mask&port.FieldArtists != 0 && dp&port.FieldArtists == 0 && sp&port.FieldArtists != 0 {
 		dst.Artists = src.Artists
 	}
-	if mask&port.FieldAlbum != 0 && dp&port.FieldAlbum == 0 && sp&port.FieldAlbum != 0 {
+	if mask&port.FieldAlbum != 0 && dp&port.FieldAlbum == 0 && sp&port.FieldAlbum != 0 &&
+		(dst.AlbumExternalID == "" || dst.AlbumExternalID == src.AlbumExternalID && dst.Source == src.Source) {
 		dst.Album = src.Album
 	}
-	// Album external ID is its own goal, decoupled from the title so a source
-	// that set only the album name (e.g. the user cache) still lets a later
-	// source fill the platform/MB album id without overwriting the user's
-	// title. The id must come from the identity's own source namespace,
-	// though: there is no per-field source to record, so adopting an album id
-	// from a different source would produce an unresolvable
-	// (source, album_external_id) pair downstream.
+	// A matching song can appear on multiple releases. Keep the album ID
+	// and release metadata consistent with the album title already selected.
+	albumCompatible := (dst.Album == "" || (src.Album != "" && utils.NormalizeName(dst.Album) == utils.NormalizeName(src.Album))) &&
+		(dst.AlbumExternalID == "" || src.AlbumExternalID == "" || (dst.AlbumExternalID == src.AlbumExternalID && dst.Source == src.Source))
 	if mask&port.FieldAlbumExternalID != 0 && dst.AlbumExternalID == "" && src.AlbumExternalID != "" &&
-		(src.Source == "" || dst.Source == src.Source) {
+		albumCompatible && (src.Source == "" || dst.Source == src.Source) {
 		dst.AlbumExternalID = src.AlbumExternalID
 	}
 	// Year/Genre are always filled when missing (not completion goals).
-	if dp&port.FieldYear == 0 && sp&port.FieldYear != 0 {
+	if albumCompatible && dp&port.FieldYear == 0 && sp&port.FieldYear != 0 {
 		dst.Year = src.Year
 	}
-	if dp&port.FieldGenre == 0 && sp&port.FieldGenre != 0 {
+	if albumCompatible && dp&port.FieldGenre == 0 && sp&port.FieldGenre != 0 {
 		dst.Genre = src.Genre
 	}
-	if dst.AlbumCountry == "" && src.AlbumCountry != "" {
+	if albumCompatible && dst.AlbumCountry == "" && src.AlbumCountry != "" {
 		dst.AlbumCountry = src.AlbumCountry
 	}
 	if mask&port.FieldCoverURL != 0 && dp&port.FieldCoverURL == 0 && sp&port.FieldCoverURL != 0 {

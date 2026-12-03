@@ -337,7 +337,7 @@ func (m *CoverManager) ExtractTrackCover(ctx context.Context, libraryID string, 
 		m.noteFail(track.ID)
 		return err
 	}
-	return m.importTrackCoverLocked(ctx, libraryID, track, album, data, "embedded", false)
+	return m.importTrackCoverLocked(ctx, libraryID, track, album, data, "embedded")
 }
 
 // EnsureTrackCover makes sure the track has a cover, following the unified
@@ -355,20 +355,25 @@ func (m *CoverManager) ExtractTrackCover(ctx context.Context, libraryID string, 
 // restores pass true (no recognition context available). Failures of either
 // stage are memoized for the cooldown window.
 func (m *CoverManager) EnsureTrackCover(ctx context.Context, libraryID string, track *domain.Track, album *domain.Album, force, searchPlatform bool) error {
-	return m.ensureTrackCover(ctx, libraryID, track, album, force, searchPlatform, false)
+	return m.ensureTrackCover(ctx, libraryID, track, album, force, searchPlatform, true)
 }
 
-// EnsureNewTrackCover is for the scanner before the track row is inserted.
-func (m *CoverManager) EnsureNewTrackCover(ctx context.Context, libraryID string, track *domain.Track, album *domain.Album, searchPlatform bool) error {
-	return m.ensureTrackCover(ctx, libraryID, track, album, true, searchPlatform, true)
+// EnsureScannedTrackCover uses the album for search context only. The scanner
+// backfills the album separately from its committed members.
+func (m *CoverManager) EnsureScannedTrackCover(ctx context.Context, libraryID string, track *domain.Track, album *domain.Album, searchPlatform bool) error {
+	return m.ensureTrackCover(ctx, libraryID, track, album, true, searchPlatform, false)
 }
 
-func (m *CoverManager) ensureTrackCover(ctx context.Context, libraryID string, track *domain.Track, album *domain.Album, force, searchPlatform, newTrack bool) error {
+func (m *CoverManager) ensureTrackCover(ctx context.Context, libraryID string, track *domain.Track, album *domain.Album, force, searchPlatform, backfillAlbum bool) error {
+	var albumToBackfill *domain.Album
+	if backfillAlbum {
+		albumToBackfill = album
+	}
 	// ---- Embedded extraction runs under the lock (short critical section) ----
 	if err := m.extractMu.LockContext(ctx); err != nil {
 		return err
 	}
-	current, err := m.currentImportCover(ctx, track, newTrack)
+	current, err := m.currentImportCover(ctx, track)
 	if err != nil {
 		m.extractMu.Unlock()
 		return err
@@ -396,7 +401,7 @@ func (m *CoverManager) ensureTrackCover(ctx context.Context, libraryID string, t
 	if err == nil {
 		data, err = encodeCoverJPEG(ctx, data)
 		if err == nil {
-			err = m.importTrackCoverLocked(ctx, libraryID, track, album, data, "embedded", newTrack)
+			err = m.importTrackCoverLocked(ctx, libraryID, track, albumToBackfill, data, "embedded")
 			if err == nil {
 				m.clearFail(track.ID)
 				m.extractMu.Unlock()
@@ -427,7 +432,7 @@ func (m *CoverManager) ensureTrackCover(ctx context.Context, libraryID string, t
 		return err
 	}
 	defer m.extractMu.Unlock()
-	current, checkErr := m.currentImportCover(ctx, track, newTrack)
+	current, checkErr := m.currentImportCover(ctx, track)
 	if checkErr != nil {
 		return checkErr
 	}
@@ -438,7 +443,7 @@ func (m *CoverManager) ensureTrackCover(ctx context.Context, libraryID string, t
 		return nil
 	}
 	if networkData != nil {
-		if ierr := m.importTrackCoverLocked(ctx, libraryID, track, album, networkData, "network", newTrack); ierr == nil {
+		if ierr := m.importTrackCoverLocked(ctx, libraryID, track, albumToBackfill, networkData, "network"); ierr == nil {
 			m.clearFail(track.ID)
 			return nil
 		} else {
@@ -550,15 +555,6 @@ func firstNetworkCover(ctx context.Context, candidates []port.MetadataCandidate,
 // slow upstream cannot stall other covers; failures are memoized for the
 // cooldown window.
 func (m *CoverManager) ImportTrackCoverURL(ctx context.Context, libraryID string, track *domain.Track, album *domain.Album, coverURL string) error {
-	return m.importTrackCoverURL(ctx, libraryID, track, album, coverURL, false)
-}
-
-// ImportNewTrackCoverURL is for the scanner before the track row is inserted.
-func (m *CoverManager) ImportNewTrackCoverURL(ctx context.Context, libraryID string, track *domain.Track, album *domain.Album, coverURL string) error {
-	return m.importTrackCoverURL(ctx, libraryID, track, album, coverURL, true)
-}
-
-func (m *CoverManager) importTrackCoverURL(ctx context.Context, libraryID string, track *domain.Track, album *domain.Album, coverURL string, newTrack bool) error {
 	if m.recentFail(track.ID) {
 		return fmt.Errorf("cover import recently failed for %s", track.ID)
 	}
@@ -591,14 +587,14 @@ func (m *CoverManager) importTrackCoverURL(ctx context.Context, libraryID string
 	// Re-check the current DB state by owner: a concurrent request may have
 	// imported the cover during the download window, which the caller's stale
 	// track pointer cannot see.
-	img, err := m.currentImportCover(ctx, track, newTrack)
+	img, err := m.currentImportCover(ctx, track)
 	if err != nil {
 		return err
 	}
 	if img != nil && (isEditedTrackCover(img) || imageFilesIntact(img)) {
 		return nil
 	}
-	if err := m.importTrackCoverLocked(ctx, libraryID, track, album, data, "network", newTrack); err != nil {
+	if err := m.importTrackCoverLocked(ctx, libraryID, track, album, data, "network"); err != nil {
 		m.noteFail(track.ID)
 		return err
 	}
@@ -807,7 +803,7 @@ func (m *CoverManager) importArtistCoverLocked(ctx context.Context, artist *doma
 // create → repoint → rename → retire ordering), and the album cover
 // backfill when the album has none. Caller must hold extractMu and pass
 // JPEG-encoded cover bytes.
-func (m *CoverManager) currentImportCover(ctx context.Context, track *domain.Track, newTrack bool) (*domain.Image, error) {
+func (m *CoverManager) currentImportCover(ctx context.Context, track *domain.Track) (*domain.Image, error) {
 	current, err := m.images.FindTrackCover(ctx, track.ID)
 	if err == nil {
 		track.CoverImageID = &current.ID
@@ -816,22 +812,20 @@ func (m *CoverManager) currentImportCover(ctx context.Context, track *domain.Tra
 	if !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
-	if !newTrack {
-		exists, err := m.tracks.Exists(ctx, track.ID)
-		if err != nil {
-			return nil, err
-		}
-		if !exists {
-			return nil, sql.ErrNoRows
-		}
-		track.CoverImageID = nil
+	exists, err := m.tracks.Exists(ctx, track.ID)
+	if err != nil {
+		return nil, err
 	}
+	if !exists {
+		return nil, sql.ErrNoRows
+	}
+	track.CoverImageID = nil
 	return nil, nil
 }
 
-func (m *CoverManager) importTrackCoverLocked(ctx context.Context, libraryID string, track *domain.Track, album *domain.Album, data []byte, source string, newTrack bool) error {
+func (m *CoverManager) importTrackCoverLocked(ctx context.Context, libraryID string, track *domain.Track, album *domain.Album, data []byte, source string) error {
 	// A scan or restore may be using a snapshot from before a manual save.
-	current, err := m.currentImportCover(ctx, track, newTrack)
+	current, err := m.currentImportCover(ctx, track)
 	if err != nil {
 		return err
 	}
@@ -1015,6 +1009,31 @@ func (m *CoverManager) BackfillAlbumCover(ctx context.Context, album *domain.Alb
 		return err
 	}
 	defer m.extractMu.Unlock()
+	return m.backfillAlbumCoverLocked(ctx, album, force, "")
+}
+
+// BackfillScannedAlbumCover rechecks the committed link and cover pointer
+// after acquiring the cover lock, which serializes scans and cover edits.
+func (m *CoverManager) BackfillScannedAlbumCover(ctx context.Context, trackID, albumID string) error {
+	if err := m.extractMu.LockContext(ctx); err != nil {
+		return err
+	}
+	defer m.extractMu.Unlock()
+	album, err := m.albums.FindByTrackLink(ctx, trackID, albumID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil || album.CoverImageID != nil {
+		return err
+	}
+	err = m.backfillAlbumCoverLocked(ctx, album, true, trackID)
+	if errors.Is(err, ErrNoCover) {
+		return nil
+	}
+	return err
+}
+
+func (m *CoverManager) backfillAlbumCoverLocked(ctx context.Context, album *domain.Album, force bool, scannedTrackID string) error {
 
 	key := "album:" + album.ID
 	if !force && m.recentFail(key) {
@@ -1089,7 +1108,7 @@ func (m *CoverManager) BackfillAlbumCover(ctx context.Context, album *domain.Alb
 	}
 	if trackPath == "" {
 		m.noteFail(key)
-		return fmt.Errorf("no usable cover-bearing track for album %s", album.ID)
+		return fmt.Errorf("album %s: %w", album.ID, ErrNoCover)
 	}
 
 	// Content unchanged (a plain restore of deleted thumbnail files): keep
@@ -1122,21 +1141,43 @@ func (m *CoverManager) BackfillAlbumCover(ctx context.Context, album *domain.Alb
 	// overwrites the deterministic path — the old bytes are being replaced
 	// anyway), then repoint the album, and only then retire the stale row.
 	previousID := album.CoverImageID
-	newID, err := m.createAlbumImage(ctx, album, trackPath, data, w, h, trackImgSource)
+	var files coverReplacement
+	defer files.clean()
+	var stagedImage *domain.Image
+	var newID string
+	if scannedTrackID == "" {
+		newID, err = m.createAlbumImage(ctx, album, trackPath, data, w, h, trackImgSource)
+	} else {
+		stagedImage = newAlbumImage(album.ID, trackPath, data, w, h, trackImgSource)
+		thumb := CoverPathWithSuffix(m.imagesDir, "album", "album", album.ID, "_256", "jpg")
+		err = files.stageVariant(ctx, stagedImage, data, thumb, 256)
+		newID = stagedImage.ID
+	}
 	if err != nil {
 		m.noteFail(key)
 		return err
 	}
 
 	album.CoverImageID = &newID
-	if err := m.albums.Update(ctx, album); err != nil {
+	published := true
+	if scannedTrackID == "" {
+		err = m.albums.Update(ctx, album)
+	} else {
+		published, err = m.albums.SetMissingCoverForTrackLink(ctx, scannedTrackID, album.ID, stagedImage, files.publish)
+	}
+	if err != nil || !published {
+		err = errors.Join(err, files.restore())
 		// The new row would be orphaned; drop it and keep the previous row
 		// authoritative so repeated requests do not accumulate rows.
-		if derr := m.images.Delete(ctx, newID); derr != nil {
-			logger.Info("[cover] rollback album image row %s: %v", newID, derr)
+		if scannedTrackID == "" {
+			if derr := m.images.Delete(ctx, newID); derr != nil {
+				logger.Info("[cover] rollback album image row %s: %v", newID, derr)
+			}
 		}
 		album.CoverImageID = previousID
-		m.noteFail(key)
+		if err != nil {
+			m.noteFail(key)
+		}
 		return err
 	}
 
@@ -1181,10 +1222,19 @@ func (m *CoverManager) createAlbumImage(ctx context.Context, album *domain.Album
 		variants = append(variants, domain.ImageVariant{Path: trackMainPath, Width: w, Height: h, Size: int64(len(data))})
 	}
 
-	img := &domain.Image{
+	img := newAlbumImage(album.ID, trackMainPath, data, w, h, source)
+	img.Variants = variants
+	if err := m.images.Create(ctx, img); err != nil {
+		return "", err
+	}
+	return img.ID, nil
+}
+
+func newAlbumImage(albumID, trackMainPath string, data []byte, w, h int, source string) *domain.Image {
+	return &domain.Image{
 		ID:        domain.NewID(),
 		OwnerType: "album",
-		OwnerID:   album.ID,
+		OwnerID:   albumID,
 		Source:    source,
 		Path:      trackMainPath,
 		Format:    imageFormat(data),
@@ -1192,14 +1242,9 @@ func (m *CoverManager) createAlbumImage(ctx context.Context, album *domain.Album
 		Height:    h,
 		Size:      int64(len(data)),
 		Hash:      contentHash(data),
-		Variants:  variants,
 		CreatedAt: time.Now(),
 		UpdatedAt: time.Now(),
 	}
-	if err := m.images.Create(ctx, img); err != nil {
-		return "", err
-	}
-	return img.ID, nil
 }
 
 // refreshAlbumsReferencing updates album rows whose original points at the

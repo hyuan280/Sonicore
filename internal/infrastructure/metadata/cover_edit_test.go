@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"image/gif"
@@ -385,4 +386,75 @@ func TestBackfillAlbumCoverKeepsReplacementThumbnail(t *testing.T) {
 	require.NotEqual(t, id, *album.CoverImageID)
 	require.FileExists(t, thumb)
 	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestBackfillScannedAlbumCoverSkipsUnlinkedOrAlreadyCoveredAlbum(t *testing.T) {
+	for _, linked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("linked=%t", linked), func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			defer db.Close()
+			m := NewCoverManager(t.TempDir(), db, nil)
+			rows := sqlmock.NewRows([]string{
+				"id", "title", "artist_id", "external_id", "metadata_source", "external_ids", "country", "year", "genre", "cover_image_id", "song_count", "duration", "created_at", "updated_at",
+			})
+			if linked {
+				rows.AddRow("album", "Album", "artist", "", "user", "{}", "", 0, "", "saved-cover", 1, 0, time.Now(), time.Now())
+			}
+			mock.ExpectQuery(`FROM albums al JOIN track_albums ta ON ta.album_id = al.id`).
+				WithArgs("track", "album").WillReturnRows(rows)
+			require.NoError(t, m.BackfillScannedAlbumCover(t.Context(), "track", "album"))
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
+
+func TestScannedAlbumCoverPublishesOnlyForCommittedLink(t *testing.T) {
+	for _, linked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("linked=%t", linked), func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			defer db.Close()
+			m := NewCoverManager(t.TempDir(), db, nil)
+			original := CoverPath(m.imagesDir, "other-library", "track", "donor", "jpg")
+			thumb := CoverPathWithSuffix(m.imagesDir, "album", "album", "album", "_256", "jpg")
+			var data bytes.Buffer
+			require.NoError(t, jpeg.Encode(&data, image.NewRGBA(image.Rect(0, 0, 400, 400)), nil))
+			require.NoError(t, os.MkdirAll(filepath.Dir(original), 0755))
+			require.NoError(t, os.WriteFile(original, data.Bytes(), 0600))
+			mock.ExpectQuery(`FROM albums al JOIN track_albums ta`).WithArgs("scanned-track", "album").
+				WillReturnRows(sqlmock.NewRows([]string{
+					"id", "title", "artist_id", "external_id", "metadata_source", "external_ids", "country", "year", "genre", "cover_image_id", "song_count", "duration", "created_at", "updated_at",
+				}).AddRow("album", "Album", "artist", "", "user", "{}", "", 0, "", nil, 2, 0, time.Now(), time.Now()))
+			mock.ExpectQuery(`WHERE ta.album_id = \$1`).WithArgs("album").WillReturnRows(sqlmock.NewRows([]string{
+				"id", "library_id", "title", "cover_image_id", "duration", "bit_rate", "sample_rate", "channels", "file_path", "file_size", "file_format", "audio_codec", "external_id", "metadata_source", "external_ids", "acoust_id", "hash", "lyrics_mask", "lyrics_offset", "heat", "play_count", "last_played_at", "metadata", "version", "version_label", "created_at", "updated_at", "title_source",
+			}).AddRow("donor", "other-library", "Song", "donor-cover", 1, 0, 0, 0, "/music/song.mp3", 1, "mp3", "mp3", "", "musicbrainz", "{}", "", "", 0, 0, 0, 0, nil, nil, 1, "", time.Now(), time.Now(), ""))
+			mock.ExpectQuery(`FROM images WHERE id = \$1`).WithArgs("donor-cover").WillReturnRows(sqlmock.NewRows([]string{
+				"id", "library_id", "owner_type", "owner_id", "source", "path", "format", "width", "height", "size", "hash", "variants", "created_at", "updated_at", "manually_selected",
+			}).AddRow("donor-cover", "other-library", "track", "donor", "embedded", original, "jpeg", 400, 400, data.Len(), "hash", "[]", time.Now(), time.Now(), false))
+			mock.ExpectBegin()
+			mock.ExpectQuery(`SELECT id FROM albums .* FOR NO KEY UPDATE`).WithArgs(pq.Array([]string{"album"})).
+				WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow("album"))
+			mock.ExpectQuery(`SELECT EXISTS .*FROM albums al JOIN track_albums`).WithArgs("scanned-track", "album").
+				WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(linked))
+			if linked {
+				mock.ExpectExec(`INSERT INTO images`).WillReturnResult(sqlmock.NewResult(0, 1))
+				mock.ExpectExec(`UPDATE albums SET cover_image_id`).WithArgs("scanned-track", "album", sqlmock.AnyArg()).WillReturnResult(sqlmock.NewResult(0, 1))
+				mock.ExpectCommit()
+			} else {
+				mock.ExpectRollback()
+			}
+
+			require.NoError(t, m.BackfillScannedAlbumCover(t.Context(), "scanned-track", "album"))
+			require.FileExists(t, original)
+			if linked {
+				require.FileExists(t, thumb)
+			} else {
+				entries, err := os.ReadDir(filepath.Dir(thumb))
+				require.NoError(t, err)
+				require.Empty(t, entries, "rejected publication must leave no album thumbnail or staged file")
+			}
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
 }

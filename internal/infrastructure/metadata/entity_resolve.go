@@ -121,18 +121,26 @@ func (e *EntityResolver) FindAlbum(ctx context.Context, source, externalID, titl
 
 func (e *EntityResolver) findAlbum(ctx context.Context, source, externalID, title, artistID string, mergeID bool) (*domain.Album, error) {
 	if externalID != "" {
-		if a, err := e.albums.FindBySourceAndID(ctx, source, externalID); err == nil {
-			return a, nil
-		} else if !errors.Is(err, sql.ErrNoRows) {
-			return nil, err
-		}
-		if a, err := e.albums.FindByExternalID(ctx, source, externalID); err == nil {
-			return a, nil
-		} else if !errors.Is(err, sql.ErrNoRows) {
-			return nil, err
+		if a, err := e.FindAlbumByPlatformID(ctx, source, externalID); a != nil || err != nil {
+			return a, err
 		}
 	}
+	return e.findAlbumByTitle(ctx, source, externalID, title, artistID, mergeID)
+}
 
+// FindAlbumByPlatformID looks up a primary ID or alias without changing the album.
+func (e *EntityResolver) FindAlbumByPlatformID(ctx context.Context, source, externalID string) (*domain.Album, error) {
+	a, err := e.albums.FindBySourceAndID(ctx, source, externalID)
+	if errors.Is(err, sql.ErrNoRows) {
+		a, err = e.albums.FindByExternalID(ctx, source, externalID)
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return a, err
+}
+
+func (e *EntityResolver) findAlbumByTitle(ctx context.Context, source, externalID, title, artistID string, mergeID bool) (*domain.Album, error) {
 	if title == "" || artistID == "" {
 		return nil, nil
 	}
@@ -177,6 +185,17 @@ func (e *EntityResolver) PrepareAlbumForSave(ctx context.Context, source, extern
 	return e.findOrCreateAlbum(ctx, source, externalID, title, artistID, year, genre, country, false)
 }
 
+// PrepareAlbumByTitle is used once a scanner has checked any platform ID match.
+func (e *EntityResolver) PrepareAlbumByTitle(ctx context.Context, source, externalID, title, artistID string, year int, genre, country string) (*domain.Album, error) {
+	if title == "" {
+		title = domain.UnknownAlbumName
+	}
+	if a, err := e.findAlbumByTitle(ctx, source, externalID, title, artistID, false); a != nil || err != nil {
+		return a, err
+	}
+	return e.createAlbum(ctx, source, externalID, title, artistID, year, genre, country)
+}
+
 // AttachAlbumIDForSave applies a resolved alias after the caller locks the albums.
 func (e *EntityResolver) AttachAlbumIDForSave(ctx context.Context, album *domain.Album, source, externalID string) error {
 	return mergeAlbumID(ctx, e.albums, album, source, externalID)
@@ -192,8 +211,12 @@ func (e *EntityResolver) findOrCreateAlbum(ctx context.Context, source, external
 	if err != nil || a != nil {
 		return a, err
 	}
+	return e.createAlbum(ctx, source, externalID, title, artistID, year, genre, country)
+}
+
+func (e *EntityResolver) createAlbum(ctx context.Context, source, externalID, title, artistID string, year int, genre, country string) (*domain.Album, error) {
 	now := time.Now()
-	a = &domain.Album{
+	a := &domain.Album{
 		ID:             domain.NewID(),
 		Title:          title,
 		ArtistID:       artistID,

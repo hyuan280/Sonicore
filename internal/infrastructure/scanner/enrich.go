@@ -77,7 +77,7 @@ func applyTrackIdentity(track *domain.Track, meta *metadata.AudioMeta, enrichmen
 
 // ApplyEnrichment applies non-title enrichment and returns the current artist
 // snapshot if this call changed artist records or associations.
-func ApplyEnrichment(ctx context.Context, track *domain.Track, meta *metadata.AudioMeta, enrichment *metadata.EnrichmentResult, overwrite, identifyFailed bool, trackRepo *repository.TrackRepo, artistRepo *repository.ArtistRepo, albumRepo *repository.AlbumRepo, er *metadata.EntityResolver) (changed bool, savedArtists []*domain.TrackArtist) {
+func ApplyEnrichment(ctx context.Context, track *domain.Track, meta *metadata.AudioMeta, enrichment *metadata.EnrichmentResult, overwrite, identifyFailed bool, trackRepo *repository.TrackRepo, artistRepo *repository.ArtistRepo, er *metadata.EntityResolver) (changed bool, savedArtists []*domain.TrackArtist) {
 	changed = applyTrackIdentity(track, meta, enrichment, overwrite, identifyFailed)
 	if enrichment != nil {
 		if len(enrichment.Artists) > 0 {
@@ -188,62 +188,6 @@ func ApplyEnrichment(ctx context.Context, track *domain.Track, meta *metadata.Au
 							savedArtists = newArtists
 							changed = true
 						}
-					}
-				}
-			}
-		}
-		// No AlbumExternalID gate: sources like the user cache enrich the
-		// album by title/year/genre only (they never carry an album external
-		// id), and those corrections must still land on the album row. Each
-		// field below guards its own value.
-		if len(track.Albums) > 0 {
-			album, err := albumRepo.FindByID(ctx, track.Albums[0].AlbumID)
-			if err != nil {
-				logger.Info("[scan] album lookup for enrichment %s: %v", track.Albums[0].AlbumID, err)
-			} else {
-				updated := false
-				if enrichment.AlbumExternalID != "" && (album.ExternalID == "" || overwrite) {
-					if enrichment.Source != "" && album.MetadataSource != enrichment.Source {
-						// Keep the old id reachable as an alias under its old
-						// source before switching (mirrors the track branch),
-						// or EntityResolver.FindAlbum would miss it and create
-						// a duplicate on the next scan by the old source.
-						if album.ExternalID != "" {
-							if album.ExternalIDs == nil {
-								album.ExternalIDs = map[string]string{}
-							}
-							src := album.MetadataSource
-							if src == "" {
-								src = utils.DefaultSource
-							}
-							album.ExternalIDs[src] = album.ExternalID
-						}
-						album.MetadataSource = enrichment.Source
-					}
-					album.ExternalID = enrichment.AlbumExternalID
-					updated = true
-				}
-				if enrichment.Album != "" && (album.Title == "" || album.Title == "Unknown Album" || overwrite) && album.Title != enrichment.Album {
-					album.Title = enrichment.Album
-					updated = true
-				}
-				if enrichment.Year != 0 && (album.Year == 0 || overwrite) {
-					album.Year = enrichment.Year
-					updated = true
-				}
-				if enrichment.Genre != "" && (album.Genre == "" || overwrite) {
-					album.Genre = enrichment.Genre
-					updated = true
-				}
-				if enrichment.AlbumCountry != "" && (album.Country == "" || overwrite) {
-					album.Country = enrichment.AlbumCountry
-					updated = true
-				}
-				if updated {
-					if err := albumRepo.Update(ctx, album); err != nil {
-						logger.Error("[scan] album enrichment update error for %s: %v", album.ID, err)
-					} else {
-						changed = true
 					}
 				}
 			}

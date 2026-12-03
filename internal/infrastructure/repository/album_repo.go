@@ -252,11 +252,52 @@ func (r *AlbumRepo) FindAccessible(ctx context.Context, userID string) ([]domain
 	return albums, rows.Err()
 }
 
-func (r *AlbumRepo) ApplyUserYearGenre(ctx context.Context, id string, year int, genre string, setYear, setGenre bool) error {
-	_, err := r.db.ExecContext(ctx, `UPDATE albums SET year=CASE WHEN $2 THEN $3 ELSE year END,
-		genre=CASE WHEN $4 THEN $5 ELSE genre END, updated_at=NOW()
-		WHERE id=$1 AND (($2 AND year IS DISTINCT FROM $3) OR ($4 AND genre IS DISTINCT FROM $5))`, id, setYear, year, setGenre, genre)
-	return err
+func (r *AlbumRepo) FindByTrackLink(ctx context.Context, trackID, albumID string) (*domain.Album, error) {
+	return scanAlbum(r.queries().QueryRowContext(ctx, `SELECT `+albumColsPrefixed+`
+		FROM albums al JOIN track_albums ta ON ta.album_id = al.id
+		WHERE ta.track_id = $1 AND al.id = $2`, trackID, albumID))
+}
+
+// SetMissingCoverForTrackLink publishes a scan's album cover only while the
+// album is still linked and has no cover. It leaves shared metadata intact.
+func (r *AlbumRepo) SetMissingCoverForTrackLink(ctx context.Context, trackID, albumID string, img *domain.Image, publish func() error) (bool, error) {
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	if err := LockAlbumsForUpdate(ctx, tx, []string{albumID}); err != nil {
+		return false, err
+	}
+	// The link must be read in a fresh statement after waiting for a save.
+	var eligible bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM albums al JOIN track_albums ta ON ta.album_id = al.id
+		WHERE al.id = $2 AND ta.track_id = $1 AND al.cover_image_id IS NULL
+	)`, trackID, albumID).Scan(&eligible); err != nil || !eligible {
+		return false, err
+	}
+	if err := insertImage(ctx, tx, img); err != nil {
+		return false, err
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE albums SET cover_image_id = $3, updated_at = NOW()
+		WHERE id = $2 AND cover_image_id IS NULL AND EXISTS (
+			SELECT 1 FROM track_albums WHERE track_id = $1 AND album_id = $2
+		)`, trackID, albumID, img.ID)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	if err != nil || n == 0 {
+		return false, err
+	}
+	if err := publish(); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (r *AlbumRepo) Update(ctx context.Context, album *domain.Album) error {

@@ -594,23 +594,51 @@ func scanChangesIdentity(track, previous *domain.Track) bool {
 }
 
 func (r *TrackRepo) update(ctx context.Context, track *domain.Track, writeTitle bool, previous *domain.Track) error {
-	tx, err := r.db.BeginTx(ctx, nil)
+	fileReplaced := previous != nil && track.Hash != previous.Hash
+	guardAlbumChange := previous != nil && !fileReplaced && len(track.Albums) > 0
+	var opts *sql.TxOptions
+	if guardAlbumChange {
+		opts = &sql.TxOptions{Isolation: sql.LevelReadCommitted}
+	}
+	tx, err := r.db.BeginTx(ctx, opts)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	if guardAlbumChange {
+		var ids []string
+		for _, links := range [][]*domain.TrackAlbum{previous.Albums, track.Albums} {
+			for _, link := range links {
+				ids = append(ids, link.AlbumID)
+			}
+		}
+		// Manual saves take album locks before writing the track and its links.
+		if err := LockAlbumsForUpdate(ctx, tx, ids); err != nil {
+			return err
+		}
+	}
 	if err := updateTrack(ctx, tx, track, writeTitle, previous); err != nil {
 		return err
 	}
-	// A different file at the same path gets a fresh set of artist and
-	// album links. Commit both with the new hash so a failed rebuild can retry.
-	fileReplaced := previous != nil && track.Hash != previous.Hash
+	if guardAlbumChange {
+		// The track update serializes competing writes, including saves when
+		// the scan expected no old album. Read the links in a fresh statement.
+		matches, err := scanAlbumLinksMatch(ctx, tx, track.ID, previous.Albums)
+		if err != nil {
+			return err
+		}
+		if !matches {
+			track.Albums = nil // signal that the proposed links were not saved
+		}
+	}
 	// Detach before group synchronization can restore the previous identity.
 	if scanChangesIdentity(track, previous) {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM track_version_groups WHERE track_id = $1`, track.ID); err != nil {
 			return err
 		}
 	}
+	// A different file at the same path gets fresh links. Commit them with
+	// the new hash so a failed rebuild can retry.
 	if fileReplaced {
 		if err := replaceTrackArtists(ctx, tx, track.ID, track.Artists); err != nil {
 			return err
@@ -622,6 +650,34 @@ func (r *TrackRepo) update(ctx context.Context, track *domain.Track, writeTitle 
 		}
 	}
 	return tx.Commit()
+}
+
+func scanAlbumLinksMatch(ctx context.Context, tx *sql.Tx, trackID string, expected []*domain.TrackAlbum) (bool, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT ta.album_id, ta.track_number, ta.disc_number, al.title
+		FROM track_albums ta JOIN albums al ON al.id = ta.album_id WHERE ta.track_id = $1`, trackID)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	byID := make(map[string]*domain.TrackAlbum, len(expected))
+	for _, link := range expected {
+		byID[link.AlbumID] = link
+	}
+	matches := true
+	for rows.Next() {
+		var id, title string
+		var trackNumber, discNumber int
+		if err := rows.Scan(&id, &trackNumber, &discNumber, &title); err != nil {
+			return false, err
+		}
+		link := byID[id]
+		if link == nil || link.TrackNumber != trackNumber || link.DiscNumber != discNumber ||
+			(link.Album != nil && link.Album.Title != title) {
+			matches = false
+		}
+		delete(byID, id)
+	}
+	return matches && len(byID) == 0, rows.Err()
 }
 
 func updateTrack(ctx context.Context, tx *sql.Tx, track *domain.Track, writeTitle bool, previous *domain.Track) error {

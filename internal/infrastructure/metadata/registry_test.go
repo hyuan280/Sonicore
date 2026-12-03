@@ -11,6 +11,27 @@ import (
 	"github.com/sonicore/server/internal/core/port"
 )
 
+func TestMergeCandidateKeepsReleaseFieldsTogether(t *testing.T) {
+	user := &port.MetadataCandidate{Source: "netease", Album: "Original Album", UserAlbum: true, Year: 2003, UserYear: true}
+	other := &port.MetadataCandidate{
+		Source: "netease", Title: "Song", ExternalID: "song-id", Album: "Compilation",
+		AlbumExternalID: "compilation-id", Year: 2020, Genre: "Pop", AlbumCountry: "CN",
+	}
+	mergeCandidate(other, user, port.TargetFields())
+	require.Equal(t, "song-id", user.ExternalID)
+	require.Equal(t, "Original Album", user.Album)
+	require.Equal(t, 2003, user.Year)
+	require.Empty(t, user.AlbumExternalID)
+	require.Empty(t, user.Genre)
+	require.Empty(t, user.AlbumCountry)
+
+	other.Album, other.AlbumExternalID = "Original album", "original-id"
+	mergeCandidate(other, user, port.TargetFields())
+	require.Equal(t, "original-id", user.AlbumExternalID)
+	require.Equal(t, 2003, user.Year)
+	require.Equal(t, "Pop", user.Genre)
+}
+
 // fakeSource is a scriptable port.MetadataSource for registry tests.
 type fakeSource struct {
 	name           string

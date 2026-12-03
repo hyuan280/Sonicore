@@ -76,6 +76,35 @@ func TestUpdateFromScanLeavesUnchangedTitleOutOfSQL(t *testing.T) {
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
+func TestUpdateFromScanSkipsStaleAlbumLinks(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		expected []*domain.TrackAlbum
+		actualID string
+	}{
+		{name: "album added after scan read", actualID: "user-album"},
+		{name: "placeholder replaced after scan read", expected: []*domain.TrackAlbum{{AlbumID: "unknown", DiscNumber: 1}}, actualID: "user-album"},
+		{name: "placeholder renamed in place", expected: []*domain.TrackAlbum{{AlbumID: "unknown", DiscNumber: 1, Album: &domain.Album{Title: domain.UnknownAlbumName}}}, actualID: "unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, mock := newMockDB(t)
+			previous := &domain.Track{ID: "track", Hash: "same", Albums: tc.expected}
+			track := *previous
+			track.Albums = []*domain.TrackAlbum{{AlbumID: "scan-album"}}
+			mock.ExpectBegin()
+			mock.ExpectQuery(`SELECT id FROM albums .* FOR NO KEY UPDATE`).
+				WillReturnRows(sqlmock.NewRows([]string{"id"}))
+			mock.ExpectExec(`UPDATE tracks SET`).WillReturnResult(sqlmock.NewResult(0, 1))
+			mock.ExpectQuery(`SELECT ta.album_id, ta.track_number, ta.disc_number, al.title`).WithArgs(track.ID).
+				WillReturnRows(sqlmock.NewRows([]string{"album_id", "track_number", "disc_number", "title"}).AddRow(tc.actualID, 0, 1, "User Album"))
+			mock.ExpectCommit()
+			require.NoError(t, NewTrackRepo(db).UpdateFromScan(t.Context(), &track, previous))
+			require.Empty(t, track.Albums, "do not enrich the rejected association")
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
+
 func TestUpdateFromScanRebuildsLinksForReplacedFile(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
