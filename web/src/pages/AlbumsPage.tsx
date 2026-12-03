@@ -2,7 +2,6 @@ import { useEffect, useState, useRef, useCallback } from "react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
 import { ROUTES } from "../lib/constants";
-import { api } from "../api/client";
 import { Card, CardGrid } from "../components/ui/card";
 import {
   Disc3,
@@ -23,8 +22,7 @@ interface AlbumItem {
   id: string;
   title: string;
   name: string;
-  artist: string;
-  artistId?: string;
+  artist?: { name: string };
   year: number;
   song_count: number;
   cover_image_id?: string;
@@ -247,18 +245,12 @@ export default function AlbumsPage() {
                     />
                   </div>
                   <div className="p-3">
-                    <p className="font-medium text-sm truncate">{a.title || a.name}</p>
-                    {a.artistId ? (
-                      <Link
-                        to={`${ROUTES.artists}/${a.artistId}`}
-                        className="text-xs text-zinc-400 truncate hover:text-white transition-colors block"
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        {a.artist || ""}
-                      </Link>
-                    ) : (
-                      <p className="text-xs text-zinc-400 truncate">{a.artist || ""}</p>
-                    )}
+                    <p className="font-medium text-sm truncate">
+                      {a.title || a.name}
+                      {a.artist?.name && (
+                        <span className="font-normal text-zinc-400"> · {a.artist.name}</span>
+                      )}
+                    </p>
                     <div className="flex items-center gap-2 text-xs text-zinc-500 mt-1">
                       <span>{a.year || ""}</span>
                       {a.country && <span>· {a.country}</span>}
@@ -297,16 +289,8 @@ export default function AlbumsPage() {
                 </div>
                 <div className="flex-1 min-w-0">
                   <p className="text-sm truncate">{a.title || a.name}</p>
-                  {a.artistId ? (
-                    <Link
-                      to={`/artists/${a.artistId}`}
-                      className="text-xs text-zinc-500 truncate hover:text-white transition-colors block"
-                      onClick={(e) => e.stopPropagation()}
-                    >
-                      {a.artist || ""}
-                    </Link>
-                  ) : (
-                    <p className="text-xs text-zinc-500 truncate">{a.artist || ""}</p>
+                  {a.artist?.name && (
+                    <p className="text-xs text-zinc-500 truncate">{a.artist.name}</p>
                   )}
                 </div>
                 <span className="text-xs text-zinc-500">{a.year || ""}</span>

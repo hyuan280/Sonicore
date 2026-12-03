@@ -54,13 +54,14 @@ const albumColsPrefixed = `al.id, al.title, al.artist_id, al.external_id, al.met
 
 func scanAlbum(scanner interface {
 	Scan(dest ...interface{}) error
-}) (*domain.Album, error) {
+}, extraColumns ...interface{}) (*domain.Album, error) {
 	var a domain.Album
 	var coverID sql.NullString
 	var ext []byte
-	err := scanner.Scan(&a.ID, &a.Title, &a.ArtistID,
+	columns := []interface{}{&a.ID, &a.Title, &a.ArtistID,
 		&a.ExternalID, &a.MetadataSource, &ext, &a.Country, &a.Year, &a.Genre, &coverID,
-		&a.SongCount, &a.Duration, &a.CreatedAt, &a.UpdatedAt)
+		&a.SongCount, &a.Duration, &a.CreatedAt, &a.UpdatedAt}
+	err := scanner.Scan(append(columns, extraColumns...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -229,8 +230,9 @@ func (r *AlbumRepo) FindByExternalID(ctx context.Context, source, id string) (*d
 
 func (r *AlbumRepo) FindAccessible(ctx context.Context, userID string) ([]domain.Album, error) {
 	rows, err := r.db.QueryContext(ctx,
-		`SELECT DISTINCT `+albumColsPrefixed+`
+		`SELECT DISTINCT `+albumColsPrefixed+`, ar.name
 		 FROM albums al
+		 INNER JOIN artists ar ON ar.id = al.artist_id
 		 INNER JOIN track_albums ta ON ta.album_id = al.id
 		 INNER JOIN tracks t ON t.id = ta.track_id
 		 INNER JOIN library_members lm ON lm.library_id = t.library_id
@@ -243,10 +245,12 @@ func (r *AlbumRepo) FindAccessible(ctx context.Context, userID string) ([]domain
 
 	var albums []domain.Album
 	for rows.Next() {
-		a, err := scanAlbum(rows)
+		var artistName string
+		a, err := scanAlbum(rows, &artistName)
 		if err != nil {
 			return nil, err
 		}
+		a.Artist = &domain.Artist{ID: a.ArtistID, Name: artistName}
 		albums = append(albums, *a)
 	}
 	return albums, rows.Err()
