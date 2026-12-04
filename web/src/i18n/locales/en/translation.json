@@ -80,6 +80,7 @@
     "heat": "Heat"
   },
   "trackTable": {
+    "sort": "Sort tracks",
     "select": "Select",
     "selected": "{{count}} selected",
     "number": "#",

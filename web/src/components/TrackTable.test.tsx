@@ -7,6 +7,105 @@ import TrackTable from "./TrackTable";
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
 vi.mock("./TrackContextMenu", () => ({ default: () => <div role="menu" /> }));
 
+it("offers sorting between the page indicator and previous-page button", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  const onSortChange = vi.fn();
+  try {
+    await act(async () => {
+      root.render(
+        <TrackTable
+          tracks={[]}
+          page={2}
+          perPage={20}
+          total={50}
+          onPageChange={() => {}}
+          sort="heat"
+          onSortChange={onSortChange}
+          onPlay={() => {}}
+          multi={false}
+          selected={new Set()}
+          onMultiToggle={() => {}}
+          onToggleSelect={() => {}}
+        />,
+      );
+    });
+    const trigger = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="trackTable.sort: songs.sortHeat"]',
+    )!;
+    expect(trigger.textContent?.trim()).toBe("songs.sortHeat");
+    const dropdown = trigger.parentElement;
+    expect(dropdown?.previousElementSibling?.previousElementSibling?.textContent).toBe("2 / 3");
+    expect(dropdown?.nextElementSibling?.nextElementSibling?.textContent).toBe("trackTable.prev");
+    await act(async () => trigger.click());
+    const options = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')];
+    const checked = options.find((option) => option.getAttribute("aria-checked") === "true");
+    expect(checked?.textContent).toBe("songs.sortHeat");
+    expect(document.activeElement).toBe(checked);
+    const plays = options.find((option) => option.textContent === "songs.sortPlays");
+    await act(async () => {
+      checked!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+    });
+    expect(document.activeElement).toBe(plays);
+    await act(async () => plays!.click());
+    expect(onSortChange).toHaveBeenCalledWith("plays");
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+    expect(document.activeElement).toBe(trigger);
+    await act(async () => trigger.click());
+    await act(async () => {
+      document.activeElement?.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+      );
+    });
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+    expect(document.activeElement).toBe(trigger);
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("passes the page and full-list indices when playing a track on a later client-side page", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  const onPlay = vi.fn();
+  try {
+    await act(async () => {
+      root.render(
+        <TrackTable
+          tracks={Array.from({ length: 21 }, (_, index) => ({
+            id: String(index + 1),
+            title: `Track ${index + 1}`,
+            duration: 100,
+          }))}
+          perPage={20}
+          onPlay={onPlay}
+          multi={false}
+          selected={new Set()}
+          onMultiToggle={() => {}}
+          onToggleSelect={() => {}}
+        />,
+      );
+    });
+    const next = [...container.querySelectorAll("button")].find(
+      (button) => button.textContent === "trackTable.next",
+    );
+    await act(async () => next!.click());
+    const title = [...container.querySelectorAll("span")].find(
+      (span) => span.textContent === "Track 21",
+    );
+    await act(async () => title!.click());
+    expect(onPlay).toHaveBeenCalledWith(0, 20);
+  } finally {
+    await act(async () => root.unmount());
+    vi.unstubAllGlobals();
+  }
+});
+
 it("discards an open context menu when its track leaves the displayed page", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   const container = document.createElement("div");

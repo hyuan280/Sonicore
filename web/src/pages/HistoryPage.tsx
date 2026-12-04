@@ -1,10 +1,11 @@
-import { useEffect, useState, useRef, useCallback } from "react";
+import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { usePlayer, type PlayerTrack } from "../stores/player";
 import { api } from "../api/client";
 import { Button } from "../components/ui/button";
 import { Play, Trash2, X } from "lucide-react";
 import TrackTable, { type TrackRow, type ReportActionError } from "../components/TrackTable";
+import { useTrackSort } from "../hooks/useTrackSort";
 import { usePerPage } from "../hooks/usePerPage";
 
 export default function HistoryPage() {
@@ -12,35 +13,44 @@ export default function HistoryPage() {
   const player = usePlayer();
   const [records, setRecords] = useState<any[]>([]);
   const [page, setPage] = useState(1);
+  const [sort, setSort] = useTrackSort();
   const [perPage, setPerPage] = usePerPage("tracks", 20);
   const [total, setTotal] = useState(0);
   const [searchQ, setSearchQ] = useState("");
+  const [query, setQuery] = useState("");
+  const [loadStatus, setLoadStatus] = useState<"loading" | "ready" | "failed">("loading");
+  const [retry, setRetry] = useState(0);
   const [multi, setMulti] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  const timerRef = useRef<ReturnType<typeof setTimeout>>(undefined);
-
-  const load = useCallback(async () => {
-    const params = new URLSearchParams({ page: String(page), per_page: String(perPage) });
-    if (searchQ.trim()) params.set("q", searchQ.trim());
-    const d = await fetch(`/api/user/history/list?${params}`, {
-      headers: { Authorization: "Bearer " + localStorage.getItem("token") },
-    }).then((r) => r.json());
-    const items = d.items || [];
-    setRecords(items);
-    setTotal(d.total || 0);
-  }, [page, perPage, searchQ]);
-
   useEffect(() => {
-    load();
-  }, [page, perPage]);
-
-  useEffect(() => {
-    clearTimeout(timerRef.current);
-    timerRef.current = setTimeout(() => {
-      load();
+    const nextQuery = searchQ.trim();
+    if (nextQuery === query) return;
+    const timer = setTimeout(() => {
+      setQuery(nextQuery);
+      setPage(1);
     }, 500);
-    return () => clearTimeout(timerRef.current);
-  }, [searchQ]);
+    return () => clearTimeout(timer);
+  }, [searchQ, query]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    setLoadStatus("loading");
+    setRecords([]);
+    setSelected(new Set());
+    api.user
+      .history(page, perPage, { q: query, sort, signal })
+      .then((data) => {
+        if (signal.aborted) return;
+        setRecords(data.items ?? []);
+        setTotal(data.total);
+        setLoadStatus("ready");
+      })
+      .catch(() => {
+        if (!signal.aborted) setLoadStatus("failed");
+      });
+    return () => controller.abort();
+  }, [page, perPage, query, sort, retry]);
 
   const tracks: TrackRow[] = records.map((h) => ({
     id: h.id,
@@ -122,6 +132,11 @@ export default function HistoryPage() {
     setSelected(new Set());
   };
 
+  let emptyTextKey = "trackTable.noHistoryYet";
+  if (loadStatus === "loading") {
+    emptyTextKey = "common.loading";
+  }
+
   return (
     <div>
       <TrackTable
@@ -130,6 +145,11 @@ export default function HistoryPage() {
         perPage={perPage}
         total={total}
         onPageChange={setPage}
+        sort={sort}
+        onSortChange={(value) => {
+          setPage(1);
+          setSort(value);
+        }}
         onPerPageChange={(val) => {
           setPerPage(val);
           setPage(1);
@@ -184,7 +204,18 @@ export default function HistoryPage() {
             <Trash2 className="w-4 h-4" />
           </button>
         )}
-        emptyText={t("trackTable.noHistoryYet")}
+        emptyText={
+          loadStatus === "failed" ? (
+            <span role="status" className="inline-flex items-center gap-2 text-red-400">
+              {t("common.errorLoadingPage")}
+              <Button size="sm" variant="ghost" onClick={() => setRetry((value) => value + 1)}>
+                {t("common.retry")}
+              </Button>
+            </span>
+          ) : (
+            t(emptyTextKey)
+          )
+        }
         header={
           <div className="relative flex items-center">
             <div className="shrink-0">
@@ -197,7 +228,6 @@ export default function HistoryPage() {
                 value={searchQ}
                 onChange={(e) => {
                   setSearchQ(e.target.value);
-                  setPage(1);
                 }}
                 className="w-full px-3 py-1.5 pr-8 text-sm bg-zinc-800 text-zinc-300 border-none outline-none placeholder-zinc-500"
               />
@@ -205,7 +235,6 @@ export default function HistoryPage() {
                 <button
                   onClick={() => {
                     setSearchQ("");
-                    setPage(1);
                   }}
                   className="absolute right-5 top-1/2 -translate-y-1/2 p-1 text-zinc-500 hover:text-white cursor-pointer"
                 >
@@ -214,12 +243,15 @@ export default function HistoryPage() {
               )}
             </div>
             <div className="flex-1" />
-            {records.length > 0 && (
-              <Button size="sm" onClick={playCurrentPage}>
-                <Play className="w-4 h-4 mr-1" />
-                {t("player.playCurrentPage")}
-              </Button>
-            )}
+            <Button
+              size="sm"
+              onClick={playCurrentPage}
+              disabled={records.length === 0}
+              className="shrink-0 disabled:cursor-not-allowed disabled:hover:bg-green-600"
+            >
+              <Play className="w-4 h-4 mr-1" />
+              {t("player.playCurrentPage")}
+            </Button>
           </div>
         }
       />

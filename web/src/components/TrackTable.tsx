@@ -23,8 +23,11 @@ import ArtistLink from "./ArtistLink";
 import HeatBadge from "./HeatBadge";
 import TrackContextMenu from "./TrackContextMenu";
 import { InlineError } from "./ui/inline-error";
+import { DropdownMenu, MenuRadio } from "./ui/menu";
 import { useInlineError } from "../hooks/useInlineError";
 import { useTrackFavorites } from "../hooks/useTrackFavorites";
+import { usePerPageDropdown } from "../hooks/usePerPageDropdown";
+import { trackSortOptions, type TrackSort } from "../hooks/useTrackSort";
 import { formatDuration, coverImageUrl } from "../lib/utils";
 
 export interface TrackRow {
@@ -60,7 +63,7 @@ interface TrackTableProps {
   showArtist?: boolean;
   showAlbum?: boolean;
   showDuration?: boolean;
-  onPlay: (index: number) => void;
+  onPlay: (pageIndex: number, listIndex: number) => void;
   currentTrackId?: string | null;
   multi: boolean;
   selected: Set<string>;
@@ -76,11 +79,13 @@ interface TrackTableProps {
   perPage?: number;
   total?: number;
   onPageChange?: (page: number) => void;
+  sort?: TrackSort;
+  onSortChange?: (sort: TrackSort) => void;
   onPerPageChange?: (perPage: number) => void;
   extraColumn?: (track: TrackRow) => React.ReactNode;
   extraColumnHeader?: string;
   extraAction?: (track: TrackRow, index: number, reportError: ReportActionError) => React.ReactNode;
-  emptyText?: string;
+  emptyText?: React.ReactNode;
   onBulkChange?: () => void;
 }
 
@@ -106,6 +111,8 @@ export default function TrackTable({
   perPage: extPerPage = 30,
   total: extTotal,
   onPageChange,
+  sort = "",
+  onSortChange,
   onPerPageChange,
   extraColumn,
   extraColumnHeader,
@@ -120,7 +127,7 @@ export default function TrackTable({
   const [internalPage, setInternalPage] = useState(1);
   const [internalPerPage, setInternalPerPage] = useState(extPerPage);
   const [pageEditing, setPageEditing] = useState(false);
-  const [perPageOpen, setPerPageOpen] = useState(false);
+  const { perPageOpen, setPerPageOpen, perPageRef } = usePerPageDropdown();
   const [editValue, setEditValue] = useState("");
   const [menu, setMenu] = useState<{ track: TrackRow; x: number; y: number } | null>(null);
   // The failing action is tracked so the bubble can be anchored to the button
@@ -293,6 +300,44 @@ export default function TrackTable({
 
   const closeMenu = useCallback(() => setMenu(null), []);
 
+  const currentSortLabel = t(
+    trackSortOptions.find(({ value }) => value === sort)?.label ?? "songs.sortDefault",
+  );
+  const sortControl = onSortChange && (
+    <>
+      <DropdownMenu
+        align="left"
+        manageFocus
+        trigger={(toggle, _open, ariaProps) => (
+          <button
+            type="button"
+            {...ariaProps}
+            aria-label={`${t("trackTable.sort")}: ${currentSortLabel}`}
+            onClick={toggle}
+            className="px-3 py-2 text-sm text-zinc-400 hover:text-white hover:bg-zinc-700 cursor-pointer transition-colors whitespace-nowrap"
+          >
+            {currentSortLabel} <ChevronDown className="w-4 h-4 inline-block -m-0.5" />
+          </button>
+        )}
+      >
+        {trackSortOptions.map(({ value, label }) => (
+          <MenuRadio
+            key={value}
+            label={t(label)}
+            checked={sort === value}
+            onSelect={() => {
+              if (value === sort) return;
+              setMenu(null);
+              if (!serverPaged) setInternalPage(1);
+              onSortChange(value);
+            }}
+          />
+        ))}
+      </DropdownMenu>
+      <span className="w-px h-4 bg-zinc-700" />
+    </>
+  );
+
   return (
     <div>
       <div className="sticky top-0 z-10 bg-black pb-2 space-y-2 px-6 pt-6">
@@ -424,7 +469,7 @@ export default function TrackTable({
                   {t("trackTable.tracks", { count: total })}
                 </span>
                 <div className="flex items-center bg-zinc-800 rounded-lg">
-                  <div className="relative">
+                  <div className="relative" ref={perPageRef}>
                     <button
                       onClick={() => setPerPageOpen(!perPageOpen)}
                       className="px-3 py-2 text-sm text-zinc-400 hover:text-white hover:bg-zinc-700 rounded-l-lg cursor-pointer transition-colors"
@@ -494,6 +539,7 @@ export default function TrackTable({
                     )}
                   </div>
                   <span className="w-px h-4 bg-zinc-700" />
+                  {sortControl}
                   <button
                     disabled={page <= 1}
                     onClick={() => handlePageChange(page - 1)}
@@ -519,7 +565,7 @@ export default function TrackTable({
           <div className="flex items-center justify-end gap-2">
             <span className="text-sm text-zinc-400">{total} tracks</span>
             <div className="flex items-center bg-zinc-800 rounded-lg">
-              <div className="relative">
+              <div className="relative" ref={perPageRef}>
                 <button
                   onClick={() => setPerPageOpen(!perPageOpen)}
                   className="px-3 py-2 text-sm text-zinc-400 hover:text-white hover:bg-zinc-700 rounded-l-lg cursor-pointer transition-colors"
@@ -589,6 +635,7 @@ export default function TrackTable({
                 )}
               </div>
               <span className="w-px h-4 bg-zinc-700" />
+              {sortControl}
               <button
                 disabled={page <= 1}
                 onClick={() => handlePageChange(page - 1)}
@@ -678,7 +725,7 @@ export default function TrackTable({
                   onClick={(e) => {
                     e.stopPropagation();
                     if (multi) onToggleSelect(t.id);
-                    else onPlay(i);
+                    else onPlay(i, displayIdx);
                   }}
                 >
                   {t.cover_image_id ? (
@@ -716,7 +763,7 @@ export default function TrackTable({
                   className="w-7 shrink-0 justify-end inline-flex items-center"
                   onClick={(e) => {
                     e.stopPropagation();
-                    onPlay(i);
+                    onPlay(i, displayIdx);
                   }}
                 >
                   <span className={`text-sm ${isCurrent ? "text-green-500" : "text-zinc-500"}`}>
@@ -725,7 +772,7 @@ export default function TrackTable({
                 </div>
                 <span
                   className="flex-1 min-w-[200px] flex items-center gap-2 ml-3 text-sm cursor-pointer overflow-hidden"
-                  onClick={() => onPlay(i)}
+                  onClick={() => onPlay(i, displayIdx)}
                 >
                   <span className={`truncate min-w-0 ${isCurrent ? "text-green-500" : ""}`}>
                     {t.title}

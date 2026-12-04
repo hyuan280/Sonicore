@@ -429,12 +429,12 @@ func TestTrackRepoFindAccessibleArtistTracksPastFirstHundred(t *testing.T) {
 		WithArgs("u-1", "a-1").
 		WillReturnRows(sqlmock.NewRows([]string{"count", "roles"}).AddRow(101, "{composer}"))
 	mock.ExpectQuery(regexp.QuoteMeta(`FROM artist_tracks r JOIN tracks t ON t.id = r.id
-		 ORDER BY t.title, t.id LIMIT $3 OFFSET $4`)).
+		 ORDER BY t.heat DESC, t.title, t.id LIMIT $3 OFFSET $4`)).
 		WithArgs("u-1", "a-1", 20, 100).
 		WillReturnRows(sqlmock.NewRows(trackColumns()).AddRow(trackValues(track)...))
 
 	mock.ExpectCommit()
-	tracks, total, roles, err := repo.FindAccessibleArtistTracks(context.Background(), "a-1", "u-1", 6, 20)
+	tracks, total, roles, err := repo.FindAccessibleArtistTracks(context.Background(), "a-1", "u-1", 6, 20, "heat")
 	require.NoError(t, err)
 	require.Len(t, tracks, 1)
 	assert.Equal(t, track.ID, tracks[0].ID)
@@ -452,7 +452,7 @@ func TestTrackRepoFindAccessibleArtistTracksPastLastPage(t *testing.T) {
 		WillReturnRows(sqlmock.NewRows([]string{"count", "roles"}).AddRow(20, "{performer}"))
 	mock.ExpectCommit()
 
-	tracks, total, roles, err := repo.FindAccessibleArtistTracks(context.Background(), "a-1", "u-1", 2, 20)
+	tracks, total, roles, err := repo.FindAccessibleArtistTracks(context.Background(), "a-1", "u-1", 2, 20, "")
 	require.NoError(t, err)
 	assert.Empty(t, tracks)
 	assert.Equal(t, 20, total)

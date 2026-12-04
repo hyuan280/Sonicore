@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import type { PlayerTrack } from "../stores/player";
 
 export type Role = "super_admin" | "admin" | "user";
 
@@ -72,10 +73,22 @@ export interface ArtistDetailResponse {
   total: number;
 }
 
-export interface ArtistDetailTrack extends Omit<import("../stores/player").PlayerTrack, "suffix"> {
+export interface ArtistDetailTrack extends Omit<PlayerTrack, "suffix"> {
   file_format: string;
   heat?: number;
   artists: { artist_id: string; name: string; role: string }[];
+}
+
+export interface PlaylistDetailTrack extends PlayerTrack {
+  file_format: string;
+  heat: number;
+  play_count: number;
+  last_played_at: string | null;
+}
+
+export interface PlaylistDetailResponse {
+  name: string;
+  tracks: PlaylistDetailTrack[] | null;
 }
 
 export interface AlbumDetail {
@@ -86,8 +99,20 @@ export interface AlbumDetail {
   year: number;
   genre: string;
   duration: number;
-  cover_image_id?: string;
-  country?: string;
+  cover_image_id: string | null;
+  country: string;
+}
+
+export interface AlbumDetailTrack extends Omit<ArtistDetailTrack, "cover_image_id"> {
+  cover_image_id: string | null;
+}
+
+export interface AlbumDetailResponse {
+  album: AlbumDetail | null;
+  tracks: AlbumDetailTrack[] | null;
+  page: number;
+  per_page: number;
+  total: number;
 }
 
 export interface Album {

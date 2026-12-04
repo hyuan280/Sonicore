@@ -1,6 +1,6 @@
 import { useTranslation } from "react-i18next";
 import { ChevronLeft, ChevronRight, ChevronDown } from "lucide-react";
-import { useState } from "react";
+import { usePerPageDropdown } from "../hooks/usePerPageDropdown";
 
 interface PageNavProps {
   page: number;
@@ -20,14 +20,14 @@ export default function PageNav({
   onPerPage,
 }: PageNavProps) {
   const { t } = useTranslation();
-  const [perPageOpen, setPerPageOpen] = useState(false);
+  const { perPageOpen, setPerPageOpen, perPageRef } = usePerPageDropdown();
   const shownTotalPages = Math.max(totalPages, 1);
   return (
     <div className="flex items-center justify-end gap-2">
       <span className="text-sm text-zinc-400">{t("trackTable.tracks", { count: total })}</span>
       {totalPages > 1 && (
         <div className="flex items-center bg-zinc-800 rounded-lg">
-          <div className="relative">
+          <div className="relative" ref={perPageRef}>
             <button
               type="button"
               aria-haspopup="menu"

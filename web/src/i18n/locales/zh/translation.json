@@ -80,6 +80,7 @@
     "heat": "热度"
   },
   "trackTable": {
+    "sort": "曲目排序",
     "select": "选择",
     "selected": "已选 {{count}} 项",
     "number": "#",

@@ -79,7 +79,7 @@ func TestListFavoritesTrackType(t *testing.T) {
 		WithArgs("u-001").
 		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
 	// main query
-	mock.ExpectQuery(regexp.QuoteMeta(`SELECT DISTINCT ON`)).
+	mock.ExpectQuery(regexp.QuoteMeta(`t.version ASC, f.created_at DESC, f.item_id ASC ) t ORDER BY t.heat DESC, t.title, t.item_id LIMIT $2 OFFSET $3`)).
 		WithArgs("u-001", sqlmock.AnyArg(), sqlmock.AnyArg()).
 		WillReturnRows(sqlmock.NewRows([]string{"item_type", "item_id", "created_at", "title", "album_title", "album_id", "duration", "file_format", "cover_image_id", "version", "version_label", "external_id", "metadata_source", "heat"}).
 			AddRow("track", "t-001", time.Now(), "Song", "Album", "alb-1", 200.0, "mp3", nil, 1, "", "", "musicbrainz", 42))
@@ -90,11 +90,26 @@ func TestListFavoritesTrackType(t *testing.T) {
 			AddRow("t-001", "art-1", "performer", 0, "Band", "", "musicbrainz"))
 
 	rec := httptest.NewRecorder()
-	h.ListFavorites(rec, udRequest(http.MethodGet, "/api/user/favorites?type=track", "", "u-001"))
+	h.ListFavorites(rec, udRequest(http.MethodGet, "/api/user/favorites?type=track&sort=heat", "", "u-001"))
 
 	assert.Equal(t, http.StatusOK, rec.Code)
 	assert.Contains(t, rec.Body.String(), `"title":"Song"`)
 	assert.Contains(t, rec.Body.String(), `"artists"`)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestListFavoritesTrackSearchSorted(t *testing.T) {
+	h, mock := newUserDataHandler(t)
+	mock.ExpectQuery(regexp.QuoteMeta(`SELECT COUNT(DISTINCT CASE`)).
+		WithArgs("u-001", "%Song%").
+		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
+	mock.ExpectQuery(regexp.QuoteMeta(`t.version ASC, f.created_at DESC, f.item_id ASC ) t ORDER BY t.play_count DESC, t.title, t.item_id LIMIT $3 OFFSET $4`)).
+		WithArgs("u-001", "%Song%", 10, 0).
+		WillReturnRows(sqlmock.NewRows([]string{"item_id"}))
+
+	rec := httptest.NewRecorder()
+	h.ListFavorites(rec, udRequest(http.MethodGet, "/api/user/favorites?type=track&q=Song&sort=plays", "", "u-001"))
+	assert.Equal(t, http.StatusOK, rec.Code)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
@@ -231,7 +246,7 @@ func TestListHistory(t *testing.T) {
 	mock.ExpectQuery(regexp.QuoteMeta(`SELECT COUNT(*) FROM play_history WHERE user_id = $1`)).
 		WithArgs("u-001").
 		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
-	mock.ExpectQuery(regexp.QuoteMeta(`SELECT ph.id, ph.track_id, ph.played_at`)).
+	mock.ExpectQuery(regexp.QuoteMeta(`SELECT ph.id, ph.track_id, ph.played_at,`)+`.*`+regexp.QuoteMeta(`ORDER BY ph.played_at DESC, ph.id LIMIT $2 OFFSET $3`)).
 		WithArgs("u-001", sqlmock.AnyArg(), sqlmock.AnyArg()).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "track_id", "played_at", "title", "album_title", "album_id", "duration", "file_format", "cover_image_id", "heat"}).
 			AddRow("h-1", "t-001", time.Now(), "Song", "Album", "alb-1", 200.0, "mp3", nil, 7))
@@ -240,7 +255,7 @@ func TestListHistory(t *testing.T) {
 		WillReturnRows(sqlmock.NewRows([]string{"track_id", "artist_id", "role", "sort_order", "name", "external_id", "metadata_source"}))
 
 	rec := httptest.NewRecorder()
-	h.ListHistory(rec, udRequest(http.MethodGet, "/api/user/history", "", "u-001"))
+	h.ListHistory(rec, udRequest(http.MethodGet, "/api/user/history?sort=recent", "", "u-001"))
 
 	assert.Equal(t, http.StatusOK, rec.Code)
 	assert.Contains(t, rec.Body.String(), `"title":"Song"`)

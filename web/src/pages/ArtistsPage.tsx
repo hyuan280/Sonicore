@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import { coverImageUrl } from "../lib/utils";
 import { usePerPage } from "../hooks/usePerPage";
+import { usePerPageDropdown } from "../hooks/usePerPageDropdown";
 import { useViewLayout } from "../hooks/useViewLayout";
 import { useScan } from "../stores/scan";
 
@@ -46,7 +47,7 @@ export default function ArtistsPage() {
   const { layout, toggleLayout } = useViewLayout("artists");
   const [searchQ, setSearchQ] = useState("");
   const [pageEditing, setPageEditing] = useState(false);
-  const [perPageOpen, setPerPageOpen] = useState(false);
+  const { perPageOpen, setPerPageOpen, perPageRef } = usePerPageDropdown();
   const [editValue, setEditValue] = useState("");
   const timerRef = useRef<ReturnType<typeof setTimeout>>(undefined);
 
@@ -134,7 +135,7 @@ export default function ArtistsPage() {
             {t("artist.totalArtists", { count: total })}
           </span>
           <div className="flex items-center bg-zinc-800 rounded-lg">
-            <div className="relative">
+            <div className="relative" ref={perPageRef}>
               <button
                 onClick={() => setPerPageOpen(!perPageOpen)}
                 className="px-3 py-2 text-sm text-zinc-400 hover:text-white hover:bg-zinc-700 rounded-l-lg cursor-pointer transition-colors"

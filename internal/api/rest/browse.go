@@ -147,45 +147,7 @@ func (h *DataHandler) Tracks(w http.ResponseWriter, r *http.Request) {
 	if manage {
 		sortBy = "title"
 	}
-	switch sortBy {
-	case "title":
-		sort.Slice(filtered, func(i, j int) bool {
-			if filtered[i].Title == filtered[j].Title {
-				return filtered[i].ID < filtered[j].ID
-			}
-			return filtered[i].Title < filtered[j].Title
-		})
-	case "heat":
-		sort.SliceStable(filtered, func(i, j int) bool {
-			if filtered[i].Heat != filtered[j].Heat {
-				return filtered[i].Heat > filtered[j].Heat
-			}
-			return filtered[i].Title < filtered[j].Title
-		})
-	case "plays":
-		sort.SliceStable(filtered, func(i, j int) bool {
-			if filtered[i].PlayCount != filtered[j].PlayCount {
-				return filtered[i].PlayCount > filtered[j].PlayCount
-			}
-			return filtered[i].Title < filtered[j].Title
-		})
-	case "recent":
-		sort.SliceStable(filtered, func(i, j int) bool {
-			ti, tj := filtered[i].LastPlayedAt, filtered[j].LastPlayedAt
-			switch {
-			case ti == nil && tj == nil:
-				return filtered[i].Title < filtered[j].Title
-			case ti == nil:
-				return false
-			case tj == nil:
-				return true
-			case !ti.Equal(*tj):
-				return ti.After(*tj)
-			default:
-				return filtered[i].Title < filtered[j].Title
-			}
-		})
-	}
+	sortTracks(filtered, sortBy)
 
 	total := len(filtered)
 	start := (page - 1) * perPage
@@ -337,7 +299,7 @@ func (h *DataHandler) ArtistDetail(w http.ResponseWriter, r *http.Request) {
 	}
 
 	albums, _ := h.albumRepo.FindByArtistID(r.Context(), artistID)
-	tracks, total, roles, err := h.trackRepo.FindAccessibleArtistTracks(r.Context(), artistID, userID, page, perPage)
+	tracks, total, roles, err := h.trackRepo.FindAccessibleArtistTracks(r.Context(), artistID, userID, page, perPage, r.URL.Query().Get("sort"))
 	if err != nil {
 		writeCodedError(w, http.StatusInternalServerError, domain.ErrInternal)
 		return
@@ -402,7 +364,7 @@ func (h *DataHandler) ArtistDetail(w http.ResponseWriter, r *http.Request) {
 
 func (h *DataHandler) ArtistQueue(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "private, no-store")
-	tracks, err := h.trackRepo.FindAccessibleArtistQueue(r.Context(), mux.Vars(r)["artistId"], middleware.GetUserID(r.Context()))
+	tracks, err := h.trackRepo.FindAccessibleArtistQueue(r.Context(), mux.Vars(r)["artistId"], middleware.GetUserID(r.Context()), r.URL.Query().Get("sort"))
 	if err != nil {
 		writeCodedError(w, http.StatusInternalServerError, domain.ErrInternal)
 		return
@@ -460,6 +422,37 @@ func (h *DataHandler) Albums(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func sortTracks(tracks []domain.Track, sortBy string) {
+	if sortBy != "title" && repository.TrackMetricOrder(sortBy) == "" {
+		return
+	}
+	sort.SliceStable(tracks, func(i, j int) bool {
+		a, b := tracks[i], tracks[j]
+		switch sortBy {
+		case "heat":
+			if a.Heat != b.Heat {
+				return a.Heat > b.Heat
+			}
+		case "plays":
+			if a.PlayCount != b.PlayCount {
+				return a.PlayCount > b.PlayCount
+			}
+		case "recent":
+			if a.LastPlayedAt == nil || b.LastPlayedAt == nil {
+				if a.LastPlayedAt != b.LastPlayedAt {
+					return a.LastPlayedAt != nil
+				}
+			} else if !a.LastPlayedAt.Equal(*b.LastPlayedAt) {
+				return a.LastPlayedAt.After(*b.LastPlayedAt)
+			}
+		}
+		if a.Title != b.Title {
+			return a.Title < b.Title
+		}
+		return a.ID < b.ID
+	})
+}
+
 func (h *DataHandler) AlbumDetail(w http.ResponseWriter, r *http.Request) {
 	userID := middleware.GetUserID(r.Context())
 	albumID := mux.Vars(r)["albumId"]
@@ -484,7 +477,12 @@ func (h *DataHandler) AlbumDetail(w http.ResponseWriter, r *http.Request) {
 		artistName = artist.Name
 	}
 
-	tracks, _ := h.trackRepo.FindByAlbumID(r.Context(), albumID)
+	tracks, err := h.trackRepo.FindByAlbumID(r.Context(), albumID)
+	if err != nil {
+		writeCodedError(w, http.StatusInternalServerError, domain.ErrInternal)
+		return
+	}
+	sortTracks(tracks, r.URL.Query().Get("sort"))
 	var trackList []map[string]interface{}
 	versionKeys := make(map[repository.VersionGroupKey]struct{})
 	for _, t := range tracks {

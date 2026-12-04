@@ -12,6 +12,7 @@ interface DropdownMenuProps {
   trigger: (toggle: () => void, open: boolean, ariaProps: TriggerAriaProps) => React.ReactNode;
   align?: "left" | "right";
   className?: string;
+  manageFocus?: boolean;
   children: React.ReactNode;
 }
 
@@ -41,7 +42,13 @@ export function handleMenuKeyDown(panel: HTMLElement | null, e: React.KeyboardEv
 // The menu panel is rendered through a portal with fixed positioning so it
 // can escape clipped/scrollable ancestors (e.g. the plugins tab row with
 // overflow-x-auto) instead of being cut off inside them.
-export function DropdownMenu({ trigger, align = "right", className, children }: DropdownMenuProps) {
+export function DropdownMenu({
+  trigger,
+  align = "right",
+  className,
+  manageFocus = false,
+  children,
+}: DropdownMenuProps) {
   const [open, setOpen] = useState(false);
   const [pos, setPos] = useState<{ top: number; left?: number; right?: number } | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -64,6 +71,24 @@ export function DropdownMenu({ trigger, align = "right", className, children }: 
     setOpen((prev) => !prev);
   }, []);
 
+  const close = useCallback(() => {
+    setOpen(false);
+    if (manageFocus) {
+      containerRef.current?.querySelector<HTMLElement>('[aria-haspopup="menu"]')?.focus();
+    }
+  }, [manageFocus]);
+
+  const panelVisible = open && pos !== null;
+  useEffect(() => {
+    if (!manageFocus || !panelVisible) return;
+    const panel = panelRef.current;
+    const item =
+      panel?.querySelector<HTMLButtonElement>(
+        'button[role^="menuitem"][aria-checked="true"]:enabled',
+      ) ?? panel?.querySelector<HTMLButtonElement>('button[role^="menuitem"]:enabled');
+    item?.focus();
+  }, [manageFocus, panelVisible]);
+
   useEffect(() => {
     if (!open) return;
     updatePos();
@@ -73,7 +98,7 @@ export function DropdownMenu({ trigger, align = "right", className, children }: 
       setOpen(false);
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
+      if (e.key === "Escape") close();
     };
     document.addEventListener("mousedown", onDown);
     document.addEventListener("keydown", onKey);
@@ -87,7 +112,7 @@ export function DropdownMenu({ trigger, align = "right", className, children }: 
       window.removeEventListener("resize", updatePos);
       window.removeEventListener("scroll", updatePos, true);
     };
-  }, [open, updatePos]);
+  }, [open, updatePos, close]);
 
   return (
     <div className="relative" ref={containerRef}>
@@ -110,9 +135,7 @@ export function DropdownMenu({ trigger, align = "right", className, children }: 
               className,
             )}
           >
-            <MenuContext.Provider value={{ close: () => setOpen(false) }}>
-              {children}
-            </MenuContext.Provider>
+            <MenuContext.Provider value={{ close }}>{children}</MenuContext.Provider>
           </div>,
           document.body,
         )}

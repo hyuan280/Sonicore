@@ -1,9 +1,11 @@
-import { useEffect, useState, useRef, useCallback } from "react";
+import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { api } from "../api/client";
 import { usePlayer } from "../stores/player";
 import { Play, X } from "lucide-react";
 import { Button } from "../components/ui/button";
 import TrackTable, { type TrackRow } from "../components/TrackTable";
+import { useTrackSort } from "../hooks/useTrackSort";
 import { usePerPage } from "../hooks/usePerPage";
 import { useScan } from "../stores/scan";
 
@@ -16,60 +18,45 @@ export default function SongsPage() {
   const { t } = useTranslation();
   const [total, setTotal] = useState(0);
   const [searchQ, setSearchQ] = useState("");
-  const [sort, setSort] = useState("");
+  const [query, setQuery] = useState("");
+  const [sort, setSort] = useTrackSort();
+  const [loadStatus, setLoadStatus] = useState<"loading" | "ready" | "failed">("loading");
+  const [retry, setRetry] = useState(0);
   const [multi, setMulti] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  const timerRef = useRef<ReturnType<typeof setTimeout>>(undefined);
-  // Guards against out-of-order responses: sort changes fire immediately while
-  // a pending searchQ debounce may fire a second request, so an older response
-  // must not overwrite a newer one.
-  const loadSeqRef = useRef(0);
-
-  const load = useCallback(async () => {
-    const seq = ++loadSeqRef.current;
-    const params = new URLSearchParams({ page: String(page), per_page: String(perPage) });
-    if (searchQ.trim()) params.set("q", searchQ.trim());
-    if (sort) params.set("sort", sort);
-    const r = await fetch(`/api/data/tracks?${params}`, {
-      headers: { Authorization: "Bearer " + localStorage.getItem("token") },
-    }).then((r) => r.json());
-    if (seq !== loadSeqRef.current) return;
-    const items: TrackRow[] = (r.items || []).map((t: any) => ({
-      id: t.id,
-      title: t.title,
-      duration: t.duration,
-      suffix: t.suffix,
-      cover_image_id: t.cover_image_id,
-      heat: t.heat,
-      artists: t.artists,
-      albums: t.albums,
-      versions: t.versions,
-    }));
-    setTracks(items);
-    setTotal(r.total || 0);
-  }, [page, perPage, searchQ, sort]);
-
-  // Keep the newest load() reachable from the debounce timer: its effect only
-  // depends on searchQ, so capturing `load` directly would let a pending timer
-  // fire with a stale sort/page and overwrite the newer result. Synced in an
-  // effect so the ref is not written during render.
-  const loadRef = useRef(load);
   useEffect(() => {
-    loadRef.current = load;
-  }, [load]);
-
-  useEffect(() => {
-    loadRef.current();
-    // scanRevision refetches when a library scan completes in the background.
-  }, [page, perPage, sort, scanRevision]);
-
-  useEffect(() => {
-    clearTimeout(timerRef.current);
-    timerRef.current = setTimeout(() => {
-      loadRef.current();
+    const nextQuery = searchQ.trim();
+    if (nextQuery === query) return;
+    const timer = setTimeout(() => {
+      setQuery(nextQuery);
+      setPage(1);
     }, 500);
-    return () => clearTimeout(timerRef.current);
-  }, [searchQ]);
+    return () => clearTimeout(timer);
+  }, [searchQ, query]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    const params: Record<string, string> = { page: String(page), per_page: String(perPage) };
+    if (query) params.q = query;
+    if (sort) params.sort = sort;
+
+    setLoadStatus("loading");
+    setTracks([]);
+    setSelected(new Set());
+    api.data
+      .tracksQuery(params, signal)
+      .then((data) => {
+        if (signal.aborted) return;
+        setTracks(data.items ?? []);
+        setTotal(data.total ?? 0);
+        setLoadStatus("ready");
+      })
+      .catch(() => {
+        if (!signal.aborted) setLoadStatus("failed");
+      });
+    return () => controller.abort();
+  }, [page, perPage, query, sort, scanRevision, retry]);
 
   const toggleSelect = (id: string) => {
     setSelected((prev) => {
@@ -96,7 +83,6 @@ export default function SongsPage() {
                 value={searchQ}
                 onChange={(e) => {
                   setSearchQ(e.target.value);
-                  setPage(1);
                 }}
                 className="w-full px-3 py-1.5 pr-8 text-sm bg-zinc-800 text-zinc-300 border-none outline-none placeholder-zinc-500"
               />
@@ -104,7 +90,6 @@ export default function SongsPage() {
                 <button
                   onClick={() => {
                     setSearchQ("");
-                    setPage(1);
                   }}
                   className="absolute right-5 top-1/2 -translate-y-1/2 p-1 text-zinc-500 hover:text-white cursor-pointer"
                 >
@@ -113,20 +98,8 @@ export default function SongsPage() {
               )}
             </div>
             <div className="flex-1" />
-            <select
-              value={sort}
-              onChange={(e) => {
-                setSort(e.target.value);
-                setPage(1);
-              }}
-              className="shrink-0 mr-2 px-2 py-1.5 text-sm bg-zinc-800 text-zinc-300 border-none outline-none rounded cursor-pointer"
-            >
-              <option value="">{t("songs.sortDefault")}</option>
-              <option value="heat">{t("songs.sortHeat")}</option>
-              <option value="plays">{t("songs.sortPlays")}</option>
-              <option value="recent">{t("songs.sortRecent")}</option>
-            </select>
             <Button
+              disabled={loadStatus !== "ready" || tracks.length === 0}
               onClick={() =>
                 player.setQueue(
                   tracks.map((t) => ({
@@ -143,7 +116,7 @@ export default function SongsPage() {
                 )
               }
               size="sm"
-              className="shrink-0"
+              className="shrink-0 disabled:cursor-not-allowed disabled:hover:bg-green-600"
             >
               <Play className="w-4 h-4 mr-1" />
               {t("player.playCurrentPage")}
@@ -177,11 +150,27 @@ export default function SongsPage() {
         perPage={perPage}
         total={total}
         onPageChange={setPage}
+        sort={sort}
+        onSortChange={(value) => {
+          setSort(value);
+          setPage(1);
+        }}
         onPerPageChange={(val) => {
           setPerPage(val);
           setPage(1);
         }}
-        emptyText={t("trackTable.noSongsFound")}
+        emptyText={
+          loadStatus === "failed" ? (
+            <span role="status" className="inline-flex items-center gap-2 text-red-400">
+              {t("common.errorLoadingPage")}
+              <Button size="sm" variant="ghost" onClick={() => setRetry((value) => value + 1)}>
+                {t("common.retry")}
+              </Button>
+            </span>
+          ) : (
+            t(loadStatus === "loading" ? "common.loading" : "trackTable.noSongsFound")
+          )
+        }
       />
     </div>
   );

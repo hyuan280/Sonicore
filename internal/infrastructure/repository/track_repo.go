@@ -531,8 +531,22 @@ const artistDetailTracks = artistTrackCandidates + ` WHERE artist_id = $2` + art
 const artistTrackCredits = ` FROM artist_tracks r
 		 JOIN track_artists ta ON ta.track_id = r.id AND ta.artist_id = r.artist_id`
 
+// TrackMetricOrder returns a SQL order prefix for queries using the tracks alias t.
+func TrackMetricOrder(sortBy string) string {
+	switch sortBy {
+	case "heat":
+		return "t.heat DESC, "
+	case "plays":
+		return "t.play_count DESC, "
+	case "recent":
+		return "t.last_played_at DESC NULLS LAST, "
+	default:
+		return ""
+	}
+}
+
 // FindAccessibleArtistTracks returns a page of the artist's representative tracks.
-func (r *TrackRepo) FindAccessibleArtistTracks(ctx context.Context, artistID, userID string, page, perPage int) ([]domain.Track, int, []string, error) {
+func (r *TrackRepo) FindAccessibleArtistTracks(ctx context.Context, artistID, userID string, page, perPage int, sortBy string) ([]domain.Track, int, []string, error) {
 	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
 		return nil, 0, nil, err
@@ -551,7 +565,7 @@ func (r *TrackRepo) FindAccessibleArtistTracks(ctx context.Context, artistID, us
 	}
 	rows, err := tx.QueryContext(ctx, artistDetailTracks+`SELECT `+artistTrackColumns+`
 		 FROM artist_tracks r JOIN tracks t ON t.id = r.id
-		 ORDER BY t.title, t.id LIMIT $3 OFFSET $4`, userID, artistID, perPage, (page-1)*perPage)
+		 ORDER BY `+TrackMetricOrder(sortBy)+`t.title, t.id LIMIT $3 OFFSET $4`, userID, artistID, perPage, (page-1)*perPage)
 	if err != nil {
 		return nil, 0, nil, err
 	}
@@ -571,7 +585,7 @@ func (r *TrackRepo) FindAccessibleArtistTracks(ctx context.Context, artistID, us
 }
 
 // FindAccessibleArtistQueue reads queue membership and playback metadata in one statement snapshot.
-func (r *TrackRepo) FindAccessibleArtistQueue(ctx context.Context, artistID, userID string) ([]json.RawMessage, error) {
+func (r *TrackRepo) FindAccessibleArtistQueue(ctx context.Context, artistID, userID, sortBy string) ([]json.RawMessage, error) {
 	rows, err := r.db.QueryContext(ctx, artistDetailTracks+`SELECT jsonb_strip_nulls(jsonb_build_object(
 		 'id', t.id, 'title', t.title, 'duration', t.duration,
 		 'suffix', COALESCE(NULLIF(t.file_format, ''), 'mp3'), 'cover_image_id', t.cover_image_id,
@@ -597,7 +611,7 @@ func (r *TrackRepo) FindAccessibleArtistQueue(ctx context.Context, artistID, use
 		     AND EXISTS (SELECT 1 FROM library_members lm WHERE lm.library_id = v.library_id AND lm.user_id = $1)
 		 )
 		 )) FROM artist_tracks r JOIN tracks t ON t.id = r.id
-		 ORDER BY t.title, t.id`, userID, artistID)
+		 ORDER BY `+TrackMetricOrder(sortBy)+`t.title, t.id`, userID, artistID)
 	if err != nil {
 		return nil, err
 	}

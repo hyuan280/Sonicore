@@ -74,6 +74,7 @@ func (h *UserDataHandler) ListFavorites(w http.ResponseWriter, r *http.Request) 
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
 
 	if itemType == "track" {
+		order := favoriteTrackOrder(r.URL.Query().Get("sort"))
 		var trackTotal int
 		if q != "" {
 			h.db.QueryRowContext(r.Context(),
@@ -95,11 +96,14 @@ func (h *UserDataHandler) ListFavorites(w http.ResponseWriter, r *http.Request) 
 		var err error
 		if q != "" {
 			rows, err = h.db.QueryContext(r.Context(),
-				`SELECT DISTINCT ON (CASE WHEN t.external_id IS NULL OR t.external_id = '' THEN (f.item_id::text, ''::text) ELSE (t.metadata_source::text, t.external_id::text) END)
+				`SELECT item_type, item_id, created_at, title, album_title, album_id, duration, file_format,
+				        cover_image_id, version, version_label, external_id, metadata_source, heat FROM (
+				 SELECT DISTINCT ON (CASE WHEN t.external_id IS NULL OR t.external_id = '' THEN (f.item_id::text, ''::text) ELSE (t.metadata_source::text, t.external_id::text) END)
 				        f.item_type, f.item_id, f.created_at,
-				        COALESCE(t.title, ''), COALESCE(sub.album_title, ''),
-				        COALESCE(sub.album_id, ''), COALESCE(t.duration, 0), COALESCE(t.file_format, ''),
-				        t.cover_image_id, COALESCE(t.version, 0), COALESCE(t.version_label, ''), COALESCE(t.external_id, ''), COALESCE(t.metadata_source, ''), COALESCE(t.heat, 0)
+				        t.title, COALESCE(sub.album_title, '') AS album_title,
+				        COALESCE(sub.album_id, '') AS album_id, t.duration, t.file_format,
+				        t.cover_image_id, t.version, t.version_label, t.external_id, t.metadata_source, t.heat,
+				        t.play_count, t.last_played_at, t.external_id = '' AS standalone
 				 FROM favorites f
 				 LEFT JOIN tracks t ON t.id = f.item_id AND f.item_type = 'track'
 				 LEFT JOIN LATERAL (
@@ -111,15 +115,18 @@ func (h *UserDataHandler) ListFavorites(w http.ResponseWriter, r *http.Request) 
 				     LIMIT 1
 				 ) sub ON true
 				 WHERE f.user_id = $1 AND f.item_type = 'track' AND t.version <= 1 AND t.title ILIKE $2
-				 ORDER BY CASE WHEN t.external_id IS NULL OR t.external_id = '' THEN (f.item_id::text, ''::text) ELSE (t.metadata_source::text, t.external_id::text) END, t.version ASC, f.created_at DESC
-				 LIMIT $3 OFFSET $4`, userID, "%"+q+"%", perPage, offset)
+				 ORDER BY CASE WHEN t.external_id IS NULL OR t.external_id = '' THEN (f.item_id::text, ''::text) ELSE (t.metadata_source::text, t.external_id::text) END, t.version ASC, f.created_at DESC, f.item_id ASC
+				 ) t ORDER BY `+order+` LIMIT $3 OFFSET $4`, userID, "%"+q+"%", perPage, offset)
 		} else {
 			rows, err = h.db.QueryContext(r.Context(),
-				`SELECT DISTINCT ON (CASE WHEN t.external_id IS NULL OR t.external_id = '' THEN (f.item_id::text, ''::text) ELSE (t.metadata_source::text, t.external_id::text) END)
+				`SELECT item_type, item_id, created_at, title, album_title, album_id, duration, file_format,
+			        cover_image_id, version, version_label, external_id, metadata_source, heat FROM (
+			 SELECT DISTINCT ON (CASE WHEN t.external_id IS NULL OR t.external_id = '' THEN (f.item_id::text, ''::text) ELSE (t.metadata_source::text, t.external_id::text) END)
 			        f.item_type, f.item_id, f.created_at,
-			        COALESCE(t.title, ''), COALESCE(sub.album_title, ''),
-			        COALESCE(sub.album_id, ''), COALESCE(t.duration, 0), COALESCE(t.file_format, ''),
-			        t.cover_image_id, COALESCE(t.version, 0), COALESCE(t.version_label, ''), COALESCE(t.external_id, ''), COALESCE(t.metadata_source, ''), COALESCE(t.heat, 0)
+			        t.title, COALESCE(sub.album_title, '') AS album_title,
+			        COALESCE(sub.album_id, '') AS album_id, t.duration, t.file_format,
+			        t.cover_image_id, t.version, t.version_label, t.external_id, t.metadata_source, t.heat,
+			        t.play_count, t.last_played_at, t.external_id = '' AS standalone
 			 FROM favorites f
 			 LEFT JOIN tracks t ON t.id = f.item_id AND f.item_type = 'track'
 			 LEFT JOIN LATERAL (
@@ -131,8 +138,8 @@ func (h *UserDataHandler) ListFavorites(w http.ResponseWriter, r *http.Request) 
 			     LIMIT 1
 			 ) sub ON true
 			 WHERE f.user_id = $1 AND f.item_type = 'track' AND t.version <= 1
-			 ORDER BY CASE WHEN t.external_id IS NULL OR t.external_id = '' THEN (f.item_id::text, ''::text) ELSE (t.metadata_source::text, t.external_id::text) END, t.version ASC, f.created_at DESC
-			 LIMIT $2 OFFSET $3`, userID, perPage, offset)
+			 ORDER BY CASE WHEN t.external_id IS NULL OR t.external_id = '' THEN (f.item_id::text, ''::text) ELSE (t.metadata_source::text, t.external_id::text) END, t.version ASC, f.created_at DESC, f.item_id ASC
+			 ) t ORDER BY `+order+` LIMIT $2 OFFSET $3`, userID, perPage, offset)
 		}
 		if err != nil {
 			writeCodedError(w, http.StatusInternalServerError, domain.ErrUserQueryFailed)
@@ -359,6 +366,13 @@ func (h *UserDataHandler) CheckFavorites(w http.ResponseWriter, r *http.Request)
 
 // ---- Play History ----
 
+func favoriteTrackOrder(sortBy string) string {
+	if prefix := repository.TrackMetricOrder(sortBy); prefix != "" {
+		return prefix + "t.title, t.item_id"
+	}
+	return `CASE WHEN t.standalone THEN t.item_id ELSE t.metadata_source END, t.external_id`
+}
+
 func (h *UserDataHandler) ListHistory(w http.ResponseWriter, r *http.Request) {
 	userID := middleware.GetUserID(r.Context())
 	if userID == "" {
@@ -374,6 +388,10 @@ func (h *UserDataHandler) ListHistory(w http.ResponseWriter, r *http.Request) {
 	}
 
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	order := "ph.played_at DESC, ph.id"
+	if sortBy := r.URL.Query().Get("sort"); sortBy != "recent" {
+		order = repository.TrackMetricOrder(sortBy) + order
+	}
 
 	var total int
 	if q != "" {
@@ -406,7 +424,7 @@ func (h *UserDataHandler) ListHistory(w http.ResponseWriter, r *http.Request) {
 			     LIMIT 1
 			 ) sub ON true
 			 WHERE ph.user_id = $1 AND t.title ILIKE $2
-			 ORDER BY ph.played_at DESC LIMIT $3 OFFSET $4`,
+			 ORDER BY `+order+` LIMIT $3 OFFSET $4`,
 			userID, "%"+q+"%", perPage, offset)
 	} else {
 		rows, err = h.db.QueryContext(r.Context(),
@@ -425,7 +443,7 @@ func (h *UserDataHandler) ListHistory(w http.ResponseWriter, r *http.Request) {
 			     LIMIT 1
 			 ) sub ON true
 			 WHERE ph.user_id = $1
-			 ORDER BY ph.played_at DESC LIMIT $2 OFFSET $3`,
+			 ORDER BY `+order+` LIMIT $2 OFFSET $3`,
 			userID, perPage, offset)
 	}
 	if err != nil {

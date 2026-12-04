@@ -1,4 +1,9 @@
-import type { ArtistDetailResponse, PluginConfigResponse } from "../types";
+import type {
+  AlbumDetailResponse,
+  ArtistDetailResponse,
+  PlaylistDetailResponse,
+  PluginConfigResponse,
+} from "../types";
 import type { PlayerTrack, PlayerTrackQueueMode } from "../stores/player";
 import { clearLoginSession, getLoginSession } from "./loginSession";
 import { trackFavoriteWrite } from "./favoriteWrites";
@@ -449,8 +454,8 @@ export const api = {
       request(
         `/api/data/tracks?page=${page}&per_page=${perPage}${libId ? `&libId=${encodeURIComponent(libId)}` : ""}`,
       ),
-    tracksQuery: (params: Record<string, string>) =>
-      request(`/api/data/tracks?${new URLSearchParams(params)}`),
+    tracksQuery: (params: Record<string, string>, signal?: AbortSignal) =>
+      request(`/api/data/tracks?${new URLSearchParams(params)}`, { signal }),
     tracksByIds: (ids: string[]) =>
       request("/api/data/tracks/byids", { method: "POST", body: JSON.stringify({ ids }) }),
     artists: (page = 1, perPage = 9999) =>
@@ -460,14 +465,34 @@ export const api = {
       page = 1,
       perPage = 30,
       signal?: AbortSignal,
+      sort = "",
     ): Promise<ArtistDetailResponse> =>
-      request(`/api/data/artists/${artistId}?page=${page}&per_page=${perPage}`, { signal }),
-    artistQueue: (artistId: string, signal?: AbortSignal): Promise<{ tracks: PlayerTrack[] }> =>
-      request(`/api/data/artists/${encodeURIComponent(artistId)}/queue`, { signal }),
+      request(
+        `/api/data/artists/${artistId}?${new URLSearchParams({ page: String(page), per_page: String(perPage), sort })}`,
+        { signal },
+      ),
+    artistQueue: (
+      artistId: string,
+      signal?: AbortSignal,
+      sort = "",
+    ): Promise<{ tracks: PlayerTrack[] }> =>
+      request(
+        `/api/data/artists/${encodeURIComponent(artistId)}/queue?${new URLSearchParams({ sort })}`,
+        { signal },
+      ),
     albums: (page = 1, perPage = 9999) =>
       request(`/api/data/albums?page=${page}&per_page=${perPage}`),
-    album: (albumId: string, page = 1, perPage = 30) =>
-      request(`/api/data/albums/${albumId}?page=${page}&per_page=${perPage}`),
+    album: (
+      albumId: string,
+      page = 1,
+      perPage = 30,
+      sort = "",
+      signal?: AbortSignal,
+    ): Promise<AlbumDetailResponse> =>
+      request(
+        `/api/data/albums/${albumId}?${new URLSearchParams({ page: String(page), per_page: String(perPage), sort })}`,
+        { signal },
+      ),
     lyrics: (trackId: string) =>
       request(`/api/data/tracks/lyrics?trackid=${encodeURIComponent(trackId)}`, {
         cache: "no-store",
@@ -490,8 +515,21 @@ export const api = {
     search: (q: string) => request(`/api/data/search?q=${encodeURIComponent(q)}`),
   },
   user: {
-    favorites: (type?: string, page = 1, perPage = 30) =>
-      request(`/api/user/favorites/list?type=${type || "track"}&page=${page}&per_page=${perPage}`),
+    favorites: (
+      type = "track",
+      page = 1,
+      perPage = 30,
+      { q = "", sort = "", signal }: { q?: string; sort?: string; signal?: AbortSignal } = {},
+    ) => {
+      const params = new URLSearchParams({
+        type: type || "track",
+        page: String(page),
+        per_page: String(perPage),
+      });
+      if (q) params.set("q", q);
+      if (sort) params.set("sort", sort);
+      return request(`/api/user/favorites/list?${params}`, { signal });
+    },
     addFavorites: (itemType: string, itemIds: string[], session?: string | null) =>
       writeFavorites("add", itemType, itemIds, session),
     removeFavorites: (itemType: string, itemIds: string[], session?: string | null) =>
@@ -506,8 +544,16 @@ export const api = {
         },
         session,
       ),
-    history: (page = 1, perPage = 30) =>
-      request(`/api/user/history/list?page=${page}&per_page=${perPage}`),
+    history: (
+      page = 1,
+      perPage = 30,
+      { q = "", sort = "", signal }: { q?: string; sort?: string; signal?: AbortSignal } = {},
+    ) => {
+      const params = new URLSearchParams({ page: String(page), per_page: String(perPage) });
+      if (q) params.set("q", q);
+      if (sort) params.set("sort", sort);
+      return request(`/api/user/history/list?${params}`, { signal });
+    },
     addHistory: (trackId: string, position = 0) =>
       request("/api/user/history/add", {
         method: "POST",
@@ -516,7 +562,7 @@ export const api = {
     deleteHistoryItems: (ids: string[]) =>
       request("/api/user/history/remove", { method: "POST", body: JSON.stringify({ ids }) }),
     playlists: () => request("/api/user/playlists"),
-    getPlaylist: (id: string, all?: boolean) =>
+    getPlaylist: (id: string, all?: boolean): Promise<PlaylistDetailResponse> =>
       request(`/api/user/playlists/${id}${all ? "?all=1" : ""}`),
     createPlaylist: (name: string) =>
       request("/api/user/playlists", { method: "POST", body: JSON.stringify({ name }) }),

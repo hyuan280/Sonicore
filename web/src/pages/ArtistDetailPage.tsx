@@ -6,6 +6,7 @@ import { usePlayer, type PlayerTrack } from "../stores/player";
 import { Play, Mic2 } from "lucide-react";
 import { coverImageUrl } from "../lib/utils";
 import TrackTable, { type TrackRow } from "../components/TrackTable";
+import { useTrackSort } from "../hooks/useTrackSort";
 import { usePerPage } from "../hooks/usePerPage";
 import { ERROR_CODES, translateApiError, type ApiError } from "../i18n/errorCodes";
 import type { ArtistDetails, ArtistDetailTrack } from "../types";
@@ -38,6 +39,7 @@ function ArtistDetail({ artistId }: { artistId: string }) {
   const [multi, setMulti] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [page, setPage] = useState(1);
+  const [sort, setSort] = useTrackSort();
   const [perPage, setPerPage] = usePerPage("tracks", 20);
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(true);
@@ -51,7 +53,7 @@ function ArtistDetail({ artistId }: { artistId: string }) {
     const controller = new AbortController();
     const { signal } = controller;
     api.data
-      .artist(artistId, page, perPage, signal)
+      .artist(artistId, page, perPage, signal, sort)
       .then((data) => {
         if (signal.aborted) return;
         setArtist(data.artist);
@@ -70,7 +72,7 @@ function ArtistDetail({ artistId }: { artistId: string }) {
         setLoading(false);
       });
     return () => controller.abort();
-  }, [artistId, page, perPage, detailRefresh]);
+  }, [artistId, page, perPage, detailRefresh, sort]);
 
   useEffect(() => () => queueRequest.current?.abort(), []);
 
@@ -94,7 +96,7 @@ function ArtistDetail({ artistId }: { artistId: string }) {
       setDetailRefresh((value) => value + 1);
     };
     try {
-      const { tracks } = await api.data.artistQueue(artistId, signal);
+      const { tracks } = await api.data.artistQueue(artistId, signal, sort);
       // A newer playback action (including one in the player queue) takes priority.
       if (!isCurrent()) return;
       if (tracks.length === 0) {
@@ -233,6 +235,18 @@ function ArtistDetail({ artistId }: { artistId: string }) {
         perPage={perPage}
         total={total}
         onPageChange={changePage}
+        sort={sort}
+        onSortChange={(value) => {
+          queueRequest.current?.abort();
+          queueRequest.current = null;
+          setPreparingQueue(false);
+          setLoading(true);
+          setLoadFailed(false);
+          setRawTracks([]);
+          setSelected(new Set());
+          setPage(1);
+          setSort(value);
+        }}
         onPerPageChange={(value) => changePage(1, value)}
         currentTrackId={player.track?.id ?? null}
         emptyText={t(emptyTextKey)}

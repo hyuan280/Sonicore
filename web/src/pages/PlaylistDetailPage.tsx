@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useParams, useNavigate } from "react-router-dom";
 import { ROUTES } from "../lib/constants";
@@ -8,20 +8,25 @@ import { usePlaylists } from "../stores/playlists";
 import { Button } from "../components/ui/button";
 import { Trash2, ListMusic, X } from "lucide-react";
 import TrackTable, { type TrackRow, type ReportActionError } from "../components/TrackTable";
+import { useTrackSort } from "../hooks/useTrackSort";
 import { usePerPage } from "../hooks/usePerPage";
+import type { PlaylistDetailResponse } from "../types";
 
 export default function PlaylistDetailPage() {
   const { t } = useTranslation();
   const { id } = useParams();
   const navigate = useNavigate();
-  const player = usePlayer();
+  const setQueue = usePlayer((state) => state.setQueue);
+  const currentPlaylistId = usePlayer((state) => state.currentPlaylistId);
+  const currentTrackId = usePlayer((state) => state.track?.id ?? null);
   const { remove: removePlaylist } = usePlaylists();
-  const [playlist, setPlaylist] = useState<any>(null);
+  const [playlist, setPlaylist] = useState<PlaylistDetailResponse | null>(null);
   const [perPage, setPerPage] = usePerPage("tracks", 20);
   const [multi, setMulti] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [delConfirm, setDelConfirm] = useState(false);
   const [searchQ, setSearchQ] = useState("");
+  const [sort, setSort] = useTrackSort();
 
   const load = () => {
     if (!id) return;
@@ -77,12 +82,34 @@ export default function PlaylistDetailPage() {
     load();
   };
 
+  const rawTracks = playlist?.tracks;
+  const filteredRaw = useMemo(() => {
+    const query = searchQ.trim().toLowerCase();
+    const tracks = rawTracks ?? [];
+    const matched = query
+      ? tracks.filter((track) => track.title.toLowerCase().includes(query))
+      : tracks;
+    if (!sort) return matched;
+
+    const ranked = matched.map((track) => {
+      let value: number;
+      if (sort === "recent") {
+        const time = track.last_played_at == null ? NaN : Date.parse(track.last_played_at);
+        value = Number.isFinite(time) ? time : -Infinity;
+      } else {
+        value = sort === "heat" ? track.heat : track.play_count;
+      }
+      return { track, value };
+    });
+    ranked.sort((a, b) => {
+      if (a.value !== b.value) return a.value > b.value ? -1 : 1;
+      return a.track.title.localeCompare(b.track.title);
+    });
+    return ranked.map(({ track }) => track);
+  }, [rawTracks, searchQ, sort]);
+
   if (!playlist) return <div className="p-6 text-zinc-500">{t("common.loading")}</div>;
-  const rawTracks: any[] = playlist.tracks || [];
-  const filteredRaw = searchQ.trim()
-    ? rawTracks.filter((t: any) => t.title.toLowerCase().includes(searchQ.trim().toLowerCase()))
-    : rawTracks;
-  const tracks: TrackRow[] = filteredRaw.map((t: any) => ({
+  const tracks: TrackRow[] = filteredRaw.map((t) => ({
     id: t.id,
     title: t.title,
     duration: t.duration,
@@ -99,12 +126,17 @@ export default function PlaylistDetailPage() {
       <TrackTable
         tracks={tracks}
         perPage={perPage}
+        sort={sort}
+        onSortChange={(value) => {
+          setSort(value);
+          setSelected(new Set());
+        }}
         onPerPageChange={setPerPage}
         header={
           <div className="relative flex items-center">
             <div className="flex items-center gap-3 shrink-0">
               <ListMusic
-                className={`w-8 h-8 ${id && player.currentPlaylistId === id ? "text-green-500" : "text-zinc-500"}`}
+                className={`w-8 h-8 ${id && currentPlaylistId === id ? "text-green-500" : "text-zinc-500"}`}
               />
               <div>
                 <h1 className="text-xl font-bold">{playlist.name}</h1>
@@ -165,7 +197,7 @@ export default function PlaylistDetailPage() {
           if (multi) setSelected(new Set());
         }}
         onToggleSelect={toggleSelect}
-        playlistFilter={(pl: any) => pl.id !== id}
+        playlistFilter={(pl) => pl.id !== id}
         extraBulkActions={(reportError) => (
           <button
             onClick={() => batchRemove(reportError)}
@@ -174,8 +206,8 @@ export default function PlaylistDetailPage() {
             <Trash2 className="w-4 h-4" /> {t("trackTable.remove")}
           </button>
         )}
-        onPlay={(i) => {
-          const playerTracks: PlayerTrack[] = (playlist?.tracks || []).map((t: any) => ({
+        onPlay={(_pageIndex, listIndex) => {
+          const playerTracks: PlayerTrack[] = filteredRaw.map((t) => ({
             id: t.id,
             title: t.title,
             duration: t.duration,
@@ -186,9 +218,9 @@ export default function PlaylistDetailPage() {
             version: t.version,
             version_label: t.version_label,
           }));
-          player.setQueue(playerTracks, i, id);
+          setQueue(playerTracks, listIndex, id);
         }}
-        currentTrackId={player.track?.id ?? null}
+        currentTrackId={currentTrackId}
         extraAction={(row, _i, reportError) => (
           <button
             onClick={(e) => {
