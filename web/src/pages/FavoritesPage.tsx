@@ -57,7 +57,7 @@ export default function FavoritesPage() {
     versions: h.versions,
   }));
 
-  const playAll = () => {
+  const playCurrentPage = () => {
     const ptracks: PlayerTrack[] = records.map((h) => ({
       id: h.item_id,
       title: h.title || t("common.unknown"),
@@ -153,9 +153,9 @@ export default function FavoritesPage() {
             </div>
             <div className="flex-1" />
             {records.length > 0 && (
-              <Button size="sm" onClick={playAll}>
+              <Button size="sm" onClick={playCurrentPage}>
                 <Play className="w-4 h-4 mr-1" />
-                {t("player.playAll")}
+                {t("player.playCurrentPage")}
               </Button>
             )}
           </div>

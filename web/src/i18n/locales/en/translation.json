@@ -69,7 +69,8 @@
     "queueIsEmpty": "Queue is empty",
     "title": "Title",
     "duration": "Duration",
-    "playAll": "Play All"
+    "playAll": "Play All",
+    "playCurrentPage": "Play Current Page"
   },
   "songs": {
     "sortDefault": "Default",

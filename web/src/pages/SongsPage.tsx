@@ -146,7 +146,7 @@ export default function SongsPage() {
               className="shrink-0"
             >
               <Play className="w-4 h-4 mr-1" />
-              {t("player.playAll")}
+              {t("player.playCurrentPage")}
             </Button>
           </div>
         }
