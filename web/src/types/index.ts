@@ -59,6 +59,25 @@ export interface Artist {
   country?: string;
 }
 
+export interface ArtistDetails {
+  name: string;
+  country: string;
+  cover_image_id?: string;
+  roles?: string[];
+}
+
+export interface ArtistDetailResponse {
+  artist: ArtistDetails | null;
+  tracks: ArtistDetailTrack[];
+  total: number;
+}
+
+export interface ArtistDetailTrack extends Omit<import("../stores/player").PlayerTrack, "suffix"> {
+  file_format: string;
+  heat?: number;
+  artists: { artist_id: string; name: string; role: string }[];
+}
+
 export interface AlbumDetail {
   id: string;
   title: string;

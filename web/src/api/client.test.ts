@@ -1,6 +1,7 @@
 import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
 import { api } from "./client";
 import { beginLoginSession, clearLoginSession } from "./loginSession";
+import { hasPendingFavoriteWrites } from "./favoriteWrites";
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -19,7 +20,57 @@ describe("api client", () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.unstubAllGlobals();
+  });
+
+  it("releases a pending favorite write when the request stalls", async () => {
+    vi.useFakeTimers();
+    fetchMock.mockReturnValueOnce(new Promise(() => {}));
+    const write = api.user.addFavorites("track", ["track"]);
+    const failure = expect(write).rejects.toMatchObject({ name: "TimeoutError" });
+    expect(hasPendingFavoriteWrites()).toBe(true);
+    await vi.advanceTimersByTimeAsync(15_000);
+    await failure;
+    expect(fetchMock.mock.calls[0][1].signal.aborted).toBe(true);
+    expect(hasPendingFavoriteWrites()).toBe(false);
+  });
+
+  it("does not send a favorite write with credentials from a different login session", async () => {
+    localStorage.setItem("token", "token-a");
+    const sessionA = beginLoginSession();
+    clearLoginSession();
+    beginLoginSession();
+    localStorage.setItem("token", "token-b");
+
+    await expect(api.user.removeFavorites("track", ["track"], sessionA)).rejects.toMatchObject({
+      name: "AbortError",
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(hasPendingFavoriteWrites()).toBe(false);
+  });
+
+  it("does not retry a timed-out favorite write after shared authentication completes", async () => {
+    vi.useFakeTimers();
+    localStorage.setItem("token", "old");
+    localStorage.setItem("refresh_token", "refresh-token");
+    let completeRefresh!: (response: Response) => void;
+    fetchMock.mockResolvedValueOnce(jsonResponse({}, 401)).mockReturnValueOnce(
+      new Promise((resolve) => {
+        completeRefresh = resolve;
+      }),
+    );
+    const write = api.user.removeFavorites("track", ["track"]);
+    const failure = expect(write).rejects.toMatchObject({ name: "TimeoutError" });
+    await vi.advanceTimersByTimeAsync(15_000);
+    await failure;
+    expect(hasPendingFavoriteWrites()).toBe(false);
+    completeRefresh(jsonResponse({ token: "new", refresh_token: "new-refresh-token" }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      "/api/user/favorites/remove",
+      "/api/auth/refresh",
+    ]);
   });
 
   it("sends JSON content-type without auth header when logged out", async () => {

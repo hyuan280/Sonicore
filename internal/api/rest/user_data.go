@@ -336,13 +336,22 @@ func (h *UserDataHandler) CheckFavorites(w http.ResponseWriter, r *http.Request)
 	rows, err := h.db.QueryContext(r.Context(),
 		"SELECT item_id FROM favorites WHERE user_id = $1 AND item_type = 'track' AND item_id = ANY($2)",
 		userID, pq.Array(req.IDs))
-	if err == nil {
-		defer rows.Close()
+	if err != nil {
+		writeCodedError(w, http.StatusInternalServerError, domain.ErrInternal)
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
 		var fid string
-		for rows.Next() {
-			rows.Scan(&fid)
-			favSet[fid] = true
+		if err := rows.Scan(&fid); err != nil {
+			writeCodedError(w, http.StatusInternalServerError, domain.ErrInternal)
+			return
 		}
+		favSet[fid] = true
+	}
+	if err := rows.Err(); err != nil {
+		writeCodedError(w, http.StatusInternalServerError, domain.ErrInternal)
+		return
 	}
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{"favorites": favSet})

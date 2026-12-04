@@ -1,6 +1,7 @@
-import type { PluginConfigResponse } from "../types";
+import type { ArtistDetailResponse, PluginConfigResponse } from "../types";
 import type { PlayerTrack, PlayerTrackQueueMode } from "../stores/player";
 import { clearLoginSession, getLoginSession } from "./loginSession";
+import { trackFavoriteWrite } from "./favoriteWrites";
 
 export type LyricsSource = "embedded" | "sidecar" | "network" | "user";
 export interface LyricsSlots {
@@ -28,6 +29,18 @@ export interface ManagedLibrary {
 }
 
 const BASE = "";
+const FAVORITE_WRITE_TIMEOUT_MS = 15_000;
+const AUTH_REFRESH_TIMEOUT_MS = 15_000;
+
+function waitForRequest<T>(request: Promise<T>, signal?: AbortSignal | null): Promise<T> {
+  if (!signal) return request;
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    if (signal.aborted) onAbort();
+    void request.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+  });
+}
 
 function assertLoginSession(session: string | null) {
   if (getLoginSession() !== session) throw new DOMException("Login session changed", "AbortError");
@@ -43,6 +56,7 @@ async function fetchWithAuth(
 ): Promise<Response> {
   const session = opts.session === undefined ? getLoginSession() : opts.session;
   const doFetch = (token: string | null) => {
+    init.signal?.throwIfAborted();
     assertLoginSession(session);
     const headers: Record<string, string> = { ...(init.headers as Record<string, string>) };
     if (token) headers["Authorization"] = `Bearer ${token}`;
@@ -54,7 +68,9 @@ async function fetchWithAuth(
   if (res.status === 401 && !opts.skipRefresh && session) {
     const currentToken = localStorage.getItem("token");
     const refreshed = currentToken && currentToken !== originalToken;
-    const canRetry = refreshed || (await tryRefresh(session));
+    init.signal?.throwIfAborted();
+    const canRetry = refreshed || (await waitForRequest(tryRefresh(session), init.signal));
+    init.signal?.throwIfAborted();
     assertLoginSession(session);
     if (canRetry) {
       res = await doFetch(localStorage.getItem("token"));
@@ -73,15 +89,19 @@ function handleSessionExpiry(session: string | null) {
   window.location.href = "/login";
 }
 
-async function request(path: string, opts: RequestInit = {}): Promise<any> {
+async function request(
+  path: string,
+  opts: RequestInit = {},
+  session = getLoginSession(),
+): Promise<any> {
   const headers: Record<string, string> = {};
   if (!(opts.body instanceof FormData) && !(opts.body instanceof Blob)) {
     headers["Content-Type"] = "application/json";
   }
 
   const skipRefresh = ["/api/auth/login", "/api/auth/register", "/api/auth/logout"].includes(path);
-  const session = getLoginSession();
   const res = await fetchWithAuth(path, { ...opts, headers }, { skipRefresh, session });
+  opts.signal?.throwIfAborted();
 
   if (res.status === 401 && !skipRefresh) {
     handleSessionExpiry(session);
@@ -204,10 +224,12 @@ async function tryRefresh(session: string): Promise<boolean> {
   const refresh = (async () => {
     const rt = localStorage.getItem("refresh_token");
     if (!rt) return false;
+    const signal = AbortSignal.timeout(AUTH_REFRESH_TIMEOUT_MS);
     const response = await fetch(BASE + "/api/auth/refresh", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ refresh_token: rt }),
+      signal,
     });
     // Temporary failures must leave the refresh credential available for retry.
     if (response.status >= 500 || response.status === 429) {
@@ -216,6 +238,7 @@ async function tryRefresh(session: string): Promise<boolean> {
       });
     }
     const data = await response.json();
+    signal.throwIfAborted();
     if (response.ok && data.token && getLoginSession() === session) {
       localStorage.setItem("token", data.token);
       localStorage.setItem("refresh_token", data.refresh_token);
@@ -230,6 +253,33 @@ async function tryRefresh(session: string): Promise<boolean> {
   });
   refreshInFlight.set(session, refresh);
   return refresh;
+}
+
+function writeFavorites(
+  action: "add" | "remove",
+  itemType: string,
+  itemIds: string[],
+  session?: string | null,
+) {
+  return trackFavoriteWrite(itemType, () => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    const timeout = setTimeout(() => {
+      controller.abort(new DOMException("Favorite update timed out", "TimeoutError"));
+    }, FAVORITE_WRITE_TIMEOUT_MS);
+    return waitForRequest(
+      request(
+        `/api/user/favorites/${action}`,
+        {
+          method: "POST",
+          body: JSON.stringify({ item_type: itemType, item_ids: itemIds }),
+          signal,
+        },
+        session,
+      ),
+      signal,
+    ).finally(() => clearTimeout(timeout));
+  });
 }
 
 // requestBlob fetches a protected binary resource (e.g. avatar images).
@@ -405,8 +455,15 @@ export const api = {
       request("/api/data/tracks/byids", { method: "POST", body: JSON.stringify({ ids }) }),
     artists: (page = 1, perPage = 9999) =>
       request(`/api/data/artists?page=${page}&per_page=${perPage}`),
-    artist: (artistId: string, page = 1, perPage = 30) =>
-      request(`/api/data/artists/${artistId}?page=${page}&per_page=${perPage}`),
+    artist: (
+      artistId: string,
+      page = 1,
+      perPage = 30,
+      signal?: AbortSignal,
+    ): Promise<ArtistDetailResponse> =>
+      request(`/api/data/artists/${artistId}?page=${page}&per_page=${perPage}`, { signal }),
+    artistQueue: (artistId: string, signal?: AbortSignal): Promise<{ tracks: PlayerTrack[] }> =>
+      request(`/api/data/artists/${encodeURIComponent(artistId)}/queue`, { signal }),
     albums: (page = 1, perPage = 9999) =>
       request(`/api/data/albums?page=${page}&per_page=${perPage}`),
     album: (albumId: string, page = 1, perPage = 30) =>
@@ -435,18 +492,20 @@ export const api = {
   user: {
     favorites: (type?: string, page = 1, perPage = 30) =>
       request(`/api/user/favorites/list?type=${type || "track"}&page=${page}&per_page=${perPage}`),
-    addFavorites: (itemType: string, itemIds: string[]) =>
-      request("/api/user/favorites/add", {
-        method: "POST",
-        body: JSON.stringify({ item_type: itemType, item_ids: itemIds }),
-      }),
-    removeFavorites: (itemType: string, itemIds: string[]) =>
-      request("/api/user/favorites/remove", {
-        method: "POST",
-        body: JSON.stringify({ item_type: itemType, item_ids: itemIds }),
-      }),
-    checkFavorites: (ids: string[]) =>
-      request("/api/user/favorites/check", { method: "POST", body: JSON.stringify({ ids }) }),
+    addFavorites: (itemType: string, itemIds: string[], session?: string | null) =>
+      writeFavorites("add", itemType, itemIds, session),
+    removeFavorites: (itemType: string, itemIds: string[], session?: string | null) =>
+      writeFavorites("remove", itemType, itemIds, session),
+    checkFavorites: (ids: string[], signal?: AbortSignal, session?: string | null) =>
+      request(
+        "/api/user/favorites/check",
+        {
+          method: "POST",
+          body: JSON.stringify({ ids }),
+          signal,
+        },
+        session,
+      ),
     history: (page = 1, perPage = 30) =>
       request(`/api/user/history/list?page=${page}&per_page=${perPage}`),
     addHistory: (trackId: string, position = 0) =>

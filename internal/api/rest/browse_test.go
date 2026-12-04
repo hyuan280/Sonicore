@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/gorilla/mux"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -38,6 +39,22 @@ func TestParsePagination(t *testing.T) {
 	page, perPage = parsePagination(r)
 	assert.Equal(t, 1, page)
 	assert.Equal(t, 0, perPage, "invalid per_page parses to 0")
+}
+
+func TestArtistQueueWithoutPlayableTracks(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	mock.ExpectQuery(regexp.QuoteMeta(`SELECT jsonb_strip_nulls(jsonb_build_object(`)).
+		WithArgs("u-001", "artist").
+		WillReturnRows(sqlmock.NewRows([]string{"track"}))
+
+	rec := httptest.NewRecorder()
+	req := udRequest(http.MethodGet, "/api/data/artists/artist/queue", "", "u-001")
+	NewDataHandler(db).ArtistQueue(rec, mux.SetURLVars(req, map[string]string{"artistId": "artist"}))
+	assert.Equal(t, http.StatusNotFound, rec.Code)
+	assert.JSONEq(t, `{"code":11,"error":"No playable tracks available"}`, rec.Body.String())
+	require.NoError(t, mock.ExpectationsWereMet())
 }
 
 func TestDataTracksZeroPerPage(t *testing.T) {

@@ -17,7 +17,6 @@ export default function HistoryPage() {
   const [searchQ, setSearchQ] = useState("");
   const [multi, setMulti] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [favoriteIds, setFavoriteIds] = useState<Set<string>>(new Set());
   const timerRef = useRef<ReturnType<typeof setTimeout>>(undefined);
 
   const load = useCallback(async () => {
@@ -29,10 +28,6 @@ export default function HistoryPage() {
     const items = d.items || [];
     setRecords(items);
     setTotal(d.total || 0);
-    if (items.length > 0) {
-      const fav = await api.user.checkFavorites(items.map((h: any) => h.track_id));
-      setFavoriteIds(new Set(Object.keys(fav.favorites || {})));
-    }
   }, [page, perPage, searchQ]);
 
   useEffect(() => {
@@ -146,14 +141,6 @@ export default function HistoryPage() {
           if (multi) setSelected(new Set());
         }}
         onToggleSelect={toggleSelect}
-        favoriteIds={favoriteIds}
-        onFavoriteToggle={(id, nowFav) => {
-          setFavoriteIds((prev) => {
-            const n = new Set(prev);
-            nowFav ? n.add(id) : n.delete(id);
-            return n;
-          });
-        }}
         extraBulkActions={(reportError) => (
           <button
             onClick={() => batchDelete(reportError)}

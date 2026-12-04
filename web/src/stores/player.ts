@@ -46,6 +46,8 @@ interface PlayerState {
   volume: number;
   mode: "normal" | "all" | "one" | "shuffle";
   playEpoch: number;
+  // User commands invalidate pending queue replacements; automatic advance does not.
+  playbackIntent: number;
   currentPlaylistId: string | null;
   lyrics: string;
   lyricsFormat: string;
@@ -54,6 +56,7 @@ interface PlayerState {
   lyricsOffsetError: boolean;
 
   setQueue: (tracks: PlayerTrack[], startIdx?: number, playlistId?: string) => void;
+  beginPlaybackIntent: () => number;
   play: (track: PlayerTrack) => void;
   playIndex: (idx: number) => void;
   advanceTrack: () => void;
@@ -179,6 +182,15 @@ export async function saveQueue(): Promise<boolean> {
 
 export async function restorePlayerState() {
   const session = getLoginSession();
+  const { playbackIntent, playEpoch } = usePlayer.getState();
+  const canRestore = () => {
+    const state = usePlayer.getState();
+    return (
+      getLoginSession() === session &&
+      state.playbackIntent === playbackIntent &&
+      state.playEpoch === playEpoch
+    );
+  };
   // Fast path: restore from localStorage for instant display
   try {
     const local = localStorage.getItem("playerState");
@@ -209,7 +221,7 @@ export async function restorePlayerState() {
   try {
     const queueRequestTime = Date.now();
     const queueRes = await api.user.getQueue();
-    if (getLoginSession() !== session) return;
+    if (!canRestore()) return;
     if (queueRes && queueRes.tracks) {
       const localTracks = new Map(usePlayer.getState().queue.map((track) => [track.id, track]));
       usePlayer.setState({
@@ -231,7 +243,7 @@ export async function restorePlayerState() {
     }
 
     const res: any = await api.user.getSettings();
-    if (getLoginSession() !== session) return;
+    if (!canRestore()) return;
     const raw = res?.settings?.[SYNC_KEY];
     if (raw) {
       const data = JSON.parse(raw);
@@ -265,7 +277,7 @@ export async function restorePlayerState() {
     }
   } catch {}
 
-  if (getLoginSession() !== session) return;
+  if (!canRestore()) return;
   const st = usePlayer.getState();
   if (st.track) {
     st.fetchLyrics(st.track.id);
@@ -313,6 +325,7 @@ export const usePlayer = create<PlayerState>((set, get) => ({
   volume: 0.8,
   mode: "normal",
   playEpoch: 0,
+  playbackIntent: 0,
   currentPlaylistId: null,
   lyrics: "",
   lyricsFormat: "",
@@ -320,13 +333,20 @@ export const usePlayer = create<PlayerState>((set, get) => ({
   lyricsOffsetReady: false,
   lyricsOffsetError: false,
 
+  beginPlaybackIntent: () => {
+    const intent = get().playbackIntent + 1;
+    set({ playbackIntent: intent });
+    return intent;
+  },
+
   setQueue: (tracks, startIdx = 0, playlistId) => {
     const { mode } = get();
-    const update: any = {
+    const update: Partial<PlayerState> = {
       queue: [...tracks],
       playing: true,
       position: 0,
       playEpoch: get().playEpoch + 1,
+      playbackIntent: get().playbackIntent + 1,
       currentPlaylistId: playlistId ?? null,
     };
 
@@ -358,6 +378,7 @@ export const usePlayer = create<PlayerState>((set, get) => ({
       position: 0,
       ...clearLyricsOnSwitch(get().track?.id, track.id),
       playEpoch: get().playEpoch + 1,
+      playbackIntent: get().playbackIntent + 1,
     });
     savePlayerState();
     get().fetchLyrics(track.id);
@@ -367,13 +388,14 @@ export const usePlayer = create<PlayerState>((set, get) => ({
     const { queue, mode, shuffleOrder } = get();
     if (idx < 0 || idx >= queue.length) return;
     const track = queue[idx];
-    const update: any = {
+    const update: Partial<PlayerState> = {
       queueIdx: idx,
       track,
       playing: true,
       position: 0,
       ...clearLyricsOnSwitch(get().track?.id, track.id),
       playEpoch: get().playEpoch + 1,
+      playbackIntent: get().playbackIntent + 1,
     };
     if (mode === "shuffle" && shuffleOrder.length > 0) {
       const pos = shuffleOrder.indexOf(idx);
@@ -454,6 +476,7 @@ export const usePlayer = create<PlayerState>((set, get) => ({
   next: () => {
     const { mode, queue, queueIdx, shuffleOrder, shuffleIdx } = get();
     if (queue.length === 0) return;
+    get().beginPlaybackIntent();
 
     if (mode === "shuffle" && shuffleOrder.length > 0) {
       const nextSi = (shuffleIdx + 1) % shuffleOrder.length;
@@ -492,6 +515,7 @@ export const usePlayer = create<PlayerState>((set, get) => ({
   prev: () => {
     const { mode, queue, queueIdx, shuffleOrder, shuffleIdx } = get();
     if (queue.length === 0) return;
+    get().beginPlaybackIntent();
 
     if (mode === "shuffle" && shuffleOrder.length > 0) {
       const prevSi = (shuffleIdx - 1 + shuffleOrder.length) % shuffleOrder.length;
@@ -536,6 +560,7 @@ export const usePlayer = create<PlayerState>((set, get) => ({
     set({ playing: p });
   },
   togglePlay: () => {
+    get().beginPlaybackIntent();
     const s = get();
     if (s.playing) {
       set({ playing: false });
@@ -600,7 +625,10 @@ export const usePlayer = create<PlayerState>((set, get) => ({
     const { queue, mode, shuffleOrder, shuffleIdx, track } = get();
     const existingIds = new Set(queue.map((t) => t.id));
     const newQueue = [...queue, ...tracks.filter((t) => !existingIds.has(t.id))];
-    const update: any = { queue: newQueue };
+    const update: Partial<PlayerState> = {
+      queue: newQueue,
+      playbackIntent: get().playbackIntent + 1,
+    };
 
     if (mode === "shuffle") {
       const newIndices = [...Array(newQueue.length).keys()];
@@ -630,7 +658,11 @@ export const usePlayer = create<PlayerState>((set, get) => ({
     if (index < queueIdx) newIdx--;
     const isCurrent = index === queueIdx;
     const isShuffle = mode === "shuffle";
-    const update: any = { queue: newQueue, queueIdx: newIdx };
+    const update: Partial<PlayerState> & { queueIdx: number } = {
+      queue: newQueue,
+      queueIdx: newIdx,
+      playbackIntent: get().playbackIntent + 1,
+    };
 
     if (newQueue.length === 0) {
       update.track = null;
@@ -654,20 +686,21 @@ export const usePlayer = create<PlayerState>((set, get) => ({
       const currentPosition = update.shuffleOrder.indexOf(update.queueIdx);
       update.shuffleIdx = Math.max(0, currentPosition);
     }
-    const switchedTrack = update.track && update.track.id !== track?.id;
+    const switchedTrack = update.track && update.track.id !== track?.id ? update.track : null;
     if (switchedTrack) {
       update.lyrics = "";
       update.lyricsFormat = "";
       update.lyricsOffset = 0;
     }
     set(update);
-    if (switchedTrack) void get().fetchLyrics(update.track.id);
+    if (switchedTrack) void get().fetchLyrics(switchedTrack.id);
     saveQueue();
     savePlayerState();
   },
 
   clearQueue: () => {
     set({
+      playbackIntent: get().playbackIntent + 1,
       queue: [],
       queueIdx: 0,
       shuffleOrder: [],

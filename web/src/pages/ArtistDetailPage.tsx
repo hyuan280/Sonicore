@@ -1,12 +1,14 @@
-import { useEffect, useState, useMemo } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { useParams, Link } from "react-router-dom";
+import { useParams } from "react-router-dom";
 import { api } from "../api/client";
 import { usePlayer, type PlayerTrack } from "../stores/player";
-import { Play, Mic2, Music } from "lucide-react";
+import { Play, Mic2 } from "lucide-react";
 import { coverImageUrl } from "../lib/utils";
 import TrackTable, { type TrackRow } from "../components/TrackTable";
 import { usePerPage } from "../hooks/usePerPage";
+import { ERROR_CODES, translateApiError, type ApiError } from "../i18n/errorCodes";
+import type { ArtistDetails, ArtistDetailTrack } from "../types";
 
 const roleLabels: Record<string, string> = {
   performer: "Singer",
@@ -19,68 +21,121 @@ const roleLabels: Record<string, string> = {
   remixer: "Remixer",
 };
 
-interface RawTrack {
-  id: string;
-  title: string;
-  duration: number;
-  file_format: string;
-  cover_image_id?: string;
-  heat?: number;
-  artists: { artist_id: string; name: string; role: string }[];
-  albums?: { id: string; title?: string; track?: number; disc_number?: number }[];
-  version?: number;
-  version_label?: string;
-  versions?: {
-    id: string;
-    version: number;
-    version_label: string;
-    suffix: string;
-    bit_rate: number;
-    duration: number;
-    library_id: string;
-  }[];
+function toPlayerTrack(track: ArtistDetailTrack): PlayerTrack {
+  return { ...track, suffix: track.file_format || "mp3" };
 }
 
 export default function ArtistDetailPage() {
-  const { t } = useTranslation();
   const { artistId } = useParams();
+  return artistId ? <ArtistDetail key={artistId} artistId={artistId} /> : null;
+}
+
+function ArtistDetail({ artistId }: { artistId: string }) {
+  const { t } = useTranslation();
   const player = usePlayer();
-  const [artist, setArtist] = useState<any>(null);
-  const [rawTracks, setRawTracks] = useState<RawTrack[]>([]);
+  const [artist, setArtist] = useState<ArtistDetails | null>(null);
+  const [rawTracks, setRawTracks] = useState<ArtistDetailTrack[]>([]);
   const [multi, setMulti] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [favoriteIds, setFavoriteIds] = useState<Set<string>>(new Set());
-  const [perPage] = usePerPage("tracks", 20);
+  const [page, setPage] = useState(1);
+  const [perPage, setPerPage] = usePerPage("tracks", 20);
+  const [total, setTotal] = useState(0);
+  const [loading, setLoading] = useState(true);
+  const [detailRefresh, setDetailRefresh] = useState(0);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [playError, setPlayError] = useState<string | null>(null);
+  const [preparingQueue, setPreparingQueue] = useState(false);
+  const queueRequest = useRef<AbortController | null>(null);
 
   useEffect(() => {
-    if (!artistId) return;
-    api.data.artist(artistId, 1, 100).then(async (d) => {
-      setArtist(d.artist);
-      setRawTracks(d.tracks || []);
-      const ids = (d.tracks || []).map((t: any) => t.id);
-      if (ids.length > 0) {
-        const fav = await api.user.checkFavorites(ids);
-        setFavoriteIds(new Set(Object.keys(fav.favorites || {})));
-      }
-    });
-  }, [artistId]);
+    const controller = new AbortController();
+    const { signal } = controller;
+    api.data
+      .artist(artistId, page, perPage, signal)
+      .then((data) => {
+        if (signal.aborted) return;
+        setArtist(data.artist);
+        setTotal(data.total);
+        const lastPage = Math.max(1, Math.ceil(data.total / perPage));
+        if (page > lastPage) {
+          setPage(lastPage);
+          return;
+        }
+        setRawTracks(data.tracks ?? []);
+        setLoading(false);
+      })
+      .catch(() => {
+        if (signal.aborted) return;
+        setLoadFailed(true);
+        setLoading(false);
+      });
+    return () => controller.abort();
+  }, [artistId, page, perPage, detailRefresh]);
 
-  const allPlayerTracks: PlayerTrack[] = useMemo(
-    () =>
-      rawTracks.map((t) => ({
-        id: t.id,
-        title: t.title,
-        duration: t.duration,
-        suffix: t.file_format || "mp3",
-        cover_image_id: t.cover_image_id,
-        artists: t.artists,
-        albums: t.albums,
-        version: t.version,
-        version_label: t.version_label,
-        versions: t.versions,
-      })),
-    [rawTracks],
-  );
+  useEffect(() => () => queueRequest.current?.abort(), []);
+
+  const playAll = async () => {
+    if (queueRequest.current || loading || total === 0) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const intent = player.beginPlaybackIntent();
+    const isCurrent = () => !signal.aborted && usePlayer.getState().playbackIntent === intent;
+    queueRequest.current = controller;
+    setPreparingQueue(true);
+    setPlayError(null);
+    const handleEmptyQueue = () => {
+      setTotal(0);
+      setRawTracks([]);
+      setSelected(new Set());
+      setPlayError(t("errors.common.NO_PLAYABLE_TRACKS"));
+      setLoading(true);
+      setLoadFailed(false);
+      setPage(1);
+      setDetailRefresh((value) => value + 1);
+    };
+    try {
+      const { tracks } = await api.data.artistQueue(artistId, signal);
+      // A newer playback action (including one in the player queue) takes priority.
+      if (!isCurrent()) return;
+      if (tracks.length === 0) {
+        handleEmptyQueue();
+        return;
+      }
+      player.setQueue(tracks, 0);
+    } catch (err) {
+      if (!isCurrent()) return;
+      const code = (err as ApiError | undefined)?.code;
+      if (code === ERROR_CODES.NO_PLAYABLE_TRACKS) {
+        handleEmptyQueue();
+      } else {
+        setPlayError(code === undefined ? t("common.errorLoadingPage") : translateApiError(t, err));
+      }
+    } finally {
+      if (queueRequest.current === controller) {
+        queueRequest.current = null;
+        if (!signal.aborted) setPreparingQueue(false);
+      }
+    }
+  };
+
+  const playPageTrack = (index: number) => {
+    if (!rawTracks[index]) return;
+    queueRequest.current?.abort();
+    queueRequest.current = null;
+    setPreparingQueue(false);
+    setPlayError(null);
+    player.setQueue(rawTracks.map(toPlayerTrack), index);
+  };
+
+  const changePage = (nextPage: number, nextPerPage = perPage) => {
+    if (nextPage === page && nextPerPage === perPage) return;
+    setLoading(true);
+    setLoadFailed(false);
+    setRawTracks([]);
+    setSelected(new Set());
+    setPage(nextPage);
+    setPerPage(nextPerPage);
+  };
 
   const allRows: TrackRow[] = rawTracks.map((t) => ({
     id: t.id,
@@ -103,14 +158,26 @@ export default function ArtistDetailPage() {
     });
   };
 
-  if (!artist) return <div className="p-6 text-zinc-500">{t("common.loading")}</div>;
+  if (!artist) {
+    return (
+      <div className="p-6 text-zinc-500">
+        {t(loadFailed ? "common.errorLoadingPage" : "common.loading")}
+      </div>
+    );
+  }
+
+  let emptyTextKey = "trackTable.noTracksArtist";
+  if (loadFailed) {
+    emptyTextKey = "common.errorLoadingPage";
+  } else if (loading) {
+    emptyTextKey = "common.loading";
+  }
 
   return (
     <div>
       <TrackTable
         tracks={allRows}
         showArtist={false}
-        perPage={perPage}
         header={
           <div className="flex gap-6 pb-2">
             <div className="w-48 h-48 rounded-full bg-zinc-800 flex-shrink-0 flex items-center justify-center overflow-hidden">
@@ -134,19 +201,23 @@ export default function ArtistDetailPage() {
               <h1 className="text-3xl font-bold mt-1">{artist.name}</h1>
               <p className="text-sm text-zinc-500 mt-1">
                 {artist.country ? `${artist.country} · ` : ""}
-                {(artist.roles || []).map((r: string) => roleLabels[r] || r).join(" · ") || ""}
+                {(artist.roles || []).map((r) => roleLabels[r] || r).join(" · ")}
                 {artist.roles ? " · " : ""}
-                {allPlayerTracks.length} tracks
+                {t("artist.tracks", { count: total })}
               </p>
               <button
-                className="mt-4 w-fit px-4 py-2 rounded-lg bg-green-600 text-white text-sm font-medium hover:bg-green-500 cursor-pointer flex items-center gap-2"
-                onClick={() => {
-                  if (allPlayerTracks.length > 0) player.setQueue(allPlayerTracks, 0);
-                }}
+                className="mt-4 w-fit px-4 py-2 rounded-lg bg-green-600 text-white text-sm font-medium hover:bg-green-500 cursor-pointer flex items-center gap-2 disabled:opacity-50"
+                disabled={preparingQueue || loading || total === 0}
+                onClick={playAll}
               >
                 <Play className="w-4 h-4" />
-                {t("player.playAll")}
+                {t(preparingQueue ? "common.loading" : "player.playAll")}
               </button>
+              {playError && (
+                <p role="status" className="mt-2 text-sm text-red-400">
+                  {playError}
+                </p>
+              )}
             </div>
           </div>
         }
@@ -157,19 +228,14 @@ export default function ArtistDetailPage() {
           if (multi) setSelected(new Set());
         }}
         onToggleSelect={toggleSelect}
-        favoriteIds={favoriteIds}
-        onFavoriteToggle={(id, nowFav) => {
-          setFavoriteIds((prev) => {
-            const n = new Set(prev);
-            nowFav ? n.add(id) : n.delete(id);
-            return n;
-          });
-        }}
-        onPlay={(i) => {
-          if (i >= 0 && i < allPlayerTracks.length) player.setQueue(allPlayerTracks, i);
-        }}
+        onPlay={playPageTrack}
+        page={page}
+        perPage={perPage}
+        total={total}
+        onPageChange={changePage}
+        onPerPageChange={(value) => changePage(1, value)}
         currentTrackId={player.track?.id ?? null}
-        emptyText={t("trackTable.noTracksArtist")}
+        emptyText={t(emptyTextKey)}
       />
     </div>
   );

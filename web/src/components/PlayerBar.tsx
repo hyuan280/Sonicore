@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { usePlayer, savePlayerState } from "../stores/player";
 import { useAuth } from "../stores/auth";
 import { api } from "../api/client";
+import { getLoginSession } from "../api/loginSession";
 import {
   Play,
   Pause,
@@ -43,6 +44,7 @@ import {
   clearMediaSessionActions,
 } from "../lib/mediaSession";
 import { useMseAudio } from "../hooks/useMseAudio";
+import { useTrackFavorites } from "../hooks/useTrackFavorites";
 
 const qualityOptions = [
   {
@@ -104,7 +106,16 @@ export default function PlayerBar() {
   const [showQuality, setShowQuality] = useState(false);
   const [qualityPos, setQualityPos] = useState<{ left: number }>({ left: 0 });
   const [showVersions, setShowVersions] = useState(false);
-  const [fav, setFav] = useState(false);
+  const favorites = useTrackFavorites(ps.track ? [ps.track.id] : []);
+  const fav = !!ps.track && favorites.favoriteIds.has(ps.track.id);
+  const [favoriteWriteError, setFavoriteWriteError] = useState<{
+    trackId: string;
+    session: string | null;
+  } | null>(null);
+  const favoriteWriteFailed =
+    favoriteWriteError !== null &&
+    favoriteWriteError.trackId === ps.track?.id &&
+    favoriteWriteError.session === favorites.session;
   const [quality, setQuality] = useState(loadQuality);
   const [recovering, setRecovering] = useState(false);
   const lastHistoryRef = useRef(0);
@@ -190,7 +201,11 @@ export default function PlayerBar() {
     if (ps.playing) {
       ps.togglePlay();
     } else if (ps.track) {
-      usePlayer.setState({ playing: true, playEpoch: ps.playEpoch + 1 });
+      usePlayer.setState({
+        playing: true,
+        playEpoch: ps.playEpoch + 1,
+        playbackIntent: ps.playbackIntent + 1,
+      });
       savePlayerState();
     } else {
       ps.togglePlay();
@@ -204,15 +219,6 @@ export default function PlayerBar() {
   }, []);
   const mse = useMseAudio(onFatal);
   const audioRef = mse.audioRef;
-
-  useEffect(() => {
-    if (ps.track) {
-      api.user
-        .checkFavorites([ps.track.id])
-        .then((d) => setFav(!!d.favorites?.[ps.track!.id]))
-        .catch(() => {});
-    }
-  }, [ps.track?.id]);
 
   useEffect(() => {
     return subscribeDesktopLyrics(setDesktopLyricsOpen);
@@ -242,14 +248,21 @@ export default function PlayerBar() {
     }
   }, [ps.queue.length]);
 
+  useEffect(() => {
+    setFavoriteWriteError(null);
+  }, [ps.track?.id, favorites.session]);
+
   const toggleFav = async () => {
-    if (!ps.track) return;
-    if (fav) {
-      await api.user.removeFavorites("track", [ps.track.id]).catch(() => {});
-      setFav(false);
-    } else {
-      await api.user.addFavorites("track", [ps.track.id]).catch(() => {});
-      setFav(true);
+    if (!ps.track || favorites.disabled) return;
+    const trackId = ps.track.id;
+    const { session } = favorites;
+    setFavoriteWriteError(null);
+    try {
+      await favorites.write([trackId], !fav);
+    } catch {
+      if (usePlayer.getState().track?.id === trackId && getLoginSession() === session) {
+        setFavoriteWriteError({ trackId, session });
+      }
     }
   };
 
@@ -435,7 +448,11 @@ export default function PlayerBar() {
           s.togglePlay();
           savePlayerState();
         } else if (s.track) {
-          usePlayer.setState({ playing: true, playEpoch: s.playEpoch + 1 });
+          usePlayer.setState({
+            playing: true,
+            playEpoch: s.playEpoch + 1,
+            playbackIntent: s.playbackIntent + 1,
+          });
           savePlayerState();
         } else {
           s.togglePlay();
@@ -444,12 +461,15 @@ export default function PlayerBar() {
       pause: () => {
         audioRef.current?.pause();
         const s = usePlayer.getState();
-        s.setPlaying(false);
+        usePlayer.setState({ playing: false, playbackIntent: s.playbackIntent + 1 });
         savePlayerState();
       },
       next: () => usePlayer.getState().next(),
       prev: () => usePlayer.getState().prev(),
-      seekTo: (time) => mse.seek(time),
+      seekTo: (time) => {
+        usePlayer.getState().beginPlaybackIntent();
+        mse.seek(time);
+      },
     });
     return () => {
       setMediaSessionMetadata(null);
@@ -478,7 +498,9 @@ export default function PlayerBar() {
       const rect = bar.getBoundingClientRect();
       const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
       const target = Math.min(pct * ps.track.duration, Math.max(0, ps.track.duration - 0.5));
-      usePlayer.getState().setPosition(target);
+      const player = usePlayer.getState();
+      player.beginPlaybackIntent();
+      player.setPosition(target);
       mse.seek(target);
     },
     [ps.track, mse.seek],
@@ -706,15 +728,36 @@ export default function PlayerBar() {
               >
                 <SkipForward className="w-5 h-5" />
               </button>
-              <span className="w-9 flex items-center justify-center">
+              <span className="relative w-9 flex items-center justify-center">
                 {ps.track && (
                   <button
                     onClick={toggleFav}
-                    className={`p-1 cursor-pointer text-zinc-500 hover:text-red-400 ${fav ? "text-red-500" : ""}`}
+                    disabled={favorites.disabled}
+                    className={`p-1 cursor-pointer text-zinc-500 enabled:hover:text-red-400 disabled:cursor-not-allowed ${fav ? "text-red-500" : ""}`}
                     title={fav ? t("player.removeFromFavorites") : t("player.addToFavorites")}
                   >
                     <Heart className={`w-5 h-5 ${fav ? "fill-red-500" : ""}`} />
                   </button>
+                )}
+                {(favoriteWriteFailed || favorites.failed) && (
+                  <span
+                    role="status"
+                    className="absolute bottom-full whitespace-nowrap text-xs text-red-400 bg-zinc-900 rounded p-2"
+                  >
+                    {favoriteWriteFailed && <span>{t("trackTable.favoriteFailed")}</span>}
+                    {favorites.failed && (
+                      <span className="block">
+                        {t("trackTable.loadFavoritesFailed")}{" "}
+                        <button
+                          type="button"
+                          className="cursor-pointer underline"
+                          onClick={favorites.retry}
+                        >
+                          {t("common.retry")}
+                        </button>
+                      </span>
+                    )}
+                  </span>
                 )}
               </span>
               <button

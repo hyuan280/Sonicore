@@ -93,6 +93,7 @@
     "addToPlaylistFailed": "Failed to add to playlist",
     "loadPlaylistsFailed": "Failed to load playlists",
     "favoriteFailed": "Failed to update favorite",
+    "loadFavoritesFailed": "Failed to load favorite status.",
     "queueFailed": "Failed to add to queue",
     "downloadFailed": "Download failed",
     "deleteFailed": "Failed to delete",
@@ -508,7 +509,8 @@
       "MISSING_AUTH_HEADER": "Missing authorization header",
       "INVALID_AUTH_FORMAT": "Invalid authorization format",
       "INVALID_TOKEN": "Invalid or expired token",
-      "CONFLICT": "Conflict"
+      "CONFLICT": "Conflict",
+      "NO_PLAYABLE_TRACKS": "No playable tracks available."
     },
     "auth": {
       "CREDENTIALS_REQUIRED": "Username and password are required",

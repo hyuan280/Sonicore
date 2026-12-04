@@ -504,13 +504,118 @@ func (r *TrackRepo) FindByAlbumID(ctx context.Context, albumID string) ([]domain
 	return tracks, rows.Err()
 }
 
-func (r *TrackRepo) FindByArtistID(ctx context.Context, artistID string) ([]domain.Track, error) {
-	rows, err := r.db.QueryContext(ctx,
-		`SELECT t.id, t.library_id, t.title,
+const artistTrackColumns = `t.id, t.library_id, t.title,
 		 t.cover_image_id,
 		 t.duration, t.bit_rate, t.sample_rate, t.channels,
 		 t.file_path, t.file_size, t.file_format, t.audio_codec, t.external_id, t.metadata_source, t.external_ids, t.acoust_id, t.hash,
-		 t.lyrics_mask, t.lyrics_offset, t.heat, t.play_count, t.last_played_at, t.metadata, t.version, t.version_label, t.created_at, t.updated_at, t.title_source
+		 t.lyrics_mask, t.lyrics_offset, t.heat, t.play_count, t.last_played_at, t.metadata, t.version, t.version_label, t.created_at, t.updated_at, t.title_source`
+
+// Rank only credited, accessible tracks within each library's version group.
+// Standalone tracks (and tracks without a group identity) remain independent.
+const artistTrackCandidates = `WITH ranked_artist_tracks AS (
+		 SELECT ta.artist_id, t.id,
+		        row_number() OVER (PARTITION BY ta.artist_id, t.library_id, t.metadata_source, t.external_id,
+		          CASE WHEN t.version < 1 OR t.external_id = '' THEN t.id END
+		          ORDER BY t.version, t.id) AS rank
+		 FROM tracks t
+		 JOIN (SELECT DISTINCT artist_id, track_id FROM track_artists`
+
+const artistTrackRepresentatives = `) ta ON ta.track_id = t.id
+		 WHERE EXISTS (SELECT 1 FROM library_members lm WHERE lm.library_id = t.library_id AND lm.user_id = $1)
+		 ), artist_tracks AS (
+		   SELECT artist_id, id FROM ranked_artist_tracks WHERE rank = 1
+		 ) `
+
+const artistDetailTracks = artistTrackCandidates + ` WHERE artist_id = $2` + artistTrackRepresentatives
+
+const artistTrackCredits = ` FROM artist_tracks r
+		 JOIN track_artists ta ON ta.track_id = r.id AND ta.artist_id = r.artist_id`
+
+// FindAccessibleArtistTracks returns a page of the artist's representative tracks.
+func (r *TrackRepo) FindAccessibleArtistTracks(ctx context.Context, artistID, userID string, page, perPage int) ([]domain.Track, int, []string, error) {
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	defer tx.Rollback()
+
+	var total int
+	var roles []string
+	if err := tx.QueryRowContext(ctx, artistDetailTracks+`SELECT COUNT(DISTINCT r.id),
+		 array_agg(DISTINCT ta.role ORDER BY ta.role)`+artistTrackCredits, userID, artistID).
+		Scan(&total, pq.Array(&roles)); err != nil {
+		return nil, 0, nil, err
+	}
+	if total == 0 || page-1 > (total-1)/perPage {
+		return nil, total, roles, tx.Commit()
+	}
+	rows, err := tx.QueryContext(ctx, artistDetailTracks+`SELECT `+artistTrackColumns+`
+		 FROM artist_tracks r JOIN tracks t ON t.id = r.id
+		 ORDER BY t.title, t.id LIMIT $3 OFFSET $4`, userID, artistID, perPage, (page-1)*perPage)
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	defer rows.Close()
+	var tracks []domain.Track
+	for rows.Next() {
+		track, err := scanTrack(rows)
+		if err != nil {
+			return nil, 0, nil, err
+		}
+		tracks = append(tracks, *track)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, nil, err
+	}
+	return tracks, total, roles, tx.Commit()
+}
+
+// FindAccessibleArtistQueue reads queue membership and playback metadata in one statement snapshot.
+func (r *TrackRepo) FindAccessibleArtistQueue(ctx context.Context, artistID, userID string) ([]json.RawMessage, error) {
+	rows, err := r.db.QueryContext(ctx, artistDetailTracks+`SELECT jsonb_strip_nulls(jsonb_build_object(
+		 'id', t.id, 'title', t.title, 'duration', t.duration,
+		 'suffix', COALESCE(NULLIF(t.file_format, ''), 'mp3'), 'cover_image_id', t.cover_image_id,
+		 'version', t.version, 'version_label', t.version_label,
+		 'artists', COALESCE((
+		   SELECT jsonb_agg(jsonb_build_object('artist_id', ta.artist_id, 'name', a.name, 'role', ta.role)
+		     ORDER BY ta.sort_order, ta.artist_id, ta.role)
+		   FROM track_artists ta JOIN artists a ON a.id = ta.artist_id WHERE ta.track_id = t.id
+		 ), '[]'::jsonb),
+		 'albums', COALESCE((
+		   SELECT jsonb_agg(jsonb_build_object('id', ta.album_id, 'title', al.title,
+		     'cover_image_id', al.cover_image_id, 'track', ta.track_number, 'disc_number', ta.disc_number)
+		     ORDER BY `+trackAlbumOrder+`)
+		   FROM track_albums ta JOIN albums al ON al.id = ta.album_id WHERE ta.track_id = t.id
+		 ), '[]'::jsonb),
+		 'versions', (
+		   SELECT jsonb_agg(jsonb_build_object('id', v.id, 'version', v.version,
+		     'version_label', v.version_label, 'suffix', v.file_format, 'bit_rate', v.bit_rate,
+		     'duration', v.duration, 'library_id', v.library_id) ORDER BY v.version, v.id)
+		   FROM tracks v
+		   WHERE t.version >= 1 AND t.external_id <> '' AND v.id <> t.id AND v.version >= 1
+		     AND v.metadata_source = t.metadata_source AND v.external_id = t.external_id
+		     AND EXISTS (SELECT 1 FROM library_members lm WHERE lm.library_id = v.library_id AND lm.user_id = $1)
+		 )
+		 )) FROM artist_tracks r JOIN tracks t ON t.id = r.id
+		 ORDER BY t.title, t.id`, userID, artistID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	tracks := make([]json.RawMessage, 0)
+	for rows.Next() {
+		var track []byte
+		if err := rows.Scan(&track); err != nil {
+			return nil, err
+		}
+		tracks = append(tracks, json.RawMessage(track))
+	}
+	return tracks, rows.Err()
+}
+
+func (r *TrackRepo) FindByArtistID(ctx context.Context, artistID string) ([]domain.Track, error) {
+	rows, err := r.db.QueryContext(ctx,
+		`SELECT `+artistTrackColumns+`
 		 FROM tracks t
 		 INNER JOIN track_artists ta ON ta.track_id = t.id
 		 WHERE ta.artist_id = $1`, artistID)

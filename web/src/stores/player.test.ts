@@ -37,6 +37,7 @@ const initialState = {
   volume: 0.8,
   mode: "normal" as "normal" | "all" | "one" | "shuffle",
   playEpoch: 0,
+  playbackIntent: 0,
   currentPlaylistId: null as string | null,
   lyrics: "",
   lyricsFormat: "",
@@ -79,6 +80,36 @@ describe("player store", () => {
     await restore;
     expect(usePlayer.getState().queue[0].cover_image_id).toBe("new-image");
     expect(usePlayer.getState().track?.cover_image_id).toBe("new-image");
+  });
+
+  it("does not restore an old queue after the user starts playback", async () => {
+    let resolveQueue!: (queue: { tracks: PlayerTrack[] }) => void;
+    mockedUser.getQueue.mockReturnValue(new Promise((resolve) => (resolveQueue = resolve)));
+
+    const restore = restorePlayerState();
+    usePlayer.getState().setQueue([track("new")]);
+    resolveQueue({ tracks: [track("old")] });
+    await restore;
+
+    expect(usePlayer.getState().queue.map(({ id }) => id)).toEqual(["new"]);
+    expect(mockedUser.getSettings).not.toHaveBeenCalled();
+  });
+
+  it("does not restore old settings after the user starts playback", async () => {
+    const oldTrack = track("old");
+    mockedUser.getQueue.mockResolvedValue({ tracks: [oldTrack] });
+    let resolveSettings!: (data: { settings: Record<string, string> }) => void;
+    mockedUser.getSettings.mockReturnValue(new Promise((resolve) => (resolveSettings = resolve)));
+
+    const restore = restorePlayerState();
+    await Promise.resolve();
+    expect(mockedUser.getSettings).toHaveBeenCalledOnce();
+    usePlayer.getState().setQueue([track("new")]);
+    resolveSettings({ settings: { player_state: JSON.stringify({ track: oldTrack }) } });
+    await restore;
+
+    expect(usePlayer.getState().track?.id).toBe("new");
+    expect(usePlayer.getState().playing).toBe(true);
   });
 
   describe("setQueue", () => {

@@ -21,22 +21,12 @@ export default function PlaylistDetailPage() {
   const [multi, setMulti] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [delConfirm, setDelConfirm] = useState(false);
-  const [favs, setFavs] = useState<Set<string>>(new Set());
   const [searchQ, setSearchQ] = useState("");
 
   const load = () => {
     if (!id) return;
     api.user.getPlaylist(id, true).then((p) => {
       setPlaylist(p);
-      const ids = (p.tracks || []).map((t: any) => t.id);
-      if (ids.length > 0) {
-        api.user
-          .checkFavorites(ids)
-          .then((d) => {
-            setFavs(new Set(Object.keys(d.favorites || {})));
-          })
-          .catch(() => {});
-      }
     });
   };
 
@@ -175,14 +165,6 @@ export default function PlaylistDetailPage() {
           if (multi) setSelected(new Set());
         }}
         onToggleSelect={toggleSelect}
-        favoriteIds={favs}
-        onFavoriteToggle={(id, nowFav) => {
-          setFavs((prev) => {
-            const n = new Set(prev);
-            nowFav ? n.add(id) : n.delete(id);
-            return n;
-          });
-        }}
         playlistFilter={(pl: any) => pl.id !== id}
         extraBulkActions={(reportError) => (
           <button

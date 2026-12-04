@@ -24,6 +24,7 @@ import HeatBadge from "./HeatBadge";
 import TrackContextMenu from "./TrackContextMenu";
 import { InlineError } from "./ui/inline-error";
 import { useInlineError } from "../hooks/useInlineError";
+import { useTrackFavorites } from "../hooks/useTrackFavorites";
 import { formatDuration, coverImageUrl } from "../lib/utils";
 
 export interface TrackRow {
@@ -61,8 +62,6 @@ interface TrackTableProps {
   showDuration?: boolean;
   onPlay: (index: number) => void;
   currentTrackId?: string | null;
-  favoriteIds: Set<string>;
-  onFavoriteToggle?: (id: string, nowFav: boolean) => void;
   multi: boolean;
   selected: Set<string>;
   onMultiToggle: () => void;
@@ -93,8 +92,6 @@ export default function TrackTable({
   showDuration = true,
   onPlay,
   currentTrackId,
-  favoriteIds,
-  onFavoriteToggle,
   multi,
   selected,
   onMultiToggle,
@@ -162,6 +159,17 @@ export default function TrackTable({
     : totalPages > 1
       ? (page - 1) * perPage
       : 0;
+
+  const favorites = useTrackFavorites(displayedTracks.map((track) => track.trackId || track.id));
+  const { favoriteIds, disabled: favoritesDisabled, write: writeFavorites } = favorites;
+  const menuTrack =
+    menu &&
+    displayedTracks.find(
+      (track) => track.id === menu.track.id && track.trackId === menu.track.trackId,
+    );
+  useEffect(() => {
+    if (menu && !menuTrack) setMenu(null);
+  }, [menu, menuTrack]);
 
   const handlePageChange = (p: number) => {
     if (serverPaged) {
@@ -232,19 +240,14 @@ export default function TrackTable({
     const ids = selIds();
     const allFav = ids.every((id) => favoriteIds.has(id));
     try {
-      if (allFav) {
-        await api.user.removeFavorites("track", ids);
-      } else {
-        await api.user.addFavorites("track", ids);
-      }
+      if (!(await writeFavorites(ids, !allFav))) return;
     } catch (err) {
       console.warn("[track-table] bulk favorite failed", err);
       setBulkError({ action: "favorite", message: t("trackTable.favoriteFailed") });
       return;
     }
-    ids.forEach((id) => onFavoriteToggle?.(id, !allFav));
     onBulkChange?.();
-  }, [selIds, favoriteIds, onFavoriteToggle, onBulkChange, t]);
+  }, [selIds, favoriteIds, writeFavorites, onBulkChange, t]);
 
   const openPlaylistDropdown = useCallback(async () => {
     setBulkError(null);
@@ -294,6 +297,14 @@ export default function TrackTable({
     <div>
       <div className="sticky top-0 z-10 bg-black pb-2 space-y-2 px-6 pt-6">
         {header && <div>{header}</div>}
+        {favorites.failed && (
+          <p role="status" className="text-sm text-red-400">
+            {t("trackTable.loadFavoritesFailed")}{" "}
+            <button type="button" className="cursor-pointer underline" onClick={favorites.retry}>
+              {t("common.retry")}
+            </button>
+          </p>
+        )}
         {bulkBar ? (
           <div className="flex items-center justify-between gap-3">
             <div className="flex items-center gap-3">
@@ -379,7 +390,8 @@ export default function TrackTable({
                     <div className="relative">
                       <button
                         onClick={handleBulkFavorite}
-                        className="flex items-center gap-1 px-3 py-1.5 rounded-lg text-sm bg-zinc-800 text-zinc-300 hover:bg-zinc-700 cursor-pointer"
+                        disabled={favoritesDisabled}
+                        className="flex items-center gap-1 px-3 py-1.5 rounded-lg text-sm bg-zinc-800 text-zinc-300 enabled:hover:bg-zinc-700 cursor-pointer disabled:cursor-not-allowed"
                       >
                         <Heart
                           className={`w-4 h-4 ${selIds().every((id) => favoriteIds.has(id)) ? "fill-current" : ""}`}
@@ -739,7 +751,8 @@ export default function TrackTable({
                   <FavBtn
                     trackId={tId}
                     initiallyFav={favoriteIds.has(tId)}
-                    onToggle={onFavoriteToggle}
+                    disabled={favoritesDisabled}
+                    writeFavorite={writeFavorites}
                   />
                 </span>
                 <span className="flex-1 min-w-0" />
@@ -798,13 +811,14 @@ export default function TrackTable({
         )}
       </div>
 
-      {menu && (
+      {menu && menuTrack && (
         <TrackContextMenu
-          track={menu.track}
+          track={menuTrack}
           x={menu.x}
           y={menu.y}
           favoriteIds={favoriteIds}
-          onFavoriteToggle={onFavoriteToggle}
+          favoritesDisabled={favoritesDisabled}
+          writeFavorite={writeFavorites}
           onPlaylistChange={onBulkChange}
           playlistFilter={playlistFilter}
           onClose={closeMenu}

@@ -123,42 +123,34 @@ export function AddBtn({ trackId, onDone }: Props) {
 interface FavProps {
   trackId: string;
   initiallyFav?: boolean;
-  onToggle?: (trackId: string, nowFav: boolean) => void;
+  disabled?: boolean;
+  writeFavorite: (ids: string[], favorite: boolean) => Promise<boolean>;
 }
 
-export function FavBtn({ trackId, initiallyFav, onToggle }: FavProps) {
+export function FavBtn({ trackId, initiallyFav, disabled = false, writeFavorite }: FavProps) {
   const { t } = useTranslation();
-  const [fav, setFav] = useState(initiallyFav || false);
+  const fav = initiallyFav ?? false;
   const { error, setError, anchorRef: ref } = useInlineError();
-
-  useEffect(() => {
-    setFav(initiallyFav || false);
-  }, [initiallyFav, trackId]);
 
   const toggle = async (e: React.MouseEvent) => {
     e.stopPropagation();
     const newFav = !fav;
     setError(null);
     try {
-      if (newFav) {
-        await api.user.addFavorites("track", [trackId]);
-      } else {
-        await api.user.removeFavorites("track", [trackId]);
-      }
+      await writeFavorite([trackId], newFav);
     } catch (err) {
       console.warn("[favorite] update failed", err);
       setError(t("trackTable.favoriteFailed"));
       return;
     }
-    setFav(newFav);
-    onToggle?.(trackId, newFav);
   };
 
   return (
     <div ref={ref} className="relative inline-flex">
       <button
         onClick={toggle}
-        className={`p-1 cursor-pointer text-zinc-500 hover:text-red-400`}
+        disabled={disabled}
+        className="p-1 cursor-pointer text-zinc-500 enabled:hover:text-red-400 disabled:cursor-not-allowed"
         title={fav ? t("player.removeFromFavorites") : t("player.addToFavorites")}
       >
         <Heart className={`w-4 h-4 ${fav ? "fill-current" : ""}`} />

@@ -14,7 +14,8 @@ interface Props {
   x: number;
   y: number;
   favoriteIds: Set<string>;
-  onFavoriteToggle?: (id: string, nowFav: boolean) => void;
+  favoritesDisabled?: boolean;
+  writeFavorite: (ids: string[], favorite: boolean) => Promise<boolean>;
   onPlaylistChange?: () => void;
   playlistFilter?: (pl: Playlist) => boolean;
   onClose: () => void;
@@ -25,7 +26,8 @@ export default function TrackContextMenu({
   x,
   y,
   favoriteIds,
-  onFavoriteToggle,
+  favoritesDisabled = false,
+  writeFavorite,
   onPlaylistChange,
   playlistFilter,
   onClose,
@@ -36,13 +38,9 @@ export default function TrackContextMenu({
   const loadPlaylists = usePlaylists((s) => s.load);
   const playlistsLoading = usePlaylists((s) => s.loading);
   const id = track.trackId || track.id;
-  const [fav, setFav] = useState(favoriteIds.has(id));
+  const fav = favoriteIds.has(id);
   const [error, setError] = useState("");
   const [loadFailed, setLoadFailed] = useState(false);
-
-  useEffect(() => {
-    setFav(favoriteIds.has(id));
-  }, [favoriteIds, id]);
 
   useEffect(() => {
     // Force a refresh: the cached track_ids may be stale because other entry
@@ -96,19 +94,12 @@ export default function TrackContextMenu({
     const next = !fav;
     setError("");
     try {
-      if (next) {
-        await api.user.addFavorites("track", [id]);
-      } else {
-        await api.user.removeFavorites("track", [id]);
-      }
+      return await writeFavorite([id], next);
     } catch (err) {
       console.warn("[track-menu] favorite update failed", err);
       setError(t("trackTable.favoriteFailed"));
       return false;
     }
-    setFav(next);
-    onFavoriteToggle?.(id, next);
-    return true;
   };
 
   const addToPlaylist = async (plId: string): Promise<boolean> => {
@@ -217,6 +208,7 @@ export default function TrackContextMenu({
       <ContextMenuItem
         icon={<Heart className={cn("w-4 h-4", fav && "fill-current text-red-400")} />}
         onClick={toggleFavorite}
+        disabled={favoritesDisabled}
         onHover={clearError}
       >
         {fav ? t("trackTable.unfavorite") : t("trackTable.favorite")}

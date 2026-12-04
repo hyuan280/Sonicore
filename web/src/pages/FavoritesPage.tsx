@@ -1,4 +1,4 @@
-import { useEffect, useState, useMemo, useRef, useCallback } from "react";
+import { useEffect, useState, useRef, useCallback } from "react";
 import { useTranslation } from "react-i18next";
 import { api } from "../api/client";
 import { usePlayer, type PlayerTrack } from "../stores/player";
@@ -15,7 +15,6 @@ export default function FavoritesPage() {
   const [perPage, setPerPage] = usePerPage("tracks", 20);
   const [total, setTotal] = useState(0);
   const [searchQ, setSearchQ] = useState("");
-  const [removed, setRemoved] = useState<Set<string>>(new Set());
   const [multi, setMulti] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const timerRef = useRef<ReturnType<typeof setTimeout>>(undefined);
@@ -57,11 +56,6 @@ export default function FavoritesPage() {
     albums: h.albums,
     versions: h.versions,
   }));
-
-  const favoriteIds = useMemo(
-    () => new Set(records.map((h) => h.item_id).filter((id) => !removed.has(id))),
-    [records, removed],
-  );
 
   const playAll = () => {
     const ptracks: PlayerTrack[] = records.map((h) => ({
@@ -124,14 +118,6 @@ export default function FavoritesPage() {
           if (multi) setSelected(new Set());
         }}
         onToggleSelect={toggleSelect}
-        favoriteIds={favoriteIds}
-        onFavoriteToggle={(id, nowFav) => {
-          setRemoved((prev) => {
-            const n = new Set(prev);
-            nowFav ? n.delete(id) : n.add(id);
-            return n;
-          });
-        }}
         onPlay={(i) => {
           const h = records.find((r) => r.item_id === tracks[i]?.id);
           if (h) playTrack(h);

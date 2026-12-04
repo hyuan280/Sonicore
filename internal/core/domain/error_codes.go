@@ -32,6 +32,7 @@ const (
 	ErrInvalidAuthFormat ErrorCode = 8
 	ErrInvalidToken      ErrorCode = 9
 	ErrConflict          ErrorCode = 10
+	ErrNoPlayableTracks  ErrorCode = 11
 )
 
 // ---- auth (100-199) ----
@@ -265,6 +266,7 @@ var errorCodeKeys = map[ErrorCode]string{
 	ErrInvalidAuthFormat:        "INVALID_AUTH_FORMAT",
 	ErrInvalidToken:             "INVALID_TOKEN",
 	ErrConflict:                 "CONFLICT",
+	ErrNoPlayableTracks:         "NO_PLAYABLE_TRACKS",
 	ErrAuthCredentialsRequired:  "CREDENTIALS_REQUIRED",
 	ErrAuthInvalidCredentials:   "INVALID_CREDENTIALS",
 	ErrAuthRegistrationDisabled: "REGISTRATION_DISABLED",
@@ -394,6 +396,7 @@ var errorCodeMessages = map[ErrorCode]string{
 	ErrInvalidAuthFormat:        "Invalid authorization format",
 	ErrInvalidToken:             "Invalid or expired token",
 	ErrConflict:                 "Conflict",
+	ErrNoPlayableTracks:         "No playable tracks available",
 	ErrAuthCredentialsRequired:  "Username and password are required",
 	ErrAuthInvalidCredentials:   "Invalid username or password",
 	ErrAuthRegistrationDisabled: "Registration is disabled",

@@ -634,6 +634,7 @@ func registerRoutes(r *mux.Router, db *sql.DB, jwtService *auth.JWTService, toke
 	protected.HandleFunc("/data/search", browseHandler.Search).Methods("GET")
 	protected.HandleFunc("/data/artists", browseHandler.Artists).Methods("GET")
 	protected.HandleFunc("/data/artists/{artistId}", browseHandler.ArtistDetail).Methods("GET")
+	protected.HandleFunc("/data/artists/{artistId}/queue", browseHandler.ArtistQueue).Methods("GET")
 	protected.HandleFunc("/data/albums", browseHandler.Albums).Methods("GET")
 	protected.HandleFunc("/data/albums/{albumId}", browseHandler.AlbumDetail).Methods("GET")
 

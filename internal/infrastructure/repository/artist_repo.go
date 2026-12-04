@@ -186,21 +186,13 @@ func (r *ArtistRepo) FindByLibraryID(ctx context.Context, libraryID string) ([]d
 
 func (r *ArtistRepo) FindAccessible(ctx context.Context, userID string) ([]domain.Artist, error) {
 	rows, err := r.db.QueryContext(ctx,
-		`SELECT DISTINCT `+artistColsPrefixed+`,
-		 (SELECT COUNT(*) FROM tracks
-		  INNER JOIN library_members lm2 ON lm2.library_id = tracks.library_id
-		  INNER JOIN track_artists ta2 ON ta2.track_id = tracks.id
-		  WHERE ta2.artist_id = a.id AND lm2.user_id = $1) AS track_count,
-		 (SELECT string_agg(DISTINCT ta3.role, ',' ORDER BY ta3.role)
-		  FROM track_artists ta3
-		  INNER JOIN tracks t3 ON t3.id = ta3.track_id
-		  INNER JOIN library_members lm3 ON lm3.library_id = t3.library_id
-		  WHERE ta3.artist_id = a.id AND lm3.user_id = $1) AS roles
+		artistTrackCandidates+artistTrackRepresentatives+`SELECT `+artistColsPrefixed+`, credits.track_count, credits.roles
 		 FROM artists a
-		 INNER JOIN track_artists ta ON ta.artist_id = a.id
-		 INNER JOIN tracks t ON t.id = ta.track_id
-		 INNER JOIN library_members lm ON lm.library_id = t.library_id
-		 WHERE lm.user_id = $1
+		 INNER JOIN (
+		   SELECT r.artist_id, COUNT(DISTINCT r.id) AS track_count,
+		          string_agg(DISTINCT ta.role, ',' ORDER BY ta.role) AS roles`+artistTrackCredits+`
+		   GROUP BY r.artist_id
+		 ) credits ON credits.artist_id = a.id
 		 ORDER BY a.name ASC`, userID)
 	if err != nil {
 		return nil, err

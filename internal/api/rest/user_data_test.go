@@ -210,6 +210,19 @@ func TestCheckFavoritesEmpty(t *testing.T) {
 	assert.Contains(t, rec.Body.String(), `"favorites":{}`)
 }
 
+func TestCheckFavoritesQueryFailure(t *testing.T) {
+	h, mock := newUserDataHandler(t)
+	mock.ExpectQuery(regexp.QuoteMeta(`SELECT item_id FROM favorites WHERE user_id = $1 AND item_type = 'track' AND item_id = ANY($2)`)).
+		WithArgs("u-001", sqlmock.AnyArg()).
+		WillReturnError(sql.ErrConnDone)
+
+	rec := httptest.NewRecorder()
+	h.CheckFavorites(rec, udRequest(http.MethodPost, "/api/user/favorites/check", `{"ids":["t-001"]}`, "u-001"))
+
+	assert.Equal(t, http.StatusInternalServerError, rec.Code)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
 // ---- History ----
 
 func TestListHistory(t *testing.T) {

@@ -1,6 +1,5 @@
 import { useEffect, useState, useRef, useCallback } from "react";
 import { useTranslation } from "react-i18next";
-import { api } from "../api/client";
 import { usePlayer } from "../stores/player";
 import { Play, X } from "lucide-react";
 import { Button } from "../components/ui/button";
@@ -20,7 +19,6 @@ export default function SongsPage() {
   const [sort, setSort] = useState("");
   const [multi, setMulti] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [favoriteIds, setFavoriteIds] = useState<Set<string>>(new Set());
   const timerRef = useRef<ReturnType<typeof setTimeout>>(undefined);
   // Guards against out-of-order responses: sort changes fire immediately while
   // a pending searchQ debounce may fire a second request, so an older response
@@ -49,11 +47,6 @@ export default function SongsPage() {
     }));
     setTracks(items);
     setTotal(r.total || 0);
-    if (items.length > 0) {
-      const fav = await api.user.checkFavorites(items.map((t) => t.id));
-      if (seq !== loadSeqRef.current) return;
-      setFavoriteIds(new Set(Object.keys(fav.favorites || {})));
-    }
   }, [page, perPage, searchQ, sort]);
 
   // Keep the newest load() reachable from the debounce timer: its effect only
@@ -173,14 +166,6 @@ export default function SongsPage() {
           )
         }
         currentTrackId={player.track?.id ?? null}
-        favoriteIds={favoriteIds}
-        onFavoriteToggle={(id, nowFav) => {
-          setFavoriteIds((prev) => {
-            const n = new Set(prev);
-            nowFav ? n.add(id) : n.delete(id);
-            return n;
-          });
-        }}
         multi={multi}
         selected={selected}
         onMultiToggle={() => {

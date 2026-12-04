@@ -419,6 +419,47 @@ func TestTrackRepoFindByArtistID(t *testing.T) {
 	require.Len(t, got, 1)
 }
 
+func TestTrackRepoFindAccessibleArtistTracksPastFirstHundred(t *testing.T) {
+	db, mock := newMockDB(t)
+	repo := NewTrackRepo(db)
+	track := testTrack()
+	track.Version = 2
+	mock.ExpectBegin()
+	mock.ExpectQuery(regexp.QuoteMeta(`SELECT COUNT(DISTINCT r.id),`)).
+		WithArgs("u-1", "a-1").
+		WillReturnRows(sqlmock.NewRows([]string{"count", "roles"}).AddRow(101, "{composer}"))
+	mock.ExpectQuery(regexp.QuoteMeta(`FROM artist_tracks r JOIN tracks t ON t.id = r.id
+		 ORDER BY t.title, t.id LIMIT $3 OFFSET $4`)).
+		WithArgs("u-1", "a-1", 20, 100).
+		WillReturnRows(sqlmock.NewRows(trackColumns()).AddRow(trackValues(track)...))
+
+	mock.ExpectCommit()
+	tracks, total, roles, err := repo.FindAccessibleArtistTracks(context.Background(), "a-1", "u-1", 6, 20)
+	require.NoError(t, err)
+	require.Len(t, tracks, 1)
+	assert.Equal(t, track.ID, tracks[0].ID)
+	assert.Equal(t, 101, total)
+	assert.Equal(t, []string{"composer"}, roles)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestTrackRepoFindAccessibleArtistTracksPastLastPage(t *testing.T) {
+	db, mock := newMockDB(t)
+	repo := NewTrackRepo(db)
+	mock.ExpectBegin()
+	mock.ExpectQuery(regexp.QuoteMeta(`SELECT COUNT(DISTINCT r.id),`)).
+		WithArgs("u-1", "a-1").
+		WillReturnRows(sqlmock.NewRows([]string{"count", "roles"}).AddRow(20, "{performer}"))
+	mock.ExpectCommit()
+
+	tracks, total, roles, err := repo.FindAccessibleArtistTracks(context.Background(), "a-1", "u-1", 2, 20)
+	require.NoError(t, err)
+	assert.Empty(t, tracks)
+	assert.Equal(t, 20, total)
+	assert.Equal(t, []string{"performer"}, roles)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
 func TestTrackRepoFindByAlbumID(t *testing.T) {
 	db, mock := newMockDB(t)
 	repo := NewTrackRepo(db)

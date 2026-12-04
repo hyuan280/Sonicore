@@ -93,6 +93,7 @@
     "addToPlaylistFailed": "添加到播放列表失败",
     "loadPlaylistsFailed": "加载播放列表失败",
     "favoriteFailed": "更新收藏失败",
+    "loadFavoritesFailed": "无法加载收藏状态。",
     "queueFailed": "添加到队列失败",
     "downloadFailed": "下载失败",
     "deleteFailed": "删除失败",
@@ -508,7 +509,8 @@
       "MISSING_AUTH_HEADER": "缺少授权头",
       "INVALID_AUTH_FORMAT": "授权格式无效",
       "INVALID_TOKEN": "令牌无效或已过期",
-      "CONFLICT": "冲突"
+      "CONFLICT": "冲突",
+      "NO_PLAYABLE_TRACKS": "当前没有可播放的曲目。"
     },
     "auth": {
       "CREDENTIALS_REQUIRED": "用户名和密码为必填",

@@ -22,11 +22,10 @@ export default function AlbumDetailPage() {
   const [total, setTotal] = useState(0);
   const [multi, setMulti] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [favoriteIds, setFavoriteIds] = useState<Set<string>>(new Set());
 
   useEffect(() => {
     if (!albumId) return;
-    api.data.album(albumId, page, perPage).then(async (d) => {
+    api.data.album(albumId, page, perPage).then((d) => {
       const items: TrackRow[] = (d.tracks || []).map((t: any) => ({
         id: t.id,
         title: t.title,
@@ -41,10 +40,6 @@ export default function AlbumDetailPage() {
       setTracks(items);
       setAlbum(d.album);
       setTotal(d.total || items.length);
-      if (items.length > 0) {
-        const fav = await api.user.checkFavorites(items.map((t) => t.id));
-        setFavoriteIds(new Set(Object.keys(fav.favorites || {})));
-      }
     });
   }, [albumId, page, perPage]);
 
@@ -123,14 +118,6 @@ export default function AlbumDetailPage() {
         }
         onPlay={(i) => player.setQueue(makePlayerTracks(), i)}
         currentTrackId={player.track?.id ?? null}
-        favoriteIds={favoriteIds}
-        onFavoriteToggle={(id, nowFav) => {
-          setFavoriteIds((prev) => {
-            const n = new Set(prev);
-            nowFav ? n.add(id) : n.delete(id);
-            return n;
-          });
-        }}
         multi={multi}
         selected={selected}
         onMultiToggle={() => {

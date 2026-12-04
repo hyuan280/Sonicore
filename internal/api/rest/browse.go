@@ -337,15 +337,18 @@ func (h *DataHandler) ArtistDetail(w http.ResponseWriter, r *http.Request) {
 	}
 
 	albums, _ := h.albumRepo.FindByArtistID(r.Context(), artistID)
-	tracks, _ := h.trackRepo.FindByArtistID(r.Context(), artistID)
+	tracks, total, roles, err := h.trackRepo.FindAccessibleArtistTracks(r.Context(), artistID, userID, page, perPage)
+	if err != nil {
+		writeCodedError(w, http.StatusInternalServerError, domain.ErrInternal)
+		return
+	}
+	artist.Roles = roles
+	artist.TrackCount = total
 
-	var trackList []map[string]interface{}
+	trackList := make([]map[string]interface{}, 0, len(tracks))
 	versionKeys := make(map[repository.VersionGroupKey]struct{})
 	for _, t := range tracks {
-		if t.Version >= 2 {
-			continue
-		}
-		if t.Version == 1 && t.ExternalID != "" {
+		if t.Version >= 1 && t.ExternalID != "" {
 			versionKeys[repository.VersionGroupKey{MetadataSource: t.MetadataSource, ExternalID: t.ExternalID}] = struct{}{}
 		}
 		entry := map[string]interface{}{
@@ -370,7 +373,7 @@ func (h *DataHandler) ArtistDetail(w http.ResponseWriter, r *http.Request) {
 	if len(versionKeys) > 0 {
 		versionsByExternalID := h.loadVersionMaps(r.Context(), versionKeySlice(versionKeys), userID)
 		for _, entry := range trackList {
-			if v, _ := entry["version"].(int); v != 1 {
+			if v, _ := entry["version"].(int); v < 1 {
 				continue
 			}
 			extID, _ := entry["external_id"].(string)
@@ -387,24 +390,28 @@ func (h *DataHandler) ArtistDetail(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	total := len(trackList)
-	start := (page - 1) * perPage
-	if start > total {
-		start = total
-	}
-	end := start + perPage
-	if end > total {
-		end = total
-	}
-
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"artist":   artist,
 		"albums":   albums,
-		"tracks":   trackList[start:end],
+		"tracks":   trackList,
 		"page":     page,
 		"per_page": perPage,
 		"total":    total,
 	})
+}
+
+func (h *DataHandler) ArtistQueue(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
+	tracks, err := h.trackRepo.FindAccessibleArtistQueue(r.Context(), mux.Vars(r)["artistId"], middleware.GetUserID(r.Context()))
+	if err != nil {
+		writeCodedError(w, http.StatusInternalServerError, domain.ErrInternal)
+		return
+	}
+	if len(tracks) == 0 {
+		writeCodedError(w, http.StatusNotFound, domain.ErrNoPlayableTracks)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"tracks": tracks})
 }
 
 func (h *DataHandler) Albums(w http.ResponseWriter, r *http.Request) {
