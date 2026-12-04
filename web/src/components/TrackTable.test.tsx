@@ -2,7 +2,9 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
 import { beginLoginSession, clearLoginSession } from "../api/loginSession";
-import TrackTable from "./TrackTable";
+import { useTrackSelection } from "../hooks/useTrackSelection";
+import { usePlayer } from "../stores/player";
+import TrackTable, { type TrackRow } from "./TrackTable";
 
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
 vi.mock("./TrackContextMenu", () => ({ default: () => <div role="menu" /> }));
@@ -26,9 +28,9 @@ it("offers sorting between the page indicator and previous-page button", async (
           onSortChange={onSortChange}
           onPlay={() => {}}
           multi={false}
-          selected={new Set()}
+          selected={new Map()}
           onMultiToggle={() => {}}
-          onToggleSelect={() => {}}
+          onSelectRows={() => {}}
         />,
       );
     });
@@ -85,9 +87,9 @@ it("passes the page and full-list indices when playing a track on a later client
           perPage={20}
           onPlay={onPlay}
           multi={false}
-          selected={new Set()}
+          selected={new Map()}
           onMultiToggle={() => {}}
-          onToggleSelect={() => {}}
+          onSelectRows={() => {}}
         />,
       );
     });
@@ -120,9 +122,9 @@ it("discards an open context menu when its track leaves the displayed page", asy
         onPageChange={() => {}}
         onPlay={() => {}}
         multi={false}
-        selected={new Set()}
+        selected={new Map()}
         onMultiToggle={() => {}}
-        onToggleSelect={() => {}}
+        onSelectRows={() => {}}
       />,
     );
 
@@ -169,9 +171,9 @@ it("keeps the row hearts visible while a favorite write is pending", async () =>
           ]}
           onPlay={() => {}}
           multi={false}
-          selected={new Set()}
+          selected={new Map()}
           onMultiToggle={() => {}}
-          onToggleSelect={() => {}}
+          onSelectRows={() => {}}
         />,
       );
     });
@@ -194,6 +196,140 @@ it("keeps the row hearts visible while a favorite write is pending", async () =>
   } finally {
     await act(async () => root.unmount());
     clearLoginSession();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("uses selections from all pages for batch actions while select-all only affects the current page", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  localStorage.setItem("token", "test-token");
+  beginLoginSession();
+  let finishPlaylistLoad!: (response: Response) => void;
+  let delayedPlaylistLoad: Promise<Response> | undefined;
+  const fetchMock = vi.fn(async (url: string, options?: RequestInit) => {
+    if (url === "/api/user/favorites/check") {
+      const { ids } = JSON.parse(String(options?.body));
+      return Response.json({ favorites: ids.includes("b") ? { b: true } : {} });
+    }
+    if (url === "/api/user/playlists") {
+      if (delayedPlaylistLoad) return delayedPlaylistLoad;
+      return Response.json({ items: [{ id: "mix", name: "Mix", track_ids: ["b"] }] });
+    }
+    return Response.json({});
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  const originalAddToQueue = usePlayer.getState().addToQueue;
+  const addToQueue = vi.fn().mockResolvedValue(true);
+  usePlayer.setState({ addToQueue });
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  const rows: TrackRow[] = [
+    { id: "history-a", trackId: "a", title: "Track A", duration: 100 },
+    { id: "history-b", trackId: "b", title: "Track B", duration: 200 },
+  ];
+
+  function PagedTable({ page, perPage }: { page: number; perPage: number }) {
+    const { multi, selected, onMultiToggle, onSelectRows } = useTrackSelection();
+    return (
+      <TrackTable
+        tracks={rows.slice((page - 1) * perPage, page * perPage)}
+        page={page}
+        perPage={perPage}
+        total={2}
+        onPageChange={() => {}}
+        onPlay={() => {}}
+        multi={multi}
+        selected={selected}
+        onMultiToggle={onMultiToggle}
+        onSelectRows={onSelectRows}
+      />
+    );
+  }
+
+  const button = (label: string) =>
+    [...container.querySelectorAll("button")].find((item) => item.textContent?.trim() === label);
+  const selectPage = () =>
+    container.querySelector<HTMLInputElement>('[aria-label="trackTable.selectCurrentPage"]')!;
+  const renderPage = (page: number, perPage = 1) =>
+    act(async () => root.render(<PagedTable page={page} perPage={perPage} />));
+  const selectTrack = (title: string) => {
+    const label = [...container.querySelectorAll("span")].find(
+      (span) => span.textContent === title,
+    );
+    const cover = label?.closest(".group")?.firstElementChild?.firstElementChild as HTMLElement;
+    return act(async () => cover.click());
+  };
+  const requestBody = (path: string) => {
+    const request = fetchMock.mock.calls.findLast(([url]) => url === path);
+    return JSON.parse(String(request?.[1]?.body));
+  };
+
+  try {
+    // Select in reverse page order. Check that the visible page is not implicitly selected.
+    await renderPage(2);
+    await act(async () => button("trackTable.select")!.click());
+    await act(async () => selectPage().click());
+    await renderPage(1);
+    expect(selectPage().checked).toBe(false);
+    expect(button("trackTable.unfavorite")?.disabled).toBe(false);
+    expect(requestBody("/api/user/favorites/check")).toEqual({ ids: ["a", "b"] });
+
+    await act(async () => selectPage().click());
+    expect(selectPage().checked).toBe(true);
+    await act(async () => button("trackTable.queue")!.click());
+    expect(addToQueue).toHaveBeenCalledWith([
+      expect.objectContaining({ id: "a", title: "Track A", duration: 100 }),
+      expect.objectContaining({ id: "b", title: "Track B", duration: 200 }),
+    ]);
+    await act(async () => button("trackTable.playlist")!.click());
+    await act(async () => button("Mix")!.click());
+    expect(requestBody("/api/user/playlists/mix/tracks/add")).toEqual({ track_ids: ["a", "b"] });
+    await act(async () => button("trackTable.favorite")!.click());
+    expect(requestBody("/api/user/favorites/add")).toEqual({
+      item_type: "track",
+      item_ids: ["a", "b"],
+    });
+
+    await act(async () => selectPage().click());
+    expect(selectPage().checked).toBe(false);
+    await renderPage(2);
+    expect(selectPage().checked).toBe(true);
+    await act(async () => button("trackTable.selected")!.click());
+    expect(button("trackTable.queue")).toBeUndefined();
+
+    // Select in reverse row order on a single page, too.
+    await renderPage(1, 2);
+    await act(async () => button("trackTable.select")!.click());
+    await selectTrack("Track B");
+    await selectTrack("Track A");
+    await act(async () => button("trackTable.queue")!.click());
+    expect(addToQueue).toHaveBeenLastCalledWith([
+      expect.objectContaining({ id: "a" }),
+      expect.objectContaining({ id: "b" }),
+    ]);
+    await act(async () => button("trackTable.playlist")!.click());
+    await act(async () => button("Mix")!.click());
+    expect(requestBody("/api/user/playlists/mix/tracks/add")).toEqual({ track_ids: ["a", "b"] });
+
+    let finishQueue!: (ok: boolean) => void;
+    addToQueue.mockReturnValueOnce(new Promise<boolean>((resolve) => (finishQueue = resolve)));
+    delayedPlaylistLoad = new Promise<Response>((resolve) => (finishPlaylistLoad = resolve));
+    await act(async () => button("trackTable.queue")!.click());
+    await act(async () => button("trackTable.playlist")!.click());
+    await act(async () => button("trackTable.selected")!.click());
+    await act(async () => {
+      finishQueue(false);
+      finishPlaylistLoad(Response.json({ items: [{ id: "old", name: "Old playlist" }] }));
+    });
+    await act(async () => button("trackTable.select")!.click());
+    await selectTrack("Track A");
+    expect(button("Old playlist")).toBeUndefined();
+    expect(container.textContent).not.toContain("trackTable.queueFailed");
+  } finally {
+    await act(async () => root.unmount());
+    usePlayer.setState({ addToQueue: originalAddToQueue });
+    clearLoginSession();
+    localStorage.removeItem("token");
     vi.unstubAllGlobals();
   }
 });

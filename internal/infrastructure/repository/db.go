@@ -274,6 +274,22 @@ func RunMigrations(db *sql.DB) error {
 	);
 	CREATE INDEX IF NOT EXISTS idx_play_history_user ON play_history(user_id, played_at DESC);
 	CREATE INDEX IF NOT EXISTS idx_play_history_library ON play_history(library_id);
+	-- Older writers could create duplicate rows during concurrent progress reports.
+	-- Keep the newest row and its ID before enforcing one row per user and track.
+	DO $$
+	BEGIN
+		IF to_regclass('idx_play_history_user_track') IS NULL THEN
+			LOCK TABLE play_history IN SHARE ROW EXCLUSIVE MODE;
+			DELETE FROM play_history
+			WHERE id IN (
+				SELECT id FROM (
+					SELECT id, row_number() OVER (PARTITION BY user_id, track_id ORDER BY played_at DESC, id DESC) AS rank
+					FROM play_history
+				) ranked WHERE rank > 1
+			);
+			CREATE UNIQUE INDEX IF NOT EXISTS idx_play_history_user_track ON play_history(user_id, track_id);
+		END IF;
+	END; $$;
 
 	CREATE TABLE IF NOT EXISTS track_events (
 		id         VARCHAR(26) PRIMARY KEY,

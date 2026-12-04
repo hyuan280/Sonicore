@@ -7,6 +7,7 @@ import { Play, Trash2, X } from "lucide-react";
 import TrackTable, { type TrackRow, type ReportActionError } from "../components/TrackTable";
 import { useTrackSort } from "../hooks/useTrackSort";
 import { usePerPage } from "../hooks/usePerPage";
+import { useTrackSelection } from "../hooks/useTrackSelection";
 
 export default function HistoryPage() {
   const { t } = useTranslation();
@@ -20,30 +21,35 @@ export default function HistoryPage() {
   const [query, setQuery] = useState("");
   const [loadStatus, setLoadStatus] = useState<"loading" | "ready" | "failed">("loading");
   const [retry, setRetry] = useState(0);
-  const [multi, setMulti] = useState(false);
-  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const { multi, selected, onMultiToggle, onSelectRows, clearSelection, removeSelection } =
+    useTrackSelection();
   useEffect(() => {
     const nextQuery = searchQ.trim();
     if (nextQuery === query) return;
     const timer = setTimeout(() => {
+      clearSelection();
       setQuery(nextQuery);
       setPage(1);
     }, 500);
     return () => clearTimeout(timer);
-  }, [searchQ, query]);
+  }, [searchQ, query, clearSelection]);
 
   useEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;
     setLoadStatus("loading");
     setRecords([]);
-    setSelected(new Set());
     api.user
       .history(page, perPage, { q: query, sort, signal })
       .then((data) => {
         if (signal.aborted) return;
-        setRecords(data.items ?? []);
         setTotal(data.total);
+        const lastPage = Math.max(1, Math.ceil(data.total / perPage));
+        if (page > lastPage) {
+          setPage(lastPage);
+          return;
+        }
+        setRecords(data.items ?? []);
         setLoadStatus("ready");
       })
       .catch(() => {
@@ -97,15 +103,6 @@ export default function HistoryPage() {
     player.playIndex(newIdx);
   };
 
-  const toggleSelect = (id: string) => {
-    setSelected((prev) => {
-      const n = new Set(prev);
-      if (n.has(id)) n.delete(id);
-      else n.add(id);
-      return n;
-    });
-  };
-
   const deleteItem = async (id: string, report: ReportActionError) => {
     report(null);
     try {
@@ -116,20 +113,24 @@ export default function HistoryPage() {
       return;
     }
     setRecords((prev) => prev.filter((h) => h.id !== id));
+    removeSelection([id]);
+    setRetry((value) => value + 1);
   };
 
   const batchDelete = async (report: ReportActionError) => {
-    if (!confirm(t("history.removeEntries", { count: selected.size }))) return;
+    const ids = [...selected.keys()];
+    if (ids.length === 0 || !confirm(t("history.removeEntries", { count: ids.length }))) return;
     report(null);
     try {
-      await api.user.deleteHistoryItems([...selected]);
+      await api.user.deleteHistoryItems(ids);
     } catch (err) {
       console.warn("[history] batch delete failed", err);
       report(t("trackTable.deleteFailed"));
       return;
     }
     setRecords((prev) => prev.filter((h) => !selected.has(h.id)));
-    setSelected(new Set());
+    removeSelection(ids);
+    setRetry((value) => value + 1);
   };
 
   let emptyTextKey = "trackTable.noHistoryYet";
@@ -156,11 +157,8 @@ export default function HistoryPage() {
         }}
         multi={multi}
         selected={selected}
-        onMultiToggle={() => {
-          setMulti(!multi);
-          if (multi) setSelected(new Set());
-        }}
-        onToggleSelect={toggleSelect}
+        onMultiToggle={onMultiToggle}
+        onSelectRows={onSelectRows}
         extraBulkActions={(reportError) => (
           <button
             onClick={() => batchDelete(reportError)}

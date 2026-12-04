@@ -275,10 +275,11 @@ func TestAddHistory(t *testing.T) {
 		WillReturnRows(sqlmock.NewRows([]string{"id", "name", "path", "owner_id", "metadata_storage_mode", "scan_interval",
 			"last_scanned_at", "last_scan_errors", "track_count", "duration", "created_at", "updated_at"}).
 			AddRow("lib-001", "L", "/m", "u-001", "database", "", nil, 0, 0, 0.0, time.Now(), time.Now()))
-	mock.ExpectExec(regexp.QuoteMeta(`DELETE FROM play_history WHERE user_id=$1 AND track_id=$2`)).
-		WithArgs("u-001", "t-001").
-		WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectExec(regexp.QuoteMeta(`INSERT INTO play_history`)).
+	mock.ExpectExec(regexp.QuoteMeta(`INSERT INTO play_history (id, user_id, track_id, library_id, played_at)
+		 VALUES ($1, $2, $3, $4, NOW())
+		 ON CONFLICT (user_id, track_id) DO UPDATE
+		 SET library_id = EXCLUDED.library_id, played_at = GREATEST(play_history.played_at, EXCLUDED.played_at)`)+"$").
+		WithArgs(sqlmock.AnyArg(), "u-001", "t-001", "lib-001").
 		WillReturnResult(sqlmock.NewResult(1, 1))
 
 	rec := httptest.NewRecorder()

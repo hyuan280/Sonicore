@@ -1504,14 +1504,8 @@ func (h *Handler) countScrobble(ctx context.Context, trackID, userID string) {
 		return
 	}
 
-	// Mirror the REST AddHistory behaviour so Subsonic plays also show up in the
-	// history list: keep a single row per user/track.
-	h.db.ExecContext(ctx, `DELETE FROM play_history WHERE user_id=$1 AND track_id=$2`, userID, trackID)
-	if _, err := h.db.ExecContext(ctx,
-		`INSERT INTO play_history (id, user_id, track_id, library_id, played_at)
-		 VALUES ($1, $2, $3, $4, NOW())`,
-		domain.NewID(), userID, trackID, track.LibraryID); err != nil {
-		logger.Error("[subsonic] scrobble history insert failed: %v", err)
+	if err := repository.RecordPlayHistory(ctx, h.db, userID, trackID, track.LibraryID); err != nil {
+		logger.Error("[subsonic] scrobble history write failed: %v", err)
 	}
 
 	token := domain.NewID()

@@ -10,6 +10,7 @@ import { coverImageUrl } from "../lib/utils";
 import TrackTable, { type TrackRow } from "../components/TrackTable";
 import { useTrackSort } from "../hooks/useTrackSort";
 import { usePerPage } from "../hooks/usePerPage";
+import { useTrackSelection } from "../hooks/useTrackSelection";
 import type { AlbumDetail } from "../types";
 
 export default function AlbumDetailPage() {
@@ -28,14 +29,12 @@ function AlbumDetails({ albumId }: { albumId: string }) {
   const [total, setTotal] = useState(0);
   const [loadStatus, setLoadStatus] = useState<"loading" | "ready" | "failed">("loading");
   const [retry, setRetry] = useState(0);
-  const [multi, setMulti] = useState(false);
-  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const { multi, selected, onMultiToggle, onSelectRows } = useTrackSelection();
 
   useEffect(() => {
     const controller = new AbortController();
     setLoadStatus("loading");
     setTracks([]);
-    setSelected(new Set());
     api.data
       .album(albumId, page, perPage, sort, controller.signal)
       .then((d) => {
@@ -63,15 +62,6 @@ function AlbumDetails({ albumId }: { albumId: string }) {
       });
     return () => controller.abort();
   }, [albumId, page, perPage, sort, retry]);
-
-  const toggleSelect = (id: string) => {
-    setSelected((prev) => {
-      const n = new Set(prev);
-      if (n.has(id)) n.delete(id);
-      else n.add(id);
-      return n;
-    });
-  };
 
   const makePlayerTracks = () =>
     tracks.map((t) => ({
@@ -156,11 +146,8 @@ function AlbumDetails({ albumId }: { albumId: string }) {
         currentTrackId={player.track?.id ?? null}
         multi={multi}
         selected={selected}
-        onMultiToggle={() => {
-          setMulti(!multi);
-          if (multi) setSelected(new Set());
-        }}
-        onToggleSelect={toggleSelect}
+        onMultiToggle={onMultiToggle}
+        onSelectRows={onSelectRows}
         page={page}
         perPage={perPage}
         total={total}

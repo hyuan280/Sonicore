@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useParams, useNavigate } from "react-router-dom";
 import { ROUTES } from "../lib/constants";
@@ -10,11 +10,16 @@ import { Trash2, ListMusic, X } from "lucide-react";
 import TrackTable, { type TrackRow, type ReportActionError } from "../components/TrackTable";
 import { useTrackSort } from "../hooks/useTrackSort";
 import { usePerPage } from "../hooks/usePerPage";
+import { useTrackSelection } from "../hooks/useTrackSelection";
 import type { PlaylistDetailResponse } from "../types";
 
 export default function PlaylistDetailPage() {
-  const { t } = useTranslation();
   const { id } = useParams();
+  return id ? <PlaylistDetail key={id} id={id} /> : null;
+}
+
+function PlaylistDetail({ id }: { id: string }) {
+  const { t } = useTranslation();
   const navigate = useNavigate();
   const setQueue = usePlayer((state) => state.setQueue);
   const currentPlaylistId = usePlayer((state) => state.currentPlaylistId);
@@ -22,16 +27,18 @@ export default function PlaylistDetailPage() {
   const { remove: removePlaylist } = usePlaylists();
   const [playlist, setPlaylist] = useState<PlaylistDetailResponse | null>(null);
   const [perPage, setPerPage] = usePerPage("tracks", 20);
-  const [multi, setMulti] = useState(false);
-  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const { multi, selected, onMultiToggle, onSelectRows, clearSelection, removeSelection } =
+    useTrackSelection();
   const [delConfirm, setDelConfirm] = useState(false);
   const [searchQ, setSearchQ] = useState("");
   const [sort, setSort] = useTrackSort();
+  const loadVersion = useRef(0);
 
   const load = () => {
-    if (!id) return;
+    const version = ++loadVersion.current;
     api.user.getPlaylist(id, true).then((p) => {
-      setPlaylist(p);
+      // An older refresh may still contain tracks removed by a newer action.
+      if (version === loadVersion.current) setPlaylist(p);
     });
   };
 
@@ -40,14 +47,22 @@ export default function PlaylistDetailPage() {
   }, [id]);
 
   const handleDelete = async () => {
-    if (!id) return;
     const ok = await removePlaylist(id);
     if (!ok) return;
     navigate(ROUTES.playlists);
   };
 
+  const applyRemoval = (ids: string[]) => {
+    const removed = new Set(ids);
+    setPlaylist((current) => {
+      if (!current?.tracks) return current;
+      return { ...current, tracks: current.tracks.filter((track) => !removed.has(track.id)) };
+    });
+    removeSelection(ids);
+    load();
+  };
+
   const removeTrack = async (trackId: string, report: ReportActionError) => {
-    if (!id) return;
     report(null);
     try {
       await api.user.removeTracksFromPlaylist(id, [trackId]);
@@ -56,30 +71,26 @@ export default function PlaylistDetailPage() {
       report(t("trackTable.removeFailed"));
       return;
     }
-    load();
+    applyRemoval([trackId]);
   };
 
-  const toggleSelect = (tid: string) => {
-    setSelected((prev) => {
-      const n = new Set(prev);
-      if (n.has(tid)) n.delete(tid);
-      else n.add(tid);
-      return n;
-    });
-  };
   const batchRemove = async (report: ReportActionError) => {
-    if (!id) return;
-    if (!confirm(t("playlist.removeTracks", { count: selected.size }))) return;
+    const ids = [...selected.keys()];
+    if (ids.length === 0 || !confirm(t("playlist.removeTracks", { count: ids.length }))) return;
     report(null);
     try {
-      await api.user.removeTracksFromPlaylist(id, [...selected]);
+      await api.user.removeTracksFromPlaylist(id, ids);
     } catch (err) {
       console.warn("[playlist] batch remove failed", err);
       report(t("trackTable.removeFailed"));
       return;
     }
-    setSelected(new Set());
-    load();
+    applyRemoval(ids);
+  };
+
+  const changeSearch = (value: string) => {
+    if (value.trim().toLowerCase() !== searchQ.trim().toLowerCase()) clearSelection();
+    setSearchQ(value);
   };
 
   const rawTracks = playlist?.tracks;
@@ -127,10 +138,7 @@ export default function PlaylistDetailPage() {
         tracks={tracks}
         perPage={perPage}
         sort={sort}
-        onSortChange={(value) => {
-          setSort(value);
-          setSelected(new Set());
-        }}
+        onSortChange={setSort}
         onPerPageChange={setPerPage}
         header={
           <div className="relative flex items-center">
@@ -150,12 +158,12 @@ export default function PlaylistDetailPage() {
                 type="text"
                 placeholder={t("search.searchPlaylist")}
                 value={searchQ}
-                onChange={(e) => setSearchQ(e.target.value)}
+                onChange={(e) => changeSearch(e.target.value)}
                 className="w-full px-3 py-1.5 pr-8 text-sm bg-zinc-800 text-zinc-300 border-none outline-none placeholder-zinc-500"
               />
               {searchQ && (
                 <button
-                  onClick={() => setSearchQ("")}
+                  onClick={() => changeSearch("")}
                   className="absolute right-5 top-1/2 -translate-y-1/2 p-1 text-zinc-500 hover:text-white cursor-pointer"
                 >
                   <X className="w-4 h-4" />
@@ -192,11 +200,8 @@ export default function PlaylistDetailPage() {
         }
         multi={multi}
         selected={selected}
-        onMultiToggle={() => {
-          setMulti(!multi);
-          if (multi) setSelected(new Set());
-        }}
-        onToggleSelect={toggleSelect}
+        onMultiToggle={onMultiToggle}
+        onSelectRows={onSelectRows}
         playlistFilter={(pl) => pl.id !== id}
         extraBulkActions={(reportError) => (
           <button
@@ -223,6 +228,7 @@ export default function PlaylistDetailPage() {
         currentTrackId={currentTrackId}
         extraAction={(row, _i, reportError) => (
           <button
+            aria-label={t("trackTable.remove")}
             onClick={(e) => {
               e.stopPropagation();
               removeTrack(row.id, reportError);

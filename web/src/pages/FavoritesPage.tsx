@@ -7,6 +7,7 @@ import { Play, X } from "lucide-react";
 import TrackTable, { type TrackRow } from "../components/TrackTable";
 import { useTrackSort } from "../hooks/useTrackSort";
 import { usePerPage } from "../hooks/usePerPage";
+import { useTrackSelection } from "../hooks/useTrackSelection";
 
 export default function FavoritesPage() {
   const { t } = useTranslation();
@@ -20,24 +21,23 @@ export default function FavoritesPage() {
   const [query, setQuery] = useState("");
   const [loadStatus, setLoadStatus] = useState<"loading" | "ready" | "failed">("loading");
   const [retry, setRetry] = useState(0);
-  const [multi, setMulti] = useState(false);
-  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const { multi, selected, onMultiToggle, onSelectRows, clearSelection } = useTrackSelection();
   useEffect(() => {
     const nextQuery = searchQ.trim();
     if (nextQuery === query) return;
     const timer = setTimeout(() => {
+      clearSelection();
       setQuery(nextQuery);
       setPage(1);
     }, 500);
     return () => clearTimeout(timer);
-  }, [searchQ, query]);
+  }, [searchQ, query, clearSelection]);
 
   useEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;
     setLoadStatus("loading");
     setRecords([]);
-    setSelected(new Set());
     api.user
       .favorites("track", page, perPage, { q: query, sort, signal })
       .then((data) => {
@@ -99,15 +99,6 @@ export default function FavoritesPage() {
     player.playIndex(newIdx);
   };
 
-  const toggleSelect = (id: string) => {
-    setSelected((prev) => {
-      const n = new Set(prev);
-      if (n.has(id)) n.delete(id);
-      else n.add(id);
-      return n;
-    });
-  };
-
   return (
     <div>
       <TrackTable
@@ -127,11 +118,10 @@ export default function FavoritesPage() {
         }}
         multi={multi}
         selected={selected}
-        onMultiToggle={() => {
-          setMulti(!multi);
-          if (multi) setSelected(new Set());
-        }}
-        onToggleSelect={toggleSelect}
+        onMultiToggle={onMultiToggle}
+        onSelectRows={onSelectRows}
+        // Keep unfavorited rows and selections available so users can favorite them again.
+        // A favorite write refreshes the hearts, but does not reload this list.
         onPlay={(i) => {
           const h = records.find((r) => r.item_id === tracks[i]?.id);
           if (h) playTrack(h);

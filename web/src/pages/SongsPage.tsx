@@ -7,6 +7,7 @@ import { Button } from "../components/ui/button";
 import TrackTable, { type TrackRow } from "../components/TrackTable";
 import { useTrackSort } from "../hooks/useTrackSort";
 import { usePerPage } from "../hooks/usePerPage";
+import { useTrackSelection } from "../hooks/useTrackSelection";
 import { useScan } from "../stores/scan";
 
 export default function SongsPage() {
@@ -22,17 +23,23 @@ export default function SongsPage() {
   const [sort, setSort] = useTrackSort();
   const [loadStatus, setLoadStatus] = useState<"loading" | "ready" | "failed">("loading");
   const [retry, setRetry] = useState(0);
-  const [multi, setMulti] = useState(false);
-  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const { multi, selected, onMultiToggle, onSelectRows, clearSelection } = useTrackSelection();
+  const [selectionRevision, setSelectionRevision] = useState(scanRevision);
+  if (selectionRevision !== scanRevision) {
+    // A scan can delete tracks whose selected rows are cached from other pages.
+    setSelectionRevision(scanRevision);
+    clearSelection();
+  }
   useEffect(() => {
     const nextQuery = searchQ.trim();
     if (nextQuery === query) return;
     const timer = setTimeout(() => {
+      clearSelection();
       setQuery(nextQuery);
       setPage(1);
     }, 500);
     return () => clearTimeout(timer);
-  }, [searchQ, query]);
+  }, [searchQ, query, clearSelection]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -43,7 +50,6 @@ export default function SongsPage() {
 
     setLoadStatus("loading");
     setTracks([]);
-    setSelected(new Set());
     api.data
       .tracksQuery(params, signal)
       .then((data) => {
@@ -57,15 +63,6 @@ export default function SongsPage() {
       });
     return () => controller.abort();
   }, [page, perPage, query, sort, scanRevision, retry]);
-
-  const toggleSelect = (id: string) => {
-    setSelected((prev) => {
-      const n = new Set(prev);
-      if (n.has(id)) n.delete(id);
-      else n.add(id);
-      return n;
-    });
-  };
 
   return (
     <div>
@@ -141,11 +138,8 @@ export default function SongsPage() {
         currentTrackId={player.track?.id ?? null}
         multi={multi}
         selected={selected}
-        onMultiToggle={() => {
-          setMulti(!multi);
-          if (multi) setSelected(new Set());
-        }}
-        onToggleSelect={toggleSelect}
+        onMultiToggle={onMultiToggle}
+        onSelectRows={onSelectRows}
         page={page}
         perPage={perPage}
         total={total}

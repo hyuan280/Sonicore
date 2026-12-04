@@ -82,6 +82,7 @@
   "trackTable": {
     "sort": "曲目排序",
     "select": "选择",
+    "selectCurrentPage": "选择本页歌曲",
     "selected": "已选 {{count}} 项",
     "number": "#",
     "title": "标题",

@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect } from "react";
+import { useState, useCallback, useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import {
   Play,
@@ -26,6 +26,7 @@ import { InlineError } from "./ui/inline-error";
 import { DropdownMenu, MenuRadio } from "./ui/menu";
 import { useInlineError } from "../hooks/useInlineError";
 import { useTrackFavorites } from "../hooks/useTrackFavorites";
+import type { SelectedTrack } from "../hooks/useTrackSelection";
 import { usePerPageDropdown } from "../hooks/usePerPageDropdown";
 import { trackSortOptions, type TrackSort } from "../hooks/useTrackSort";
 import { formatDuration, coverImageUrl } from "../lib/utils";
@@ -66,9 +67,9 @@ interface TrackTableProps {
   onPlay: (pageIndex: number, listIndex: number) => void;
   currentTrackId?: string | null;
   multi: boolean;
-  selected: Set<string>;
+  selected: ReadonlyMap<string, SelectedTrack>;
   onMultiToggle: () => void;
-  onToggleSelect: (id: string) => void;
+  onSelectRows: (rows: SelectedTrack[], checked: boolean) => void;
   bulkQueue?: boolean;
   bulkPlaylist?: boolean;
   bulkFavorite?: boolean;
@@ -100,7 +101,7 @@ export default function TrackTable({
   multi,
   selected,
   onMultiToggle,
-  onToggleSelect,
+  onSelectRows,
   bulkQueue = true,
   bulkPlaylist = true,
   bulkFavorite = true,
@@ -144,16 +145,25 @@ export default function TrackTable({
     anchorRef: rowErrorRef,
   } = useInlineError<{ id: string; message: string }, HTMLSpanElement>();
 
-  // A stale error must not survive a new selection.
-  useEffect(() => {
-    if (!multi || selected.size === 0) setBulkError(null);
-  }, [multi, selected, setBulkError]);
+  // In-flight operations may finish, but their UI results belong to this selection only.
+  const selectionScope = useMemo(() => Symbol(), [multi, selected]);
+  const bulkScope = useRef<symbol | null>(null);
+  useLayoutEffect(() => {
+    bulkScope.current = selectionScope;
+    setBulkError(null);
+    setPlOpen(false);
+    return () => {
+      bulkScope.current = null;
+    };
+  }, [selectionScope, setBulkError]);
 
   const serverPaged = onPageChange != null;
-  const page = serverPaged ? (extPage ?? 1) : internalPage;
   const perPage = serverPaged ? (extPerPage ?? 30) : internalPerPage;
   const total = extTotal != null && extTotal > 0 ? extTotal : tracks.length;
   const totalPages = Math.ceil(total / perPage);
+  const lastPage = Math.max(1, totalPages);
+  if (!serverPaged && internalPage > lastPage) setInternalPage(lastPage);
+  const page = serverPaged ? (extPage ?? 1) : Math.min(internalPage, lastPage);
 
   const displayedTracks = serverPaged
     ? tracks
@@ -167,8 +177,31 @@ export default function TrackTable({
       ? (page - 1) * perPage
       : 0;
 
-  const favorites = useTrackFavorites(displayedTracks.map((track) => track.trackId || track.id));
+  // Use current table order where available. For unloaded server pages, use
+  // the absolute row position captured at selection time (ties keep selection order).
+  const orderedSelection = new Map(selected);
+  tracks.forEach((row, i) => {
+    if (selected.has(row.id)) {
+      orderedSelection.set(row.id, { row, index: serverPaged ? displayOffset + i : i });
+    }
+  });
+  const selectedByTrackId = new Map<string, TrackRow>();
+  for (const { row } of [...orderedSelection.values()].sort((a, b) => a.index - b.index)) {
+    // History can have multiple selected rows for the same song.
+    const id = row.trackId || row.id;
+    if (!selectedByTrackId.has(id)) selectedByTrackId.set(id, row);
+  }
+  const selectedTrackIds = [...selectedByTrackId.keys()];
+  const allPageSelected =
+    displayedTracks.length > 0 && displayedTracks.every((track) => selected.has(track.id));
+
+  const favorites = useTrackFavorites([
+    ...displayedTracks.map((track) => track.trackId || track.id),
+    ...(multi && bulkBar && bulkFavorite ? selectedTrackIds : []),
+  ]);
   const { favoriteIds, disabled: favoritesDisabled, write: writeFavorites } = favorites;
+  const allSelectedFavorited =
+    selectedTrackIds.length > 0 && selectedTrackIds.every((id) => favoriteIds.has(id));
   const menuTrack =
     menu &&
     displayedTracks.find(
@@ -193,96 +226,97 @@ export default function TrackTable({
     onPerPageChange?.(val);
   };
 
-  const getTrackIds = (): string[] =>
-    tracks
-      .filter((_, i) => {
-        const idx = displayOffset + i;
-        return idx >= (page - 1) * perPage && idx < page * perPage;
-      })
-      .map((t) => t.trackId || t.id);
-
-  const selIds = (): string[] =>
-    displayedTracks.filter((t) => selected.has(t.id)).map((t) => t.trackId || t.id);
-
   // A false result means the server sync failed after the local queue was
   // already updated; this is intentionally surfaced as a failure.
   const handleBulkQueue = useCallback(async () => {
+    if (selectedByTrackId.size === 0) return;
+    const scope = bulkScope.current;
     setBulkError(null);
     const ok = await player.addToQueue(
-      displayedTracks
-        .filter((t) => selected.has(t.id))
-        .map((t) => ({
-          id: t.trackId || t.id,
-          title: t.title,
-          duration: t.duration,
-          suffix: t.suffix || "mp3",
-          cover_image_id: t.cover_image_id,
-          artists: t.artists,
-          albums: t.albums,
-          versions: t.versions,
-        })),
+      Array.from(selectedByTrackId, ([id, t]) => ({
+        id,
+        title: t.title,
+        duration: t.duration,
+        suffix: t.suffix || "mp3",
+        cover_image_id: t.cover_image_id,
+        artists: t.artists,
+        albums: t.albums,
+        versions: t.versions,
+      })),
     );
-    if (!ok) setBulkError({ action: "queue", message: t("trackTable.queueFailed") });
-  }, [player, displayedTracks, selected, t]);
+    if (!ok && scope === bulkScope.current) {
+      setBulkError({ action: "queue", message: t("trackTable.queueFailed") });
+    }
+  }, [player, selectedByTrackId, setBulkError, t]);
 
   const handleBulkPlaylist = useCallback(
     async (plId: string) => {
+      if (selectedTrackIds.length === 0) return;
+      const scope = bulkScope.current;
       setBulkError(null);
       try {
-        await api.user.addTracksToPlaylist(plId, selIds());
+        await api.user.addTracksToPlaylist(plId, selectedTrackIds);
       } catch (err) {
         console.warn("[track-table] bulk add to playlist failed", err);
-        setBulkError({ action: "playlist", message: t("trackTable.addToPlaylistFailed") });
-        setPlOpen(false);
+        if (scope === bulkScope.current) {
+          setBulkError({ action: "playlist", message: t("trackTable.addToPlaylistFailed") });
+          setPlOpen(false);
+        }
         return;
       }
-      setPlOpen(false);
+      if (scope === bulkScope.current) setPlOpen(false);
       onBulkChange?.();
     },
-    [selIds, onBulkChange, t],
+    [selectedTrackIds, onBulkChange, setBulkError, t],
   );
 
   const handleBulkFavorite = useCallback(async () => {
+    if (selectedTrackIds.length === 0 || favoritesDisabled) return;
+    const scope = bulkScope.current;
     setBulkError(null);
-    const ids = selIds();
-    const allFav = ids.every((id) => favoriteIds.has(id));
     try {
-      if (!(await writeFavorites(ids, !allFav))) return;
+      if (!(await writeFavorites(selectedTrackIds, !allSelectedFavorited))) return;
     } catch (err) {
       console.warn("[track-table] bulk favorite failed", err);
-      setBulkError({ action: "favorite", message: t("trackTable.favoriteFailed") });
+      if (scope === bulkScope.current) {
+        setBulkError({ action: "favorite", message: t("trackTable.favoriteFailed") });
+      }
       return;
     }
     onBulkChange?.();
-  }, [selIds, favoriteIds, writeFavorites, onBulkChange, t]);
+  }, [
+    selectedTrackIds,
+    allSelectedFavorited,
+    favoritesDisabled,
+    writeFavorites,
+    onBulkChange,
+    setBulkError,
+    t,
+  ]);
 
   const openPlaylistDropdown = useCallback(async () => {
+    const scope = bulkScope.current;
     setBulkError(null);
+    if (plOpen) {
+      setPlOpen(false);
+      return;
+    }
     let d;
     try {
       d = await api.user.playlists();
     } catch (err) {
       console.warn("[track-table] load playlists failed", err);
-      setBulkError({ action: "playlist", message: t("trackTable.loadPlaylistsFailed") });
+      if (scope === bulkScope.current) {
+        setBulkError({ action: "playlist", message: t("trackTable.loadPlaylistsFailed") });
+      }
       return;
     }
+    if (scope !== bulkScope.current) return;
     let items = d.items || [];
     if (playlistFilter) items = items.filter(playlistFilter);
     setPlaylists(items);
-    setPlOpen(!plOpen);
-  }, [plOpen, playlistFilter, t]);
-
-  const selectAll = useCallback(() => {
-    if (selected.size === displayedTracks.length && displayedTracks.length > 0) {
-      displayedTracks.forEach((t) => {
-        if (selected.has(t.id)) onToggleSelect(t.id);
-      });
-    } else {
-      displayedTracks.forEach((t) => {
-        if (!selected.has(t.id)) onToggleSelect(t.id);
-      });
-    }
-  }, [selected, displayedTracks, onToggleSelect]);
+    setPlOpen(true);
+  }, [plOpen, playlistFilter, setBulkError, t]);
 
   const commitPage = useCallback(
     (val: string) => {
@@ -392,10 +426,9 @@ export default function TrackTable({
                             {t("trackTable.addToPlaylist")}
                           </p>
                           {playlists.map((p: any) => {
-                            const sids = selIds();
                             const allIn =
-                              sids.length > 0 &&
-                              sids.every(
+                              selectedTrackIds.length > 0 &&
+                              selectedTrackIds.every(
                                 (id: string) =>
                                   Array.isArray(p.track_ids) && p.track_ids.includes(id),
                               );
@@ -435,13 +468,13 @@ export default function TrackTable({
                     <div className="relative">
                       <button
                         onClick={handleBulkFavorite}
-                        disabled={favoritesDisabled}
+                        disabled={favoritesDisabled || selectedTrackIds.length === 0}
                         className="flex items-center gap-1 px-3 py-1.5 rounded-lg text-sm bg-zinc-800 text-zinc-300 enabled:hover:bg-zinc-700 cursor-pointer disabled:cursor-not-allowed"
                       >
                         <Heart
-                          className={`w-4 h-4 ${selIds().every((id) => favoriteIds.has(id)) ? "fill-current" : ""}`}
+                          className={`w-4 h-4 ${allSelectedFavorited ? "fill-current" : ""}`}
                         />
-                        {selIds().every((id) => favoriteIds.has(id))
+                        {allSelectedFavorited
                           ? t("trackTable.unfavorite")
                           : t("trackTable.favorite")}
                       </button>
@@ -452,9 +485,11 @@ export default function TrackTable({
                   )}
                   {typeof extraBulkActions === "function" ? (
                     <div className="relative">
-                      {extraBulkActions((message) =>
-                        setBulkError(message ? { action: "extra", message } : null),
-                      )}
+                      {extraBulkActions((message) => {
+                        if (selectionScope === bulkScope.current) {
+                          setBulkError(message ? { action: "extra", message } : null);
+                        }
+                      })}
                       {bulkError?.action === "extra" && <InlineError message={bulkError.message} />}
                     </div>
                   ) : (
@@ -659,14 +694,18 @@ export default function TrackTable({
         <div className="flex items-center gap-1 text-xs text-zinc-500 px-4 py-2 border-b border-zinc-800">
           <div className="flex items-center gap-1 w-1/2 shrink-0">
             {multi ? (
-              <label
-                className="flex items-center justify-center cursor-pointer shrink-0 w-10"
-                onClick={selectAll}
-              >
+              <label className="flex items-center justify-center cursor-pointer shrink-0 w-10">
                 <input
                   type="checkbox"
-                  checked={selected.size === displayedTracks.length && displayedTracks.length > 0}
-                  onChange={() => {}}
+                  aria-label={t("trackTable.selectCurrentPage")}
+                  checked={allPageSelected}
+                  disabled={displayedTracks.length === 0}
+                  onChange={(e) =>
+                    onSelectRows(
+                      displayedTracks.map((row, i) => ({ row, index: displayOffset + i })),
+                      e.target.checked,
+                    )
+                  }
                   className="accent-green-500 cursor-pointer"
                 />
               </label>
@@ -724,7 +763,7 @@ export default function TrackTable({
                   className="w-10 h-10 rounded shrink-0 bg-zinc-800 flex items-center justify-center overflow-hidden relative group cursor-pointer"
                   onClick={(e) => {
                     e.stopPropagation();
-                    if (multi) onToggleSelect(t.id);
+                    if (multi) onSelectRows([{ row: t, index: displayIdx }], !selected.has(t.id));
                     else onPlay(i, displayIdx);
                   }}
                 >

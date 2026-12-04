@@ -507,8 +507,7 @@ func (h *UserDataHandler) AddHistory(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Resolve and authorize the track before touching play_history, so a
-	// rejected request has no side effect (the DELETE below otherwise erased
-	// the user's existing history entry).
+	// rejected request has no side effect.
 	var libID string
 	var serverDuration float64
 	err := h.db.QueryRowContext(r.Context(),
@@ -522,14 +521,7 @@ func (h *UserDataHandler) AddHistory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	now := time.Now()
-	h.db.ExecContext(r.Context(),
-		`DELETE FROM play_history WHERE user_id=$1 AND track_id=$2`, userID, req.TrackID)
-
-	if _, err := h.db.ExecContext(r.Context(),
-		`INSERT INTO play_history (id, user_id, track_id, library_id, played_at)
-		 VALUES ($1, $2, $3, $4, $5)`,
-		domain.NewID(), userID, req.TrackID, libID, now); err != nil {
+	if err := repository.RecordPlayHistory(r.Context(), h.db, userID, req.TrackID, libID); err != nil {
 		writeCodedError(w, http.StatusInternalServerError, domain.ErrUserQueryFailed)
 		return
 	}

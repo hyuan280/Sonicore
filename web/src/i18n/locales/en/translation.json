@@ -82,6 +82,7 @@
   "trackTable": {
     "sort": "Sort tracks",
     "select": "Select",
+    "selectCurrentPage": "Select tracks on this page",
     "selected": "{{count}} selected",
     "number": "#",
     "title": "Title",

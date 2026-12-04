@@ -8,6 +8,7 @@ import { coverImageUrl } from "../lib/utils";
 import TrackTable, { type TrackRow } from "../components/TrackTable";
 import { useTrackSort } from "../hooks/useTrackSort";
 import { usePerPage } from "../hooks/usePerPage";
+import { useTrackSelection } from "../hooks/useTrackSelection";
 import { ERROR_CODES, translateApiError, type ApiError } from "../i18n/errorCodes";
 import type { ArtistDetails, ArtistDetailTrack } from "../types";
 
@@ -36,8 +37,7 @@ function ArtistDetail({ artistId }: { artistId: string }) {
   const player = usePlayer();
   const [artist, setArtist] = useState<ArtistDetails | null>(null);
   const [rawTracks, setRawTracks] = useState<ArtistDetailTrack[]>([]);
-  const [multi, setMulti] = useState(false);
-  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const { multi, selected, onMultiToggle, onSelectRows, clearSelection } = useTrackSelection();
   const [page, setPage] = useState(1);
   const [sort, setSort] = useTrackSort();
   const [perPage, setPerPage] = usePerPage("tracks", 20);
@@ -88,7 +88,7 @@ function ArtistDetail({ artistId }: { artistId: string }) {
     const handleEmptyQueue = () => {
       setTotal(0);
       setRawTracks([]);
-      setSelected(new Set());
+      clearSelection();
       setPlayError(t("errors.common.NO_PLAYABLE_TRACKS"));
       setLoading(true);
       setLoadFailed(false);
@@ -134,7 +134,6 @@ function ArtistDetail({ artistId }: { artistId: string }) {
     setLoading(true);
     setLoadFailed(false);
     setRawTracks([]);
-    setSelected(new Set());
     setPage(nextPage);
     setPerPage(nextPerPage);
   };
@@ -150,15 +149,6 @@ function ArtistDetail({ artistId }: { artistId: string }) {
     albums: t.albums,
     versions: t.versions,
   }));
-
-  const toggleSelect = (id: string) => {
-    setSelected((prev) => {
-      const n = new Set(prev);
-      if (n.has(id)) n.delete(id);
-      else n.add(id);
-      return n;
-    });
-  };
 
   if (!artist) {
     return (
@@ -225,11 +215,8 @@ function ArtistDetail({ artistId }: { artistId: string }) {
         }
         multi={multi}
         selected={selected}
-        onMultiToggle={() => {
-          setMulti(!multi);
-          if (multi) setSelected(new Set());
-        }}
-        onToggleSelect={toggleSelect}
+        onMultiToggle={onMultiToggle}
+        onSelectRows={onSelectRows}
         onPlay={playPageTrack}
         page={page}
         perPage={perPage}
@@ -243,7 +230,6 @@ function ArtistDetail({ artistId }: { artistId: string }) {
           setLoading(true);
           setLoadFailed(false);
           setRawTracks([]);
-          setSelected(new Set());
           setPage(1);
           setSort(value);
         }}
