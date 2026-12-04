@@ -1,41 +1,64 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { api } from "../api/client";
 import { usePlayer } from "../stores/player";
-import { Plus, ListMusic, Check, Heart, ListPlus, FileMusic, Loader2 } from "lucide-react";
+import { Plus, Heart, ListPlus, FileMusic, Loader2 } from "lucide-react";
+import type { Playlist } from "../stores/playlists";
+import { PlaylistPicker } from "./PlaylistPicker";
 import { InlineError } from "./ui/inline-error";
 import { useInlineError } from "../hooks/useInlineError";
+import { usePlaylistPanel } from "../hooks/usePlaylistPanel";
 
 interface Props {
   trackId: string;
   onDone?: () => void;
 }
 
-export function AddBtn({ trackId, onDone }: Props) {
+export function AddBtn(props: Props) {
+  return <TrackPlaylistButton key={props.trackId} {...props} />;
+}
+
+function TrackPlaylistButton({ trackId, onDone }: Props) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   const { error, setError, anchorRef: ref } = useInlineError();
   const [playlists, setPlaylists] = useState<{ id: string; name: string; has: boolean }[]>([]);
+  const popupVersion = useRef(0);
+  const createdDuringLoad = useRef<Map<string, Playlist> | null>(null);
+  const addedDuringLoad = useRef<Set<string> | null>(null);
+  const panel = usePlaylistPanel(ref, open, true);
+
+  const close = () => {
+    popupVersion.current++;
+    setOpen(false);
+  };
 
   // Load first, open only on success: a failure shows the error bubble without
   // ever flashing an empty "no playlists" dropdown.
   const toggle = async (e: React.MouseEvent) => {
     e.stopPropagation();
     if (open) {
-      setOpen(false);
+      close();
       return;
     }
     setError(null);
     setLoading(true);
+    const created = new Map<string, Playlist>();
+    createdDuringLoad.current = created;
+    const added = new Set<string>();
+    addedDuringLoad.current = added;
     try {
       const d = await api.user.playlists();
-      const all = d.items || [];
+      const all = new Map<string, Playlist>((d.items || []).map((p: Playlist) => [p.id, p]));
+      for (const [id, playlist] of created) {
+        if (!all.has(id)) all.set(id, playlist);
+      }
       setPlaylists(
-        all.map((p: any) => ({
+        Array.from(all.values(), (p) => ({
           id: p.id,
           name: p.name,
-          has: Array.isArray(p.track_ids) && p.track_ids.includes(trackId),
+          has: added.has(p.id) || (Array.isArray(p.track_ids) && p.track_ids.includes(trackId)),
         })),
       );
       setOpen(true);
@@ -43,6 +66,8 @@ export function AddBtn({ trackId, onDone }: Props) {
       console.warn("[add-to-playlist] load failed", err);
       setError(t("trackTable.loadPlaylistsFailed"));
     } finally {
+      createdDuringLoad.current = null;
+      addedDuringLoad.current = null;
       setLoading(false);
     }
   };
@@ -52,22 +77,26 @@ export function AddBtn({ trackId, onDone }: Props) {
   useEffect(() => {
     if (!open) return;
     const handler = (e: MouseEvent) => {
-      if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false);
+      if (ref.current && !ref.current.contains(e.target as Node)) close();
     };
     document.addEventListener("mousedown", handler);
     return () => document.removeEventListener("mousedown", handler);
   }, [open, ref]);
 
+  const version = popupVersion.current;
   const add = async (plId: string) => {
     setError(null);
     try {
       await api.user.addTracksToPlaylist(plId, [trackId]);
     } catch (err) {
       console.warn("[add-to-playlist] failed", err);
-      setError(t("trackTable.addToPlaylistFailed"));
-      setOpen(false);
+      if (popupVersion.current === version) {
+        setError(t("trackTable.addToPlaylistFailed"));
+        close();
+      }
       return;
     }
+    addedDuringLoad.current?.add(plId);
     setPlaylists((prev) => prev.map((p) => (p.id === plId ? { ...p, has: true } : p)));
     onDone?.();
   };
@@ -89,31 +118,36 @@ export function AddBtn({ trackId, onDone }: Props) {
       {error && <InlineError message={error} />}
       {open && (
         <div
-          className="absolute left-1/2 -translate-x-1/2 top-7 w-52 bg-zinc-800 border border-zinc-700 rounded-xl shadow-xl z-[60] py-1 max-h-48 overflow-y-auto"
+          className={`absolute z-[60] flex flex-col overflow-x-hidden overflow-y-auto overscroll-contain rounded-xl border border-zinc-700 bg-zinc-800 shadow-xl ${panel.positionClass}`}
+          style={panel.style}
           onClick={(e) => e.stopPropagation()}
+          onContextMenu={(e) => e.stopPropagation()}
         >
-          <p className="text-xs text-zinc-500 px-3 py-1.5">{t("trackTable.addToPlaylist")}</p>
-          {playlists.length === 0 && (
-            <p className="text-xs text-zinc-600 px-3 py-2">{t("trackTable.noPlaylistsYet")}</p>
-          )}
-          {playlists.map((p) => (
-            <button
-              key={p.id}
-              onClick={() => !p.has && add(p.id)}
-              className={`w-full text-left px-3 py-1.5 text-sm flex items-center gap-2 cursor-pointer ${p.has ? "text-zinc-600" : "hover:bg-zinc-700 text-zinc-300"}`}
-              disabled={p.has}
-            >
-              {p.has ? (
-                <Check className="w-3.5 h-3.5 text-green-500 flex-shrink-0" />
-              ) : (
-                <ListMusic className="w-3.5 h-3.5 flex-shrink-0" />
-              )}
-              {p.name}
-              {p.has && (
-                <span className="text-xs text-zinc-600 ml-auto">{t("trackTable.added")}</span>
-              )}
-            </button>
-          ))}
+          <p className="shrink-0 px-3 py-1.5 text-xs text-zinc-500">
+            {t("trackTable.addToPlaylist")}
+          </p>
+          <PlaylistPicker
+            scrollPanel={panel.scrollPanel}
+            items={playlists}
+            trackIds={[trackId]}
+            onAdd={add}
+            onCreated={(playlist) => {
+              createdDuringLoad.current?.set(playlist.id, playlist);
+              const isCurrentPopup = popupVersion.current === version;
+              const item = {
+                id: playlist.id,
+                name: playlist.name,
+                has: playlist.track_ids?.includes(trackId) ?? false,
+              };
+              setPlaylists((prev) => {
+                const existing = prev.find((p) => p.id === item.id);
+                if (!existing) return [item, ...prev];
+                if (!isCurrentPopup) return prev;
+                return prev.map((p) => (p.id === item.id ? item : p));
+              });
+              onDone?.();
+            }}
+          />
         </div>
       )}
     </div>

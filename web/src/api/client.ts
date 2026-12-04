@@ -564,8 +564,16 @@ export const api = {
     playlists: () => request("/api/user/playlists"),
     getPlaylist: (id: string, all?: boolean): Promise<PlaylistDetailResponse> =>
       request(`/api/user/playlists/${id}${all ? "?all=1" : ""}`),
-    createPlaylist: (name: string) =>
-      request("/api/user/playlists", { method: "POST", body: JSON.stringify({ name }) }),
+    createPlaylist: (name: string, trackIds?: string[]) =>
+      request("/api/user/playlists", {
+        method: "POST",
+        body: JSON.stringify({ name, track_ids: trackIds }),
+      }),
+    addPlaylistCreationTracks: (playlistId: string, trackIds: string[]) =>
+      request(`/api/user/playlists/${playlistId}/creation-tracks`, {
+        method: "POST",
+        body: JSON.stringify({ track_ids: trackIds }),
+      }),
     deletePlaylist: (id: string) => request(`/api/user/playlists/${id}`, { method: "DELETE" }),
     addTracksToPlaylist: (plId: string, trackIds: string[]) =>
       request(`/api/user/playlists/${plId}/tracks/add`, {

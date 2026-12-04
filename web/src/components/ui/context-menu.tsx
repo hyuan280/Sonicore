@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { ChevronRight } from "lucide-react";
 import { cn } from "../../lib/utils";
@@ -12,10 +12,8 @@ import { MenuContext, MenuItem } from "./menu";
 // that flips to the left/up when there is no room on the right/below.
 
 const VIEWPORT_MARGIN = 8;
-const SUBMENU_PANEL_WIDTH = 208; // matches the panel below
-const SUBMENU_GAP = 4; // pl-1 / pr-1 of the submenu wrapper
-
-const SubmenuAlignContext = createContext<"left" | "right">("right");
+const SUBMENU_PANEL_WIDTH = 256;
+const SUBMENU_GAP = 4;
 
 export function ContextMenu({
   x,
@@ -33,7 +31,6 @@ export function ContextMenu({
   const panelRef = useRef<HTMLDivElement>(null);
   const errorRef = useRef<HTMLDivElement>(null);
   const [offset, setOffset] = useState({ dx: 0, dy: 0 });
-  const [submenuAlign, setSubmenuAlign] = useState<"left" | "right">("right");
   const [errorAbove, setErrorAbove] = useState(false);
 
   useLayoutEffect(() => {
@@ -49,10 +46,6 @@ export function ContextMenu({
       dy = Math.max(VIEWPORT_MARGIN, window.innerHeight - rect.height - VIEWPORT_MARGIN) - y;
     }
     setOffset({ dx, dy });
-    // The submenu opens to the right unless the (clamped) panel plus the
-    // submenu and its gap would overflow the viewport.
-    const needed = rect.width + SUBMENU_PANEL_WIDTH + SUBMENU_GAP;
-    setSubmenuAlign(x + dx + needed > window.innerWidth ? "left" : "right");
   }, [x, y]);
 
   // The error bubble is absolutely positioned so it never grows the panel (the
@@ -74,12 +67,12 @@ export function ContextMenu({
       onClose();
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape" && !e.isComposing) onClose();
     };
     // Ignore scrolls that happen inside the panel (e.g. the playlist submenu
     // list); only viewport/ancestor scrolls should dismiss the menu.
     const onViewport = (e: Event) => {
-      if (panelRef.current?.contains(e.target as Node)) return;
+      if (e.target instanceof Node && panelRef.current?.contains(e.target)) return;
       onClose();
     };
     document.addEventListener("mousedown", onDown, true);
@@ -99,12 +92,12 @@ export function ContextMenu({
       ref={panelRef}
       role="menu"
       style={{ top: y + offset.dy, left: x + offset.dx }}
-      onContextMenu={(e) => e.preventDefault()}
+      onContextMenu={(e) => {
+        if (!(e.target instanceof HTMLInputElement)) e.preventDefault();
+      }}
       className="fixed z-[70] min-w-44 bg-zinc-800 border border-zinc-700 rounded-lg shadow-xl py-1"
     >
-      <MenuContext.Provider value={{ close: onClose }}>
-        <SubmenuAlignContext.Provider value={submenuAlign}>{children}</SubmenuAlignContext.Provider>
-      </MenuContext.Provider>
+      <MenuContext.Provider value={{ close: onClose }}>{children}</MenuContext.Provider>
       {error && (
         <div
           ref={errorRef}
@@ -144,22 +137,74 @@ export function ContextMenuItem({
   onHover?: () => void;
   children: React.ReactNode;
 }) {
-  const submenuAlign = useContext(SubmenuAlignContext);
   const [subOpen, setSubOpen] = useState(false);
-  const [flipY, setFlipY] = useState(false);
+  const [placement, setPlacement] = useState<{
+    left: number;
+    width: number;
+    bridgeLeft: number;
+    bridgeRight: number;
+    maxHeight: number;
+    top?: number;
+    bottom?: number;
+  }>();
+  const anchorRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
 
   useLayoutEffect(() => {
     if (!submenu || !subOpen) return;
     const el = panelRef.current;
-    // Measure against the anchor (the item), whose top is independent of
-    // whether the submenu is currently flipped; measuring the panel itself
-    // would make the result depend on the current flip and oscillate.
-    const anchor = el?.parentElement;
+    const anchor = anchorRef.current;
     if (!el || !anchor) return;
-    const a = anchor.getBoundingClientRect();
-    const h = el.getBoundingClientRect().height;
-    setFlipY(a.top + h + VIEWPORT_MARGIN > window.innerHeight);
+    const viewport = window.visualViewport;
+    const reposition = () => {
+      const a = anchor.getBoundingClientRect();
+      const leftEdge = (viewport?.offsetLeft ?? 0) + VIEWPORT_MARGIN;
+      const rightEdge = leftEdge + (viewport?.width ?? window.innerWidth) - 2 * VIEWPORT_MARGIN;
+      const topEdge = (viewport?.offsetTop ?? 0) + VIEWPORT_MARGIN;
+      const bottomEdge = topEdge + (viewport?.height ?? window.innerHeight) - 2 * VIEWPORT_MARGIN;
+      const width = Math.min(SUBMENU_PANEL_WIDTH, Math.max(0, rightEdge - leftEdge));
+      const spaceRight = rightEdge - a.right - SUBMENU_GAP;
+      const spaceLeft = a.left - leftEdge - SUBMENU_GAP;
+      const stacked = spaceRight < width && spaceLeft < width;
+      const preferredLeft = stacked
+        ? a.left
+        : spaceRight >= width
+          ? a.right + SUBMENU_GAP
+          : a.left - SUBMENU_GAP - width;
+      const panelLeft = Math.max(leftEdge, Math.min(preferredLeft, rightEdge - width));
+      const bridgeLeft = Math.max(0, panelLeft - a.right);
+      const bridgeRight = Math.max(0, a.left - panelLeft - width);
+      const downStart = Math.max(topEdge, stacked ? a.bottom : a.top);
+      const upEnd = Math.min(bottomEdge, stacked ? a.top : a.bottom);
+      const spaceDown = bottomEdge - downStart;
+      const spaceUp = upEnd - topEdge;
+      const height = el.getBoundingClientRect().height;
+      const flipY = height > spaceDown && spaceUp > spaceDown;
+      // If the keyboard covers the entire trigger, keep its open submenu reachable.
+      const beyondViewport = a.top >= bottomEdge || a.bottom <= topEdge;
+      const availableHeight = beyondViewport ? bottomEdge - topEdge : flipY ? spaceUp : spaceDown;
+      setPlacement({
+        left: panelLeft - a.left - bridgeLeft,
+        width,
+        bridgeLeft,
+        bridgeRight,
+        maxHeight: Math.max(0, availableHeight),
+        top: beyondViewport ? topEdge - a.top : flipY ? undefined : downStart - a.top,
+        bottom: !beyondViewport && flipY ? a.bottom - upEnd : undefined,
+      });
+    };
+    reposition();
+    const observer =
+      typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(reposition);
+    observer?.observe(el);
+    observer?.observe(anchor);
+    viewport?.addEventListener("resize", reposition);
+    viewport?.addEventListener("scroll", reposition);
+    return () => {
+      observer?.disconnect();
+      viewport?.removeEventListener("resize", reposition);
+      viewport?.removeEventListener("scroll", reposition);
+    };
   }, [submenu, subOpen]);
 
   if (!submenu) {
@@ -178,13 +223,21 @@ export function ContextMenuItem({
 
   return (
     <div
+      ref={anchorRef}
       className="relative"
       onMouseEnter={() => {
         if (disabled) return;
         onHover?.();
         setSubOpen(true);
       }}
-      onMouseLeave={() => setSubOpen(false)}
+      onMouseLeave={() => {
+        if (!panelRef.current?.contains(document.activeElement)) setSubOpen(false);
+      }}
+      onBlur={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget) && !e.currentTarget.matches(":hover")) {
+          setSubOpen(false);
+        }
+      }}
     >
       <button
         type="button"
@@ -213,17 +266,29 @@ export function ContextMenuItem({
       </button>
       {subOpen && (
         <div
-          className={cn(
-            "absolute",
-            submenuAlign === "left" ? "right-full pr-1" : "left-full pl-1",
-            flipY ? "bottom-0" : "top-0",
-          )}
+          className="absolute z-10 w-max"
+          style={{
+            left: placement?.left,
+            top: placement?.top,
+            bottom: placement?.bottom,
+            paddingLeft: placement?.bridgeLeft,
+            paddingRight: placement?.bridgeRight,
+          }}
         >
           <div
             ref={panelRef}
             role="menu"
-            style={{ width: SUBMENU_PANEL_WIDTH }}
-            className="max-h-64 overflow-y-auto bg-zinc-800 border border-zinc-700 rounded-lg shadow-xl py-1"
+            style={{
+              width: placement?.width ?? SUBMENU_PANEL_WIDTH,
+              maxHeight: placement && `min(13rem, ${placement.maxHeight}px)`,
+            }}
+            className={cn(
+              "flex max-h-52 flex-col overflow-y-auto rounded-lg border border-zinc-700 bg-zinc-800 shadow-xl",
+              placement &&
+                (placement.maxHeight < 150 || placement.width < 200) &&
+                "[&>*]:shrink-0 [&>*]:overflow-visible",
+            )}
+            onClick={(e) => e.stopPropagation()}
           >
             {submenu}
           </div>

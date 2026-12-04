@@ -844,20 +844,19 @@ func (h *Handler) reversePlaylistTracks(ctx context.Context, playlistID string, 
 
 func (h *Handler) deletePlaylist(ctx context.Context, w http.ResponseWriter, r *http.Request, user *domain.User, q url.Values) {
 	id := q.Get("id")
-	pl, err := h.playlistRepo.FindByID(ctx, id)
-	if err != nil || pl.OwnerID != user.ID {
+	err := h.playlistRepo.DeleteOwned(ctx, id, user.ID)
+	if errors.Is(err, sql.ErrNoRows) {
 		h.respond(w, r, "failed", map[string]interface{}{
 			"error": map[string]interface{}{"code": 70, "message": "playlist not found"},
 		})
 		return
 	}
-	if err := h.playlistRepo.Delete(ctx, id); err != nil {
+	if err != nil {
 		h.respond(w, r, "failed", map[string]interface{}{
 			"error": map[string]interface{}{"code": 0, "message": "failed to delete playlist"},
 		})
 		return
 	}
-	h.reversePlaylistTracks(ctx, id, pl.TrackIDs)
 	h.respond(w, r, "ok", nil)
 }
 
@@ -911,8 +910,15 @@ func (h *Handler) updatePlaylist(ctx context.Context, w http.ResponseWriter, r *
 		pl.TrackIDs = filtered
 	}
 
-	pl.UpdatedAt = time.Now()
-	if err := h.playlistRepo.Update(ctx, pl); err != nil {
+	_, addsTracks := q["songIdToAdd"]
+	_, removesTracks := q["songIndexToRemove"]
+	var updateErr error
+	if addsTracks || removesTracks {
+		updateErr = h.playlistRepo.Update(ctx, pl)
+	} else {
+		updateErr = h.playlistRepo.UpdateMetadata(ctx, pl)
+	}
+	if updateErr != nil {
 		h.respond(w, r, "failed", map[string]interface{}{
 			"error": map[string]interface{}{"code": 0, "message": "failed to update playlist"},
 		})

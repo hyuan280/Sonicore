@@ -65,6 +65,29 @@ func (r *HeatRepo) awardTx(ctx context.Context, ex execer, trackID, userID, even
 	return n > 0, err
 }
 
+// AwardPlaylistBatch records the initial tracks and their heat in the playlist's transaction.
+func (r *HeatRepo) AwardPlaylistBatch(ctx context.Context, tx *sql.Tx, playlistID, userID string, trackIDs []string) error {
+	if len(trackIDs) == 0 {
+		return nil
+	}
+	eventIDs := make([]string, len(trackIDs))
+	keys := make([]string, len(trackIDs))
+	for i, trackID := range trackIDs {
+		eventIDs[i] = domain.NewID()
+		keys[i] = domain.PlaylistDedupeKey(playlistID, trackID)
+	}
+	_, err := tx.ExecContext(ctx, `WITH ins AS (
+		INSERT INTO track_events (id, track_id, user_id, event_type, weight, dedupe_key)
+		SELECT batch.event_id, batch.track_id, $4, $5, $6, batch.dedupe_key
+		FROM unnest($1::text[], $2::text[], $3::text[]) AS batch(event_id, track_id, dedupe_key)
+		ON CONFLICT (dedupe_key) DO NOTHING
+		RETURNING track_id, weight
+	)
+	UPDATE tracks t SET heat = t.heat + ins.weight FROM ins WHERE t.id = ins.track_id`,
+		pq.Array(eventIDs), pq.Array(trackIDs), pq.Array(keys), userID, domain.HeatEventPlaylistAdd, domain.HeatWeightPlaylistAdd)
+	return err
+}
+
 // Reverse removes a heat event and subtracts its weight from the aggregate. It
 // is a no-op when the event does not exist. Returns true when a row was removed.
 func (r *HeatRepo) Reverse(ctx context.Context, dedupeKey string) (bool, error) {
@@ -83,12 +106,27 @@ func (r *HeatRepo) Reverse(ctx context.Context, dedupeKey string) (bool, error) 
 
 // ReverseMany reverses a batch of dedupe keys in one round trip.
 func (r *HeatRepo) ReverseMany(ctx context.Context, dedupeKeys []string) error {
+	return reverseMany(ctx, r.db, dedupeKeys)
+}
+
+func (r *HeatRepo) ReverseManyTx(ctx context.Context, tx *sql.Tx, dedupeKeys []string) error {
+	return reverseMany(ctx, tx, dedupeKeys)
+}
+
+func reverseMany(ctx context.Context, db execer, dedupeKeys []string) error {
 	if len(dedupeKeys) == 0 {
 		return nil
 	}
-	_, err := r.db.ExecContext(ctx,
-		`WITH del AS (
-			DELETE FROM track_events WHERE dedupe_key = ANY($1) RETURNING track_id, weight
+	// Acquire all track locks in ID order before changing events, matching the
+	// lock order used by playlist creation batches.
+	_, err := db.ExecContext(ctx,
+		`WITH locked AS MATERIALIZED (
+			SELECT id FROM tracks WHERE id IN (
+				SELECT track_id FROM track_events WHERE dedupe_key = ANY($1)
+			) ORDER BY id FOR NO KEY UPDATE
+		), del AS (
+			DELETE FROM track_events WHERE dedupe_key = ANY($1)
+			AND track_id = ANY(ARRAY(SELECT id FROM locked)) RETURNING track_id, weight
 		),
 		agg AS (
 			SELECT track_id, SUM(weight) AS total FROM del GROUP BY track_id

@@ -1,12 +1,13 @@
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Plus, ListPlus, Heart, Download, Check, ListMusic } from "lucide-react";
+import { Plus, ListPlus, Heart, Download } from "lucide-react";
 import { api } from "../api/client";
 import { usePlayer } from "../stores/player";
 import { usePlaylists, type Playlist } from "../stores/playlists";
 import { isAdmin } from "../stores/auth";
 import { cn, streamDownloadUrl } from "../lib/utils";
 import { ContextMenu, ContextMenuItem } from "./ui/context-menu";
+import { PlaylistPicker } from "./PlaylistPicker";
 import type { TrackRow } from "./TrackTable";
 
 interface Props {
@@ -168,38 +169,19 @@ export default function TrackContextMenu({
             <p className="px-3 py-2 text-xs text-red-400">{t("trackTable.loadPlaylistsFailed")}</p>
           ) : playlistsLoading ? (
             <p className="px-3 py-2 text-xs text-zinc-500">{t("common.loading")}</p>
-          ) : items.length === 0 ? (
-            <p className="px-3 py-2 text-xs text-zinc-500">{t("trackTable.noPlaylistsYet")}</p>
           ) : (
-            items.map((p) => (
-              <button
-                key={p.id}
-                type="button"
-                role="menuitem"
-                disabled={p.has}
-                onClick={async (e) => {
-                  e.stopPropagation();
-                  if (p.has) return;
-                  if (await addToPlaylist(p.id)) onClose();
-                }}
-                className={cn(
-                  "w-full text-left px-3 py-2 text-sm flex items-center gap-2",
-                  p.has
-                    ? "text-zinc-600 cursor-default"
-                    : "cursor-pointer text-zinc-300 hover:text-white hover:bg-zinc-700/60",
-                )}
-              >
-                {p.has ? (
-                  <Check className="w-3.5 h-3.5 text-green-500 shrink-0" />
-                ) : (
-                  <ListMusic className="w-3.5 h-3.5 shrink-0" />
-                )}
-                <span className="flex-1 truncate">{p.name}</span>
-                {p.has && (
-                  <span className="text-xs text-zinc-600 ml-auto">{t("trackTable.added")}</span>
-                )}
-              </button>
-            ))
+            <PlaylistPicker
+              menu
+              items={items}
+              trackIds={[id]}
+              onAdd={async (plId) => {
+                if (await addToPlaylist(plId)) onClose();
+              }}
+              onCreated={() => {
+                onPlaylistChange?.();
+                onClose();
+              }}
+            />
           )
         }
       >

@@ -7,7 +7,13 @@ import { usePlayer } from "../stores/player";
 import TrackTable, { type TrackRow } from "./TrackTable";
 
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
-vi.mock("./TrackContextMenu", () => ({ default: () => <div role="menu" /> }));
+const { captureMenuClose } = vi.hoisted(() => ({ captureMenuClose: vi.fn() }));
+vi.mock("./TrackContextMenu", () => ({
+  default: ({ track, onClose }: { track: TrackRow; onClose: () => void }) => {
+    captureMenuClose(onClose);
+    return <div role="menu">{track.title}</div>;
+  },
+}));
 
 it("offers sorting between the page indicator and previous-page button", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -138,11 +144,21 @@ it("discards an open context menu when its track leaves the displayed page", asy
       title!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true }));
     });
     expect(container.querySelector('[role="menu"]')).not.toBeNull();
+    const closeOldMenu = captureMenuClose.mock.lastCall![0];
 
     await act(async () => renderPage(2, "b"));
     expect(container.querySelector('[role="menu"]')).toBeNull();
     await act(async () => renderPage(1, "a"));
     expect(container.querySelector('[role="menu"]')).toBeNull();
+    await act(async () => renderPage(2, "b"));
+    const nextTitle = [...container.querySelectorAll("span")].find(
+      (node) => node.textContent === "Track b",
+    )!;
+    await act(async () => {
+      nextTitle.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true }));
+    });
+    await act(async () => closeOldMenu());
+    expect(container.querySelector('[role="menu"]')?.textContent).toBe("Track b");
   } finally {
     await act(async () => root.unmount());
     vi.unstubAllGlobals();
@@ -206,12 +222,15 @@ it("uses selections from all pages for batch actions while select-all only affec
   beginLoginSession();
   let finishPlaylistLoad!: (response: Response) => void;
   let delayedPlaylistLoad: Promise<Response> | undefined;
+  let finishCreate!: (response: Response) => void;
+  let delayedCreate: Promise<Response> | undefined;
   const fetchMock = vi.fn(async (url: string, options?: RequestInit) => {
     if (url === "/api/user/favorites/check") {
       const { ids } = JSON.parse(String(options?.body));
       return Response.json({ favorites: ids.includes("b") ? { b: true } : {} });
     }
     if (url === "/api/user/playlists") {
+      if (options?.method === "POST") return delayedCreate ?? Response.json({ id: "created" });
       if (delayedPlaylistLoad) return delayedPlaylistLoad;
       return Response.json({ items: [{ id: "mix", name: "Mix", track_ids: ["b"] }] });
     }
@@ -221,7 +240,10 @@ it("uses selections from all pages for batch actions while select-all only affec
   const originalAddToQueue = usePlayer.getState().addToQueue;
   const addToQueue = vi.fn().mockResolvedValue(true);
   usePlayer.setState({ addToQueue });
-  const container = document.createElement("div");
+  const container = document.createElement("main");
+  document.body.append(container);
+  Object.defineProperty(container, "clientWidth", { value: 240 });
+  vi.spyOn(container, "getBoundingClientRect").mockReturnValue(new DOMRect(220, 0, 240, 600));
   const root = createRoot(container);
   const rows: TrackRow[] = [
     { id: "history-a", trackId: "a", title: "Track A", duration: 100 },
@@ -311,11 +333,77 @@ it("uses selections from all pages for batch actions while select-all only affec
     await act(async () => button("Mix")!.click());
     expect(requestBody("/api/user/playlists/mix/tracks/add")).toEqual({ track_ids: ["a", "b"] });
 
+    const playlistTrigger = button("trackTable.playlist")!;
+    const anchorBounds = vi.spyOn(playlistTrigger.parentElement!, "getBoundingClientRect");
+    anchorBounds.mockReturnValue(new DOMRect(390, 0, 60, 28));
+    await act(async () => playlistTrigger.click());
+    const create = button("trackTable.createNewPlaylist")!;
+    const list = button("Mix")!.parentElement!;
+    expect(list.parentElement?.style.left).toBe("-162px");
+    expect(list.parentElement?.style.width).toBe("224px");
+    expect(list.classList.contains("overflow-y-auto")).toBe(true);
+    expect(list.contains(create)).toBe(false);
+    await act(async () => create.click());
+    expect(button("trackTable.add")?.disabled).toBe(true);
+    await act(async () => button("playlist.cancel")!.click());
+    await act(async () => button("trackTable.createNewPlaylist")!.click());
+    const name = container.querySelector<HTMLInputElement>(
+      'input[placeholder="trackTable.playlistNamePlaceholder"]',
+    )!;
+    await act(async () => {
+      const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+      setValue.call(name, "  Road Trip  ");
+      name.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => button("trackTable.add")!.click());
+    expect(requestBody("/api/user/playlists")).toEqual({
+      name: "Road Trip",
+      track_ids: ["a", "b"],
+    });
+    expect(button("trackTable.createNewPlaylist")).toBeUndefined();
+
+    delayedCreate = new Promise<Response>((resolve) => (finishCreate = resolve));
+    const openCreateForm = async (value: string) => {
+      await act(async () => button("trackTable.playlist")!.click());
+      await act(async () => button("trackTable.createNewPlaylist")!.click());
+      const input = container.querySelector<HTMLInputElement>(
+        'input[placeholder="trackTable.playlistNamePlaceholder"]',
+      )!;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+          input,
+          value,
+        );
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      return input;
+    };
+    await openCreateForm("First");
+    await act(async () => button("trackTable.add")!.click());
+    await act(async () => button("trackTable.playlist")!.click());
+    const draft = await openCreateForm("New draft");
+    await act(async () => finishCreate(Response.json({ id: "first" })));
+    expect(container.contains(draft)).toBe(true);
+    expect(draft.value).toBe("New draft");
+    expect(
+      [...container.querySelectorAll("button")].some((item) => item.textContent?.includes("First")),
+    ).toBe(true);
+    await act(async () => button("trackTable.playlist")!.click());
+
     let finishQueue!: (ok: boolean) => void;
     addToQueue.mockReturnValueOnce(new Promise<boolean>((resolve) => (finishQueue = resolve)));
     delayedPlaylistLoad = new Promise<Response>((resolve) => (finishPlaylistLoad = resolve));
     await act(async () => button("trackTable.queue")!.click());
     await act(async () => button("trackTable.playlist")!.click());
+    const loadsBeforeCancel = fetchMock.mock.calls.filter(
+      ([url, opts]) => url === "/api/user/playlists" && opts?.method !== "POST",
+    ).length;
+    await act(async () => button("trackTable.playlist")!.click());
+    expect(
+      fetchMock.mock.calls.filter(
+        ([url, opts]) => url === "/api/user/playlists" && opts?.method !== "POST",
+      ),
+    ).toHaveLength(loadsBeforeCancel);
     await act(async () => button("trackTable.selected")!.click());
     await act(async () => {
       finishQueue(false);
@@ -327,6 +415,7 @@ it("uses selections from all pages for batch actions while select-all only affec
     expect(container.textContent).not.toContain("trackTable.queueFailed");
   } finally {
     await act(async () => root.unmount());
+    container.remove();
     usePlayer.setState({ addToQueue: originalAddToQueue });
     clearLoginSession();
     localStorage.removeItem("token");

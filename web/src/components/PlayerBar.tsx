@@ -599,7 +599,10 @@ export default function PlayerBar() {
         </div>
       )}
       <audio ref={audioRef} preload="auto" />
-      <div className="fixed bottom-0 left-0 right-0 bg-zinc-900 border-t border-zinc-800 px-4 py-2 z-50 h-16">
+      <div
+        data-player-bar
+        className="fixed bottom-0 left-0 right-0 bg-zinc-900 border-t border-zinc-800 px-4 py-2 z-50 h-16"
+      >
         <div className="absolute top-0 left-0 right-0 h-2" />
         <div
           ref={progressRef}

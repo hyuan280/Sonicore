@@ -2,6 +2,7 @@ package rest
 
 import (
 	"database/sql"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -13,6 +14,8 @@ import (
 	"github.com/gorilla/mux"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/sonicore/server/internal/core/domain"
 )
 
 func newUserDataHandler(t *testing.T) (*UserDataHandler, sqlmock.Sqlmock) {
@@ -355,7 +358,7 @@ func TestCreatePlaylist(t *testing.T) {
 	h, mock := newUserDataHandler(t)
 
 	mock.ExpectExec(regexp.QuoteMeta(`INSERT INTO playlists`)).
-		WithArgs(sqlmock.AnyArg(), "Road Trip", "u-001", sqlmock.AnyArg()).
+		WithArgs(sqlmock.AnyArg(), "Road Trip", "u-001", `[]`, sqlmock.AnyArg()).
 		WillReturnResult(sqlmock.NewResult(1, 1))
 
 	rec := httptest.NewRecorder()
@@ -364,6 +367,102 @@ func TestCreatePlaylist(t *testing.T) {
 
 	assert.Equal(t, http.StatusOK, rec.Code)
 	assert.Contains(t, rec.Body.String(), `"status":"created"`)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestCreatePlaylistWithTracks(t *testing.T) {
+	h, mock := newUserDataHandler(t)
+
+	mock.ExpectBegin()
+	mock.ExpectQuery(`SELECT count\(\*\).*FROM tracks t JOIN libraries.*library_members.*FOR NO KEY UPDATE OF t`).
+		WithArgs(`{"t-2","t-1"}`, "u-001").
+		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(2))
+	mock.ExpectExec(regexp.QuoteMeta(`INSERT INTO playlists`)).
+		WithArgs(sqlmock.AnyArg(), "Road Trip", "u-001", `["t-2","t-1"]`, sqlmock.AnyArg()).
+		WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectExec(regexp.QuoteMeta(`INSERT INTO track_events`)).
+		WithArgs(sqlmock.AnyArg(), `{"t-2","t-1"}`, sqlmock.AnyArg(), "u-001", domain.HeatEventPlaylistAdd, domain.HeatWeightPlaylistAdd).
+		WillReturnResult(sqlmock.NewResult(0, 2))
+	mock.ExpectCommit()
+
+	rec := httptest.NewRecorder()
+	h.CreatePlaylist(rec, udRequest(http.MethodPost, "/api/user/playlists",
+		`{"name":"Road Trip","track_ids":["t-2","t-1","t-2"]}`, "u-001"))
+
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.Contains(t, rec.Body.String(), `"status":"created"`)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestCreatePlaylistRejectsInvalidInput(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+		code int
+	}{
+		{"oversized body", `{"name":"Mix"}` + strings.Repeat(" ", maxPlaylistCreationBody), http.StatusRequestEntityTooLarge},
+		{"too many entries before deduplication", `{"track_ids":[` + strings.Repeat(`"t-1",`, maxPlaylistCreationTracks) + `"t-1"]}`, http.StatusBadRequest},
+		{"empty track", `{"track_ids":[""]}`, http.StatusBadRequest},
+		{"null track", `{"track_ids":[null]}`, http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, _ := newUserDataHandler(t)
+			rec := httptest.NewRecorder()
+			h.CreatePlaylist(rec, udRequest(http.MethodPost, "/api/user/playlists", tc.body, "u-001"))
+			assert.Equal(t, tc.code, rec.Code)
+		})
+	}
+}
+
+func TestCreatePlaylistRejectsMissingOrInaccessibleTracks(t *testing.T) {
+	h, mock := newUserDataHandler(t)
+	mock.ExpectBegin()
+	mock.ExpectQuery(`SELECT count\(\*\).*l.owner_id = \$2 OR EXISTS.*lm.user_id = \$2`).
+		WithArgs(`{"t-1","t-2"}`, "u-001").
+		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
+	mock.ExpectRollback()
+
+	rec := httptest.NewRecorder()
+	h.CreatePlaylist(rec, udRequest(http.MethodPost, "/api/user/playlists",
+		`{"name":"Mix","track_ids":["t-1","t-2"]}`, "u-001"))
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestCreatePlaylistRollsBackOnHeatFailure(t *testing.T) {
+	h, mock := newUserDataHandler(t)
+	mock.ExpectBegin()
+	mock.ExpectQuery(`SELECT count\(\*\)`).WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
+	mock.ExpectExec(`INSERT INTO playlists`).WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectExec(`INSERT INTO track_events`).WillReturnError(errors.New("heat write failed"))
+	mock.ExpectRollback()
+
+	rec := httptest.NewRecorder()
+	h.CreatePlaylist(rec, udRequest(http.MethodPost, "/api/user/playlists",
+		`{"name":"Mix","track_ids":["t-1"]}`, "u-001"))
+	assert.Equal(t, http.StatusInternalServerError, rec.Code)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestPlaylistCreationBatchKeepsExistingTracksAndOnlyAwardsNewOnes(t *testing.T) {
+	h, mock := newUserDataHandler(t)
+	mock.ExpectBegin()
+	mock.ExpectQuery(`SELECT track_ids FROM playlists .* FOR UPDATE`).WithArgs("pl-1", "u-001").
+		WillReturnRows(sqlmock.NewRows([]string{"track_ids"}).AddRow(`["t-1"]`))
+	mock.ExpectQuery(`SELECT count\(\*\)`).WithArgs(`{"t-1","t-2"}`, "u-001").
+		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(2))
+	mock.ExpectExec(`UPDATE playlists SET track_ids`).WithArgs(`["t-1","t-2"]`, "pl-1").
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(`INSERT INTO track_events`).
+		WithArgs(sqlmock.AnyArg(), `{"t-2"}`, `{"pl:pl-1:t-2"}`, "u-001", domain.HeatEventPlaylistAdd, domain.HeatWeightPlaylistAdd).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+
+	req := mux.SetURLVars(udRequest(http.MethodPost, "/api/user/playlists/pl-1/creation-tracks",
+		`{"track_ids":["t-1","t-2"]}`, "u-001"), map[string]string{"id": "pl-1"})
+	rec := httptest.NewRecorder()
+	h.CreatePlaylist(rec, req)
+	assert.Equal(t, http.StatusOK, rec.Code)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
@@ -416,15 +515,14 @@ func TestGetPlaylistZeroPerPage(t *testing.T) {
 func TestDeletePlaylist(t *testing.T) {
 	h, mock := newUserDataHandler(t)
 
-	mock.ExpectQuery(regexp.QuoteMeta(`SELECT track_ids FROM playlists WHERE id = $1 AND owner_id = $2`)).
+	mock.ExpectBegin()
+	mock.ExpectQuery(regexp.QuoteMeta(`DELETE FROM playlists WHERE id = $1 AND owner_id = $2 RETURNING track_ids`)).
 		WithArgs("pl-1", "u-001").
 		WillReturnRows(sqlmock.NewRows([]string{"track_ids"}).AddRow([]byte(`["t-001"]`)))
-	mock.ExpectExec(regexp.QuoteMeta(`DELETE FROM playlists WHERE id = $1 AND owner_id = $2`)).
-		WithArgs("pl-1", "u-001").
+	mock.ExpectExec(`ORDER BY id FOR NO KEY UPDATE.*UPDATE tracks t SET heat`).
+		WithArgs(`{"pl:pl-1:t-001"}`).
 		WillReturnResult(sqlmock.NewResult(0, 1))
-	// Heat is reversed only after the delete succeeds.
-	mock.ExpectExec(regexp.QuoteMeta(`UPDATE tracks t SET heat = t.heat - agg.total`)).
-		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
 
 	req := mux.SetURLVars(httptest.NewRequest(http.MethodDelete, "/api/user/playlists/pl-1", nil),
 		map[string]string{"id": "pl-1"})
@@ -432,6 +530,22 @@ func TestDeletePlaylist(t *testing.T) {
 	h.DeletePlaylist(rec, req.WithContext(contextWithUserID(req.Context(), "u-001")))
 
 	assert.Equal(t, http.StatusOK, rec.Code)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestDeletePlaylistRollsBackWhenHeatReversalFails(t *testing.T) {
+	h, mock := newUserDataHandler(t)
+	mock.ExpectBegin()
+	mock.ExpectQuery(regexp.QuoteMeta(`DELETE FROM playlists WHERE id = $1 AND owner_id = $2 RETURNING track_ids`)).
+		WithArgs("pl-1", "u-001").
+		WillReturnRows(sqlmock.NewRows([]string{"track_ids"}).AddRow([]byte(`["t-001"]`)))
+	mock.ExpectExec(`UPDATE tracks t SET heat`).WillReturnError(errors.New("heat reversal failed"))
+	mock.ExpectRollback()
+
+	req := mux.SetURLVars(udRequest(http.MethodDelete, "/api/user/playlists/pl-1", "", "u-001"), map[string]string{"id": "pl-1"})
+	rec := httptest.NewRecorder()
+	h.DeletePlaylist(rec, req)
+	assert.Equal(t, http.StatusInternalServerError, rec.Code)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
@@ -494,12 +608,17 @@ func TestAddTracksToPlaylistDeduplicates(t *testing.T) {
 func TestRemoveTracksFromPlaylist(t *testing.T) {
 	h, mock := newUserDataHandler(t)
 
-	mock.ExpectQuery(regexp.QuoteMeta(`SELECT track_ids FROM playlists WHERE id = $1 AND owner_id = $2`)).
+	mock.ExpectBegin()
+	mock.ExpectQuery(regexp.QuoteMeta(`SELECT track_ids FROM playlists WHERE id = $1 AND owner_id = $2 FOR UPDATE`)).
 		WithArgs("pl-1", "u-001").
 		WillReturnRows(sqlmock.NewRows([]string{"track_ids"}).AddRow([]byte(`["t-001","t-002"]`)))
 	mock.ExpectExec(regexp.QuoteMeta(`UPDATE playlists SET track_ids = $1, updated_at = NOW() WHERE id = $2 AND owner_id = $3`)).
 		WithArgs([]byte(`["t-002"]`), "pl-1", "u-001").
 		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(`ORDER BY id FOR NO KEY UPDATE.*UPDATE tracks t SET heat`).
+		WithArgs(`{"pl:pl-1:t-001"}`).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
 
 	req := mux.SetURLVars(httptest.NewRequest(http.MethodPost, "/api/user/playlists/pl-1/tracks/remove",
 		strings.NewReader(`{"track_ids":["t-001"]}`)), map[string]string{"id": "pl-1"})

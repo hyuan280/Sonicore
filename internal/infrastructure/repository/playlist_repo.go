@@ -74,9 +74,43 @@ func (r *PlaylistRepo) Update(ctx context.Context, p *domain.Playlist) error {
 	return err
 }
 
+func (r *PlaylistRepo) UpdateMetadata(ctx context.Context, p *domain.Playlist) error {
+	_, err := r.db.ExecContext(ctx,
+		`UPDATE playlists SET name=$1, is_public=$2, updated_at=NOW() WHERE id=$3 AND owner_id=$4`,
+		p.Name, p.IsPublic, p.ID, p.OwnerID)
+	return err
+}
+
 func (r *PlaylistRepo) Delete(ctx context.Context, id string) error {
 	_, err := r.db.ExecContext(ctx, `DELETE FROM playlists WHERE id = $1`, id)
 	return err
+}
+
+// DeleteOwned serializes deletion with creation batches and reverses heat
+// before committing, using the track list from the row that was deleted.
+func (r *PlaylistRepo) DeleteOwned(ctx context.Context, id, ownerID string) error {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var stored []byte
+	if err := tx.QueryRowContext(ctx,
+		`DELETE FROM playlists WHERE id = $1 AND owner_id = $2 RETURNING track_ids`, id, ownerID).Scan(&stored); err != nil {
+		return err
+	}
+	var ids []string
+	if err := json.Unmarshal(stored, &ids); err != nil {
+		return err
+	}
+	keys := make([]string, len(ids))
+	for i, trackID := range ids {
+		keys[i] = domain.PlaylistDedupeKey(id, trackID)
+	}
+	if err := reverseMany(ctx, tx, keys); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func scanPlaylist(scanner interface {

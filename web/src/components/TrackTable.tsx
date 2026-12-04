@@ -4,7 +4,6 @@ import {
   Play,
   Clock,
   CheckSquare,
-  Check,
   Plus,
   ListPlus,
   Heart,
@@ -19,6 +18,8 @@ import { usePlayer } from "../stores/player";
 import type { Playlist } from "../stores/playlists";
 import { api } from "../api/client";
 import { AddBtn, FavBtn, AddQueueBtn } from "./AddToPlaylist";
+import { PlaylistPicker } from "./PlaylistPicker";
+import { usePlaylistPanel } from "../hooks/usePlaylistPanel";
 import ArtistLink from "./ArtistLink";
 import HeatBadge from "./HeatBadge";
 import TrackContextMenu from "./TrackContextMenu";
@@ -123,14 +124,24 @@ export default function TrackTable({
 }: TrackTableProps) {
   const { t } = useTranslation();
   const player = usePlayer();
-  const [plOpen, setPlOpen] = useState(false);
-  const [playlists, setPlaylists] = useState<any[]>([]);
+  const [playlistSession, setPlaylistSession] = useState<symbol | null>(null);
+  const playlistRequest = useRef<symbol | null>(null);
+  const bulkPlaylistAnchor = useRef<HTMLDivElement>(null);
+  const bulkPlaylistPanel = usePlaylistPanel(bulkPlaylistAnchor, !!playlistSession);
+  const createdDuringPlaylistLoad = useRef<Map<string, Playlist> | null>(null);
+  const [playlists, setPlaylists] = useState<Playlist[]>([]);
   const [internalPage, setInternalPage] = useState(1);
   const [internalPerPage, setInternalPerPage] = useState(extPerPage);
   const [pageEditing, setPageEditing] = useState(false);
   const { perPageOpen, setPerPageOpen, perPageRef } = usePerPageDropdown();
   const [editValue, setEditValue] = useState("");
-  const [menu, setMenu] = useState<{ track: TrackRow; x: number; y: number } | null>(null);
+  const menuSequence = useRef(0);
+  const [menu, setMenu] = useState<{
+    session: number;
+    track: TrackRow;
+    x: number;
+    y: number;
+  } | null>(null);
   // The failing action is tracked so the bubble can be anchored to the button
   // that produced it, like the per-row buttons. Anchors reuse the shared
   // outside-click dismissal from useInlineError.
@@ -151,9 +162,11 @@ export default function TrackTable({
   useLayoutEffect(() => {
     bulkScope.current = selectionScope;
     setBulkError(null);
-    setPlOpen(false);
+    setPlaylistSession(null);
     return () => {
       bulkScope.current = null;
+      playlistRequest.current = null;
+      createdDuringPlaylistLoad.current = null;
     };
   }, [selectionScope, setBulkError]);
 
@@ -258,16 +271,20 @@ export default function TrackTable({
         await api.user.addTracksToPlaylist(plId, selectedTrackIds);
       } catch (err) {
         console.warn("[track-table] bulk add to playlist failed", err);
-        if (scope === bulkScope.current) {
+        if (scope === bulkScope.current && playlistRequest.current === playlistSession) {
           setBulkError({ action: "playlist", message: t("trackTable.addToPlaylistFailed") });
-          setPlOpen(false);
+          playlistRequest.current = null;
+          setPlaylistSession(null);
         }
         return;
       }
-      if (scope === bulkScope.current) setPlOpen(false);
+      if (scope === bulkScope.current && playlistRequest.current === playlistSession) {
+        playlistRequest.current = null;
+        setPlaylistSession(null);
+      }
       onBulkChange?.();
     },
-    [selectedTrackIds, onBulkChange, setBulkError, t],
+    [selectedTrackIds, onBulkChange, playlistSession, setBulkError, t],
   );
 
   const handleBulkFavorite = useCallback(async () => {
@@ -297,26 +314,39 @@ export default function TrackTable({
   const openPlaylistDropdown = useCallback(async () => {
     const scope = bulkScope.current;
     setBulkError(null);
-    if (plOpen) {
-      setPlOpen(false);
+    if (playlistRequest.current) {
+      playlistRequest.current = null;
+      createdDuringPlaylistLoad.current = null;
+      setPlaylistSession(null);
       return;
     }
+    const session = Symbol();
+    playlistRequest.current = session;
+    const created = new Map<string, Playlist>();
+    createdDuringPlaylistLoad.current = created;
     let d;
     try {
       d = await api.user.playlists();
     } catch (err) {
       console.warn("[track-table] load playlists failed", err);
-      if (scope === bulkScope.current) {
+      if (scope === bulkScope.current && playlistRequest.current === session) {
+        playlistRequest.current = null;
+        createdDuringPlaylistLoad.current = null;
         setBulkError({ action: "playlist", message: t("trackTable.loadPlaylistsFailed") });
       }
       return;
     }
-    if (scope !== bulkScope.current) return;
-    let items = d.items || [];
+    if (scope !== bulkScope.current || playlistRequest.current !== session) return;
+    createdDuringPlaylistLoad.current = null;
+    const merged = new Map<string, Playlist>((d.items || []).map((p: Playlist) => [p.id, p]));
+    for (const [id, playlist] of created) {
+      if (!merged.has(id)) merged.set(id, playlist);
+    }
+    let items = [...merged.values()];
     if (playlistFilter) items = items.filter(playlistFilter);
     setPlaylists(items);
-    setPlOpen(true);
-  }, [plOpen, playlistFilter, setBulkError, t]);
+    setPlaylistSession(session);
+  }, [playlistFilter, setBulkError, t]);
 
   const commitPage = useCallback(
     (val: string) => {
@@ -332,7 +362,10 @@ export default function TrackTable({
     setPageEditing(true);
   };
 
-  const closeMenu = useCallback(() => setMenu(null), []);
+  const menuSession = menu?.session;
+  const closeMenu = useCallback(() => {
+    setMenu((current) => (current?.session === menuSession ? null : current));
+  }, [menuSession]);
 
   const currentSortLabel = t(
     trackSortOptions.find(({ value }) => value === sort)?.label ?? "songs.sortDefault",
@@ -410,53 +443,51 @@ export default function TrackTable({
                     </div>
                   )}
                   {bulkPlaylist && (
-                    <div className="relative">
+                    <div ref={bulkPlaylistAnchor} className="relative">
                       <button
                         onClick={openPlaylistDropdown}
                         className="flex items-center gap-1 px-3 py-1.5 rounded-lg text-sm bg-zinc-800 text-zinc-300 hover:bg-zinc-700 cursor-pointer"
                       >
                         <ListPlus className="w-4 h-4" /> {t("trackTable.playlist")}
                       </button>
-                      {plOpen && (
+                      {playlistSession && (
                         <div
-                          className="absolute left-0 top-8 w-48 bg-zinc-800 border border-zinc-700 rounded-xl shadow-xl z-50 py-1 max-h-48 overflow-y-auto"
+                          className={`absolute z-50 flex flex-col overflow-x-hidden overflow-y-auto overscroll-contain rounded-xl border border-zinc-700 bg-zinc-800 shadow-xl ${bulkPlaylistPanel.positionClass}`}
+                          style={bulkPlaylistPanel.style}
                           onClick={(e) => e.stopPropagation()}
                         >
-                          <p className="text-xs text-zinc-500 px-3 py-1.5">
+                          <p className="shrink-0 px-3 py-1.5 text-xs text-zinc-500">
                             {t("trackTable.addToPlaylist")}
                           </p>
-                          {playlists.map((p: any) => {
-                            const allIn =
-                              selectedTrackIds.length > 0 &&
-                              selectedTrackIds.every(
-                                (id: string) =>
-                                  Array.isArray(p.track_ids) && p.track_ids.includes(id),
-                              );
-                            return (
-                              <button
-                                key={p.id}
-                                onClick={() => handleBulkPlaylist(p.id)}
-                                className="w-full text-left px-3 py-1.5 text-sm text-zinc-300 hover:bg-zinc-700 cursor-pointer flex items-center gap-2"
-                              >
-                                {allIn ? (
-                                  <Check className="w-3.5 h-3.5 text-green-500 flex-shrink-0" />
-                                ) : (
-                                  <span className="w-3.5 flex-shrink-0" />
-                                )}
-                                <span className="flex-1 truncate">{p.name}</span>
-                                {allIn && (
-                                  <span className="text-xs text-zinc-600 ml-auto">
-                                    {t("trackTable.added")}
-                                  </span>
-                                )}
-                              </button>
-                            );
-                          })}
-                          {playlists.length === 0 && (
-                            <p className="text-xs text-zinc-600 px-3 py-2">
-                              {t("trackTable.noPlaylists")}
-                            </p>
-                          )}
+                          <PlaylistPicker
+                            scrollPanel={bulkPlaylistPanel.scrollPanel}
+                            allowAlreadyAdded
+                            items={playlists.map((p) => ({
+                              id: p.id,
+                              name: p.name,
+                              has: selectedTrackIds.every((id) => p.track_ids?.includes(id)),
+                            }))}
+                            trackIds={selectedTrackIds}
+                            onAdd={handleBulkPlaylist}
+                            onCreated={(playlist) => {
+                              createdDuringPlaylistLoad.current?.set(playlist.id, playlist);
+                              if (!playlistFilter || playlistFilter(playlist)) {
+                                setPlaylists((items) =>
+                                  items.some((p) => p.id === playlist.id)
+                                    ? items
+                                    : [...items, playlist],
+                                );
+                              }
+                              if (
+                                bulkScope.current === selectionScope &&
+                                playlistRequest.current === playlistSession
+                              ) {
+                                playlistRequest.current = null;
+                                setPlaylistSession(null);
+                              }
+                              onBulkChange?.();
+                            }}
+                          />
                         </div>
                       )}
                       {bulkError?.action === "playlist" && (
@@ -754,7 +785,7 @@ export default function TrackTable({
               key={t.id}
               onContextMenu={(e) => {
                 e.preventDefault();
-                setMenu({ track: t, x: e.clientX, y: e.clientY });
+                setMenu({ session: ++menuSequence.current, track: t, x: e.clientX, y: e.clientY });
               }}
               className={`flex items-center gap-1 px-4 py-0 rounded-lg group transition-colors ${isCurrent ? "bg-green-600/10" : "hover:bg-zinc-800/50"}`}
             >
@@ -899,6 +930,7 @@ export default function TrackTable({
 
       {menu && menuTrack && (
         <TrackContextMenu
+          key={menu.session}
           track={menuTrack}
           x={menu.x}
           y={menu.y}

@@ -670,6 +670,7 @@ func registerRoutes(r *mux.Router, db *sql.DB, jwtService *auth.JWTService, toke
 	protected.HandleFunc("/user/history/remove", userData.RemoveHistoryItems).Methods("POST")
 	protected.HandleFunc("/user/playlists", userData.ListPlaylists).Methods("GET")
 	protected.HandleFunc("/user/playlists", userData.CreatePlaylist).Methods("POST")
+	protected.HandleFunc("/user/playlists/{id}/creation-tracks", userData.CreatePlaylist).Methods("POST")
 	protected.HandleFunc("/user/playlists/{id}", userData.GetPlaylist).Methods("GET")
 	protected.HandleFunc("/user/playlists/{id}", userData.DeletePlaylist).Methods("DELETE")
 	protected.HandleFunc("/user/playlists/{id}/tracks/add", userData.AddTracksToPlaylist).Methods("POST")
