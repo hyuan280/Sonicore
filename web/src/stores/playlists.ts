@@ -9,6 +9,7 @@ export interface Playlist {
   id: string;
   name: string;
   track_ids?: string[];
+  track_count?: number;
   is_public?: boolean;
   created_at?: string;
 }
@@ -23,7 +24,7 @@ interface PlaylistsState {
   loaded: boolean;
   // These never reject; they report failure via their return value so callers
   // can react without try/catch and without unhandled rejections.
-  load: (force?: boolean) => Promise<boolean>;
+  load: (force?: boolean, reusePending?: boolean) => Promise<boolean>;
   create: (name: string, trackIds?: string[]) => Promise<PlaylistCreationResult>;
   remove: (id: string) => Promise<boolean>;
 }
@@ -33,9 +34,9 @@ export const usePlaylists = create<PlaylistsState>((set, get) => ({
   loading: false,
   loaded: false,
 
-  load: (force = false) => {
+  load: (force = false, reusePending = false) => {
     if (pendingLoad) {
-      return force ? pendingLoad.then(() => get().load(true)) : pendingLoad;
+      return force && !reusePending ? pendingLoad.then(() => get().load(true)) : pendingLoad;
     }
     if (get().loaded && !force) return Promise.resolve(true);
     pendingLoad = Promise.resolve().then(async () => {
@@ -79,6 +80,7 @@ export const usePlaylists = create<PlaylistsState>((set, get) => ({
         track_ids: res.track_ids,
         is_public: res.is_public,
         created_at: res.created_at,
+        track_count: res.track_count,
       };
     } catch (err) {
       const code = err instanceof Error && "code" in err ? err.code : undefined;

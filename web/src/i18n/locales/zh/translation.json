@@ -151,6 +151,7 @@
     "artist": "艺术家"
   },
   "playlist": {
+    "refreshFailed": "刷新歌单失败，当前显示的数据可能已过期。",
     "nameExists": "已有同名歌单，请更换名称。",
     "nameExistsInPicker": "已有同名歌单。请从上方列表选择它来添加歌曲，或更换名称。",
     "creationTooLarge": "一次最多可随歌单创建添加 10,000 首歌曲，请减少选曲后重试。",

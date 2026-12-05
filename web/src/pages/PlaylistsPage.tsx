@@ -24,12 +24,21 @@ export default function PlaylistsPage() {
   const [createFailed, setCreateFailed] = useState<PlaylistCreationError | null>(null);
   const [delId, setDelId] = useState<string | null>(null);
   const [searchQ, setSearchQ] = useState("");
+  const [refreshAttempt, setRefreshAttempt] = useState(0);
+  const [listStatus, setListStatus] = useState<"loading" | "ready" | "failed">("loading");
   const navigate = useNavigate();
   const currentPlaylistId = usePlayer((s) => s.currentPlaylistId);
 
   useEffect(() => {
-    load();
-  }, [load]);
+    let active = true;
+    setListStatus("loading");
+    void load(true, true).then((ok) => {
+      if (active) setListStatus(ok ? "ready" : "failed");
+    });
+    return () => {
+      active = false;
+    };
+  }, [load, refreshAttempt]);
 
   const closeCreate = () => {
     if (saving) return;
@@ -92,6 +101,26 @@ export default function PlaylistsPage() {
         </Button>
       </div>
 
+      {listStatus === "failed" && (
+        <div role="alert" className="mt-3 flex items-center gap-3 text-sm text-red-400">
+          <span>
+            {t(playlists.length ? "playlist.refreshFailed" : "trackTable.loadPlaylistsFailed")}
+          </span>
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => setRefreshAttempt((attempt) => attempt + 1)}
+          >
+            {t("common.retry")}
+          </Button>
+        </div>
+      )}
+      {listStatus === "loading" && playlists.length === 0 && (
+        <p role="status" className="py-10 text-center text-zinc-500">
+          {t("common.loading")}
+        </p>
+      )}
+
       <div className="space-y-2">
         {filtered.map((p) => (
           <div
@@ -107,7 +136,7 @@ export default function PlaylistsPage() {
             >
               <div className="font-medium truncate">{p.name}</div>
               <div className="text-xs text-zinc-500">
-                {Array.isArray(p.track_ids) ? p.track_ids.length : 0} tracks
+                {p.track_count ?? (Array.isArray(p.track_ids) ? p.track_ids.length : 0)} tracks
               </div>
             </div>
             <div className="flex items-center gap-2">
@@ -138,7 +167,7 @@ export default function PlaylistsPage() {
             </div>
           </div>
         ))}
-        {filtered.length === 0 && (
+        {listStatus === "ready" && filtered.length === 0 && (
           <div className="text-center py-16 space-y-4">
             <ListMusic className="w-12 h-12 text-zinc-600 mx-auto" />
             <p className="text-zinc-500">

@@ -116,6 +116,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	ctx := r.Context()
 	var body map[string]interface{}
+	var playlistErr error
 
 	switch action {
 	case "ping":
@@ -202,9 +203,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.serveCoverArt(w, r, q)
 		return
 	case "getPlaylists":
-		body = h.getPlaylists(ctx, user)
+		body, playlistErr = h.getPlaylists(ctx, user)
 	case "getPlaylist":
-		body = h.getPlaylist(ctx, user, q)
+		body, playlistErr = h.getPlaylist(ctx, user, q)
 	case "createPlaylist":
 		h.createPlaylist(ctx, w, r, user, q)
 		return
@@ -278,6 +279,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if playlistErr != nil {
+		code, message := 0, "failed to read playlists"
+		if errors.Is(playlistErr, sql.ErrNoRows) {
+			code, message = 70, "playlist not found"
+		}
+		h.respond(w, r, "failed", map[string]interface{}{"error": map[string]interface{}{"code": code, "message": message}})
+		return
+	}
 	h.respond(w, r, "ok", body)
 }
 
@@ -743,8 +752,11 @@ func (h *Handler) search(ctx context.Context, user *domain.User, q url.Values) m
 	}
 }
 
-func (h *Handler) getPlaylists(ctx context.Context, user *domain.User) map[string]interface{} {
-	playlists, _ := h.playlistRepo.FindByUserID(ctx, user.ID)
+func (h *Handler) getPlaylists(ctx context.Context, user *domain.User) (map[string]interface{}, error) {
+	playlists, err := h.playlistRepo.ListOwnedSummaries(ctx, user.ID)
+	if err != nil {
+		return nil, err
+	}
 	var list []map[string]interface{}
 	for _, p := range playlists {
 		list = append(list, map[string]interface{}{
@@ -752,7 +764,7 @@ func (h *Handler) getPlaylists(ctx context.Context, user *domain.User) map[strin
 			"name":      p.Name,
 			"owner":     user.Username,
 			"public":    p.IsPublic,
-			"songCount": len(p.TrackIDs),
+			"songCount": p.TrackCount,
 		})
 	}
 	if list == nil {
@@ -760,33 +772,28 @@ func (h *Handler) getPlaylists(ctx context.Context, user *domain.User) map[strin
 	}
 	return map[string]interface{}{
 		"playlists": map[string]interface{}{"playlist": list},
-	}
+	}, nil
 }
 
-func (h *Handler) getPlaylist(ctx context.Context, user *domain.User, q url.Values) map[string]interface{} {
+func (h *Handler) getPlaylist(ctx context.Context, user *domain.User, q url.Values) (map[string]interface{}, error) {
 	id := q.Get("id")
-	pl, err := h.playlistRepo.FindByID(ctx, id)
-	if err != nil || (pl.OwnerID != user.ID && !pl.IsPublic) {
-		return nil
+	detail, err := h.playlistRepo.ReadVisibleDetails(ctx, id, user.ID, true, 1, 0, true)
+	if err != nil {
+		return nil, err
 	}
-	tracks, _ := h.trackRepo.FindByIDs(ctx, pl.TrackIDs)
-	byID := make(map[string]*domain.Track, len(tracks))
-	for _, track := range tracks {
-		byID[track.ID] = track
-	}
-	entries := []map[string]interface{}{}
-	for _, id := range pl.TrackIDs {
-		if track := byID[id]; track != nil {
-			entries = append(entries, h.enrichTrack(ctx, track))
-		}
+	entries := make([]map[string]interface{}, 0, detail.Total)
+	for _, track := range detail.Tracks {
+		entries = append(entries, h.enrichTrack(ctx, track))
 	}
 	return map[string]interface{}{
 		"playlist": map[string]interface{}{
-			"id":    pl.ID,
-			"name":  pl.Name,
-			"entry": entries,
+			"id":               detail.Playlist.ID,
+			"name":             detail.Playlist.Name,
+			"songCount":        detail.Total,
+			"playlistSnapshot": detail.Snapshot,
+			"entry":            entries,
 		},
-	}
+	}, nil
 }
 
 func (h *Handler) createPlaylist(ctx context.Context, w http.ResponseWriter, r *http.Request, user *domain.User, q url.Values) {
@@ -894,17 +901,11 @@ func (h *Handler) updatePlaylist(ctx context.Context, w http.ResponseWriter, r *
 		}
 		removed[index] = true
 	}
-	if len(added) > 0 || len(removed) > 0 {
-		changes.Tracks = func(current []string) []string {
-			updated := repository.AppendPlaylistTracks(current, added)
-			filtered := updated[:0]
-			for index, id := range updated {
-				if !removed[index] {
-					filtered = append(filtered, id)
-				}
-			}
-			return filtered
-		}
+	changes.AddTrackIDs = added
+	changes.RemoveVisibleIndices = removed
+	if q.Has("playlistSnapshot") {
+		snapshot := q.Get("playlistSnapshot")
+		changes.Snapshot = &snapshot
 	}
 	_, err := h.playlistRepo.UpdateOwned(ctx, q.Get("playlistId"), user.ID, changes)
 	if err != nil {
@@ -916,6 +917,8 @@ func (h *Handler) updatePlaylist(ctx context.Context, w http.ResponseWriter, r *
 			code, message = 70, "song not found"
 		case errors.Is(err, repository.ErrPlaylistNameExists):
 			message = "a playlist with this name already exists"
+		case errors.Is(err, repository.ErrPlaylistSnapshotMismatch):
+			code, message = 10, "playlist changed; reload it before removing songs by index"
 		}
 		h.respond(w, r, "failed", map[string]interface{}{"error": map[string]interface{}{"code": code, "message": message}})
 		return

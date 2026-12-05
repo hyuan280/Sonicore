@@ -627,27 +627,10 @@ func (h *UserDataHandler) ListPlaylists(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	rows, err := h.db.QueryContext(r.Context(),
-		"SELECT id, name, track_ids, is_public, created_at FROM playlists WHERE owner_id = $1 ORDER BY name",
-		userID)
+	list, err := repository.NewPlaylistRepo(h.db).ListOwnedSummaries(r.Context(), userID)
 	if err != nil {
 		writeCodedError(w, http.StatusInternalServerError, domain.ErrUserQueryFailed)
 		return
-	}
-	defer rows.Close()
-
-	type pl struct {
-		ID        string          `json:"id"`
-		Name      string          `json:"name"`
-		TrackIDs  json.RawMessage `json:"track_ids"`
-		IsPublic  bool            `json:"is_public"`
-		CreatedAt time.Time       `json:"created_at"`
-	}
-	var list []pl
-	for rows.Next() {
-		var p pl
-		rows.Scan(&p.ID, &p.Name, &p.TrackIDs, &p.IsPublic, &p.CreatedAt)
-		list = append(list, p)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{"items": list})
@@ -710,7 +693,7 @@ func (h *UserDataHandler) CreatePlaylist(w http.ResponseWriter, r *http.Request)
 	default:
 		writeJSON(w, http.StatusOK, map[string]any{
 			"status": "created", "id": playlist.ID, "name": playlist.Name,
-			"track_ids": playlist.TrackIDs, "is_public": playlist.IsPublic, "created_at": playlist.CreatedAt,
+			"track_ids": playlist.TrackIDs, "track_count": len(playlist.TrackIDs), "is_public": playlist.IsPublic, "created_at": playlist.CreatedAt,
 		})
 	}
 }
@@ -720,51 +703,22 @@ func (h *UserDataHandler) GetPlaylist(w http.ResponseWriter, r *http.Request) {
 	plID := mux.Vars(r)["id"]
 	page, perPage := parsePagination(r)
 	all := r.URL.Query().Get("all") == "1"
-	if !all && perPage < 1 {
-		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"id": plID, "name": "", "tracks": []interface{}{},
-			"page": page, "per_page": perPage, "total": 0,
-		})
-		return
-	}
 
-	var name string
-	var trackIDsJSON []byte
-	var createdAt time.Time
-	err := h.db.QueryRowContext(r.Context(),
-		"SELECT name, track_ids, created_at FROM playlists WHERE id = $1 AND owner_id = $2",
-		plID, userID).Scan(&name, &trackIDsJSON, &createdAt)
+	detail, err := repository.NewPlaylistRepo(h.db).ReadVisibleDetails(r.Context(), plID, userID, false, page, perPage, all)
 	if err != nil {
-		writeCodedError(w, http.StatusNotFound, domain.ErrUserPlaylistNotFound)
+		if errors.Is(err, sql.ErrNoRows) {
+			writeCodedError(w, http.StatusNotFound, domain.ErrUserPlaylistNotFound)
+		} else {
+			writeCodedError(w, http.StatusInternalServerError, domain.ErrUserQueryFailed)
+		}
 		return
-	}
-
-	var trackIDs []string
-	json.Unmarshal(trackIDsJSON, &trackIDs)
-
-	total := len(trackIDs)
-	var pagedIDs []string
-	if all {
-		pagedIDs = trackIDs
-	} else {
-		start := (page - 1) * perPage
-		if start > total {
-			start = total
-		}
-		end := start + perPage
-		if end > total {
-			end = total
-		}
-		pagedIDs = trackIDs[start:end]
 	}
 
 	var tracks []map[string]interface{}
-	versionKeys := make(map[repository.VersionGroupKey]struct{})
-	for _, tid := range pagedIDs {
-		track, err := h.trackRepo.FindByID(r.Context(), tid)
-		if err != nil {
-			continue
-		}
+	if !all && perPage == 0 {
+		tracks = []map[string]interface{}{}
+	}
+	for _, track := range detail.Tracks {
 		t := map[string]interface{}{
 			"id":              track.ID,
 			"title":           track.Title,
@@ -781,8 +735,9 @@ func (h *UserDataHandler) GetPlaylist(w http.ResponseWriter, r *http.Request) {
 			"play_count":      track.PlayCount,
 			"last_played_at":  track.LastPlayedAt,
 		}
-		if track.ExternalID != "" {
-			versionKeys[repository.VersionGroupKey{MetadataSource: track.MetadataSource, ExternalID: track.ExternalID}] = struct{}{}
+		key := repository.VersionGroupKey{MetadataSource: track.MetadataSource, ExternalID: track.ExternalID}
+		if versions := buildVersionListFor(detail.Versions[key], track.MetadataSource, track.ID); len(versions) > 0 {
+			t["versions"] = versions
 		}
 		if len(track.Albums) > 0 {
 			albums := make([]map[string]interface{}, len(track.Albums))
@@ -799,7 +754,7 @@ func (h *UserDataHandler) GetPlaylist(w http.ResponseWriter, r *http.Request) {
 			}
 			t["albums"] = albums
 		}
-		if tas, err := h.trackRepo.LoadTrackArtists(r.Context(), track.ID); err == nil && len(tas) > 0 {
+		if tas := track.Artists; len(tas) > 0 {
 			artists := make([]map[string]interface{}, len(tas))
 			for i, ta := range tas {
 				artists[i] = map[string]interface{}{
@@ -813,33 +768,9 @@ func (h *UserDataHandler) GetPlaylist(w http.ResponseWriter, r *http.Request) {
 		tracks = append(tracks, t)
 	}
 
-	if len(versionKeys) > 0 {
-		accessibleLibs, _ := h.libraryRepo.FindByUserID(r.Context(), userID)
-		var libIDs []string
-		for _, l := range accessibleLibs {
-			libIDs = append(libIDs, l.ID)
-		}
-		versionsByExtID, _ := h.trackRepo.FindVersionsByExternalIDBulk(r.Context(), versionKeySlice(versionKeys), libIDs)
-		if versionsByExtID != nil {
-			for _, t := range tracks {
-				trackExtID, _ := t["external_id"].(string)
-				if trackExtID == "" {
-					continue
-				}
-				src, _ := t["metadata_source"].(string)
-				if siblings, ok := versionsByExtID[repository.VersionGroupKey{MetadataSource: src, ExternalID: trackExtID}]; ok {
-					trackID, _ := t["id"].(string)
-					if versionList := buildVersionListFor(siblings, src, trackID); len(versionList) > 0 {
-						t["versions"] = versionList
-					}
-				}
-			}
-		}
-	}
-
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"id": plID, "name": name, "tracks": tracks, "created_at": createdAt,
-		"page": page, "per_page": perPage, "total": total,
+		"id": plID, "name": detail.Playlist.Name, "tracks": tracks, "created_at": detail.Playlist.CreatedAt,
+		"page": page, "per_page": perPage, "total": detail.Total,
 	})
 }
 

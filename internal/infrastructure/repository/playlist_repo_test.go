@@ -142,3 +142,105 @@ func TestPlaylistRepoDelete(t *testing.T) {
 	require.NoError(t, repo.Delete(context.Background(), "pl-001"))
 	require.NoError(t, mock.ExpectationsWereMet())
 }
+
+func TestPlaylistDetailsPagesOnlyVisibleTracks(t *testing.T) {
+	db, mock := newMockDB(t)
+	p := testPlaylist()
+	mock.ExpectBegin()
+	mock.ExpectQuery(`FROM playlists WHERE id = .*owner_id`).WithArgs(p.ID, p.OwnerID, false).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "name", "owner_id", "is_public", "track_ids", "created_at", "updated_at"}).
+			AddRow(p.ID, p.Name, p.OwnerID, false, `["hidden","first","deleted","second"]`, p.CreatedAt, p.UpdatedAt))
+	mock.ExpectQuery(`FROM libraries l WHERE l.owner_id`).WithArgs(p.OwnerID).
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow("lib-001"))
+	mock.ExpectQuery(`WITH ORDINALITY .*JOIN tracks .*t.library_id = ANY`).
+		WithArgs(`{"hidden","first","deleted","second"}`, `{"lib-001"}`).
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow("first").AddRow("second"))
+	track := testTrack()
+	track.ID = "second"
+	mock.ExpectQuery(`FROM tracks WHERE id = ANY`).WithArgs(`{"second"}`).
+		WillReturnRows(sqlmock.NewRows(trackColumns()).AddRow(trackValues(track)...))
+	mock.ExpectQuery(`FROM track_albums ta`).WithArgs(`{"second"}`).WillReturnRows(sqlmock.NewRows([]string{"track_id"}))
+	mock.ExpectQuery(`FROM track_artists ta`).WithArgs(`{"second"}`).WillReturnRows(sqlmock.NewRows([]string{"track_id"}))
+	mock.ExpectQuery(`AND t.library_id = ANY`).WithArgs(`{"musicbrainz"}`, `{"mbid-1"}`, `{"lib-001"}`).
+		WillReturnRows(sqlmock.NewRows([]string{"external_id"}))
+	mock.ExpectCommit()
+
+	detail, err := NewPlaylistRepo(db).ReadVisibleDetails(t.Context(), p.ID, p.OwnerID, false, 2, 1, false)
+	require.NoError(t, err)
+	require.Equal(t, 2, detail.Total)
+	require.Len(t, detail.Tracks, 1)
+	require.Equal(t, "second", detail.Tracks[0].ID)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestPlaylistRemoveVisibleIndexPreservesHiddenTracks(t *testing.T) {
+	db, mock := newMockDB(t)
+	mock.ExpectBegin()
+	mock.ExpectQuery(`SELECT track_ids FROM playlists .* FOR UPDATE`).WithArgs("pl-001", "u-001").
+		WillReturnRows(sqlmock.NewRows([]string{"track_ids"}).AddRow(`["hidden","first","second"]`))
+	mock.ExpectQuery(`FROM libraries l WHERE l.owner_id`).WithArgs("u-001").
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow("lib-001"))
+	mock.ExpectQuery(`WITH ORDINALITY .*JOIN tracks .*t.library_id = ANY`).
+		WithArgs(`{"hidden","first","second"}`, `{"lib-001"}`).
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow("first").AddRow("second"))
+	mock.ExpectQuery(`SELECT count\(\*\) FILTER .*ORDER BY id FOR NO KEY UPDATE`).
+		WithArgs(`{"first"}`, `{}`, "u-001").WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
+	mock.ExpectExec(`UPDATE playlists SET track_ids`).WithArgs(`["hidden","second"]`, "pl-001").
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(`DELETE FROM track_events`).WithArgs(`{"pl:pl-001:first"}`).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+
+	changed, err := NewPlaylistRepo(db).UpdateOwned(t.Context(), "pl-001", "u-001", PlaylistChanges{
+		RemoveVisibleIndices: map[int]bool{0: true},
+		AddTrackIDs:          []string{"first"},
+	})
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestPlaylistIndexRemovalRejectsEmptyOrStaleSuppliedSnapshot(t *testing.T) {
+	for _, snapshot := range []string{"", playlistSnapshot("pl-001", "u-001", []string{"a", "b"})} {
+		db, mock := newMockDB(t)
+		mock.ExpectBegin()
+		mock.ExpectQuery(`SELECT track_ids FROM playlists .* FOR UPDATE`).
+			WithArgs("pl-001", "u-001").WillReturnRows(sqlmock.NewRows([]string{"track_ids"}).AddRow(`["a","b"]`))
+		mock.ExpectQuery(`FROM libraries l WHERE l.owner_id`).WithArgs("u-001").
+			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow("lib-b"))
+		mock.ExpectQuery(`WITH ORDINALITY`).WithArgs(`{"a","b"}`, `{"lib-b"}`).
+			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow("b"))
+		mock.ExpectRollback()
+		_, err := NewPlaylistRepo(db).UpdateOwned(t.Context(), "pl-001", "u-001", PlaylistChanges{
+			RemoveVisibleIndices: map[int]bool{0: true}, Snapshot: &snapshot,
+		})
+		require.ErrorIs(t, err, ErrPlaylistSnapshotMismatch)
+		require.NoError(t, mock.ExpectationsWereMet())
+	}
+}
+
+func TestPlaylistIndexRemovalDoesNotTargetNewlyAppendedTracks(t *testing.T) {
+	db, mock := newMockDB(t)
+	mock.ExpectBegin()
+	mock.ExpectQuery(`SELECT track_ids FROM playlists .* FOR UPDATE`).WithArgs("pl-001", "u-001").
+		WillReturnRows(sqlmock.NewRows([]string{"track_ids"}).AddRow(`["a"]`))
+	mock.ExpectQuery(`FROM libraries l WHERE l.owner_id`).WithArgs("u-001").
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow("lib"))
+	mock.ExpectQuery(`WITH ORDINALITY`).WithArgs(`{"a"}`, `{"lib"}`).
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow("a"))
+	mock.ExpectQuery(`SELECT count\(\*\) FILTER`).WithArgs(`{"b"}`, `{"b"}`, "u-001").
+		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
+	mock.ExpectExec(`UPDATE playlists SET track_ids`).WithArgs(`["a","b"]`, "pl-001").
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(`INSERT INTO track_events`).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+	snapshot := playlistSnapshot("pl-001", "u-001", []string{"a"})
+	changed, err := NewPlaylistRepo(db).UpdateOwned(t.Context(), "pl-001", "u-001", PlaylistChanges{
+		RemoveVisibleIndices: map[int]bool{1: true},
+		Snapshot:             &snapshot,
+		AddTrackIDs:          []string{"b"},
+	})
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.NoError(t, mock.ExpectationsWereMet())
+}

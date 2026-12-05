@@ -2,10 +2,13 @@ package repository
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"slices"
+	"time"
 
 	"github.com/lib/pq"
 
@@ -90,6 +93,169 @@ func (r *PlaylistRepo) FindByID(ctx context.Context, id string) (*domain.Playlis
 	return scanPlaylist(row)
 }
 
+type PlaylistDetail struct {
+	Playlist *domain.Playlist
+	Tracks   []*domain.Track
+	Total    int
+	Versions map[VersionGroupKey][]domain.Track
+	Snapshot string
+}
+
+var ErrPlaylistSnapshotMismatch = errors.New("playlist snapshot is stale")
+
+func playlistSnapshot(id, userID string, visible []string) string {
+	data, _ := json.Marshal(append([]string{id, userID}, visible...))
+	digest := sha256.Sum256(data)
+	return hex.EncodeToString(digest[:])
+}
+
+// ReadVisibleDetails computes the count and page from one snapshot, without
+// changing the stored playlist when tracks are missing or access is revoked.
+func (r *PlaylistRepo) ReadVisibleDetails(ctx context.Context, id, userID string, allowPublic bool, page, perPage int, all bool) (PlaylistDetail, error) {
+	var detail PlaylistDetail
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		return detail, err
+	}
+	defer tx.Rollback()
+	pl, err := scanPlaylist(tx.QueryRowContext(ctx, `SELECT id, name, owner_id, is_public, track_ids, created_at, updated_at
+		FROM playlists WHERE id = $1 AND (owner_id = $2 OR ($3 AND is_public))`, id, userID, allowPublic))
+	if err != nil {
+		return detail, err
+	}
+	detail.Playlist = pl
+	if len(pl.TrackIDs) == 0 {
+		detail.Snapshot = playlistSnapshot(id, userID, nil)
+		return detail, tx.Commit()
+	}
+	libraryIDs, err := playlistReadableLibraries(ctx, tx, userID)
+	if err != nil {
+		return detail, err
+	}
+	visible, err := playlistVisibleIDs(ctx, tx, pl.TrackIDs, libraryIDs)
+	if err != nil {
+		return detail, err
+	}
+	detail.Total = len(visible)
+	detail.Snapshot = playlistSnapshot(id, userID, visible)
+	if !all {
+		page = max(page, 1)
+		if perPage < 1 || page-1 > len(visible)/perPage {
+			return detail, tx.Commit()
+		}
+		start := (page - 1) * perPage
+		visible = visible[start:min(start+perPage, len(visible))]
+	}
+	tracks, err := findTracksByIDs(ctx, tx, visible)
+	if err != nil {
+		return detail, err
+	}
+	byID := make(map[string]*domain.Track, len(tracks))
+	for _, track := range tracks {
+		byID[track.ID] = track
+	}
+	for _, id := range visible {
+		track, ok := byID[id]
+		if !ok {
+			return PlaylistDetail{}, errors.New("visible playlist track missing from read snapshot")
+		}
+		detail.Tracks = append(detail.Tracks, track)
+	}
+	if !allowPublic {
+		keys := make([]VersionGroupKey, 0)
+		seen := make(map[VersionGroupKey]bool)
+		for _, track := range detail.Tracks {
+			key := VersionGroupKey{MetadataSource: track.MetadataSource, ExternalID: track.ExternalID}
+			if key.ExternalID != "" && !seen[key] {
+				seen[key] = true
+				keys = append(keys, key)
+			}
+		}
+		detail.Versions, err = findVersionsByExternalIDBulk(ctx, tx, keys, libraryIDs)
+		if err != nil {
+			return detail, err
+		}
+	}
+	return detail, tx.Commit()
+}
+
+const readablePlaylistLibrariesSQL = `SELECT l.id FROM libraries l WHERE l.owner_id = $1 OR EXISTS (
+		SELECT 1 FROM library_members lm WHERE lm.library_id = l.id AND lm.user_id = $1
+		AND lm.role IN ('owner', 'admin', 'contributor', 'viewer')
+	)`
+
+func playlistReadableLibraries(ctx context.Context, db trackQueryer, userID string) ([]string, error) {
+	rows, err := db.QueryContext(ctx, readablePlaylistLibrariesSQL, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+type PlaylistSummary struct {
+	ID         string          `json:"id"`
+	Name       string          `json:"name"`
+	TrackIDs   json.RawMessage `json:"track_ids"`
+	IsPublic   bool            `json:"is_public"`
+	CreatedAt  time.Time       `json:"created_at"`
+	TrackCount int             `json:"track_count"`
+}
+
+// ListOwnedSummaries keeps the stored IDs for membership checks, but counts
+// only tracks that exist and are visible to the current user.
+func (r *PlaylistRepo) ListOwnedSummaries(ctx context.Context, userID string) ([]PlaylistSummary, error) {
+	rows, err := r.db.QueryContext(ctx, `WITH readable_libraries AS MATERIALIZED (`+readablePlaylistLibrariesSQL+`)
+		SELECT p.id, p.name, p.track_ids, p.is_public, p.created_at, (
+			SELECT count(*) FROM jsonb_array_elements_text(NULLIF(p.track_ids, 'null'::jsonb)) AS item(id)
+			JOIN tracks t ON t.id = item.id JOIN readable_libraries l ON l.id = t.library_id
+		) FROM playlists p WHERE p.owner_id = $1 ORDER BY p.name`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var list []PlaylistSummary
+	for rows.Next() {
+		var p PlaylistSummary
+		var stored []byte
+		if err := rows.Scan(&p.ID, &p.Name, &stored, &p.IsPublic, &p.CreatedAt, &p.TrackCount); err != nil {
+			return nil, err
+		}
+		p.TrackIDs = stored
+		list = append(list, p)
+	}
+	return list, rows.Err()
+}
+
+func playlistVisibleIDs(ctx context.Context, db trackQueryer, trackIDs, libraryIDs []string) ([]string, error) {
+	if len(trackIDs) == 0 || len(libraryIDs) == 0 {
+		return nil, nil
+	}
+	rows, err := db.QueryContext(ctx, `SELECT t.id FROM unnest($1::text[]) WITH ORDINALITY AS item(id, position)
+		JOIN tracks t ON t.id = item.id WHERE t.library_id = ANY($2) ORDER BY item.position`, pq.Array(trackIDs), pq.Array(libraryIDs))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
 func (r *PlaylistRepo) FindByLibraryID(ctx context.Context, libraryID string) ([]domain.Playlist, error) {
 	rows, err := r.db.QueryContext(ctx,
 		`SELECT id, name, owner_id, is_public, track_ids, created_at, updated_at
@@ -129,6 +295,11 @@ type PlaylistChanges struct {
 	IsPublic *bool
 	// Tracks transforms the current list while the playlist row is locked.
 	Tracks func([]string) []string
+	// AddTrackIDs are deduplicated against the list before index removals.
+	AddTrackIDs []string
+	// RemoveVisibleIndices uses the same order exposed to Subsonic readers.
+	RemoveVisibleIndices map[int]bool
+	Snapshot             *string
 }
 
 // UpdateOwned serializes read-modify-write operations and reconciles heat before commit.
@@ -158,14 +329,43 @@ func (r *PlaylistRepo) UpdateOwned(ctx context.Context, id, ownerID string, chan
 			return false, err
 		}
 	}
-	if changes.Tracks == nil {
+	if changes.Tracks == nil && len(changes.RemoveVisibleIndices) == 0 && len(changes.AddTrackIDs) == 0 {
 		return false, tx.Commit()
 	}
 	var previous []string
 	if err := json.Unmarshal(stored, &previous); err != nil {
 		return false, err
 	}
-	trackIDs := changes.Tracks(slices.Clone(previous))
+	trackIDs := slices.Clone(previous)
+	if len(changes.RemoveVisibleIndices) > 0 {
+		libs, err := playlistReadableLibraries(ctx, tx, ownerID)
+		if err != nil {
+			return false, err
+		}
+		visible, err := playlistVisibleIDs(ctx, tx, previous, libs)
+		if err != nil {
+			return false, err
+		}
+		if changes.Snapshot != nil && *changes.Snapshot != playlistSnapshot(id, ownerID, visible) {
+			return false, ErrPlaylistSnapshotMismatch
+		}
+		index := 0
+		trackIDs = slices.DeleteFunc(trackIDs, func(id string) bool {
+			if index >= len(visible) || id != visible[index] {
+				return false
+			}
+			remove := changes.RemoveVisibleIndices[index]
+			index++
+			return remove
+		})
+	}
+	if changes.Tracks != nil {
+		trackIDs = changes.Tracks(trackIDs)
+	}
+	if len(changes.AddTrackIDs) > 0 {
+		withAdditions := AppendPlaylistTracks(previous, changes.AddTrackIDs)
+		trackIDs = append(trackIDs, withAdditions[len(previous):]...)
+	}
 	if slices.Equal(previous, trackIDs) {
 		return false, tx.Commit()
 	}

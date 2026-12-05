@@ -19,6 +19,10 @@ type TrackRepo struct {
 	db *sql.DB
 }
 
+type trackQueryer interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
 func NewTrackRepo(db *sql.DB) *TrackRepo {
 	return &TrackRepo{db: db}
 }
@@ -188,7 +192,11 @@ func (r *TrackRepo) LoadTrackAlbums(ctx context.Context, trackID string) ([]*dom
 }
 
 func (r *TrackRepo) LoadTrackAlbumsBulk(ctx context.Context, trackIDs []string) (map[string][]*domain.TrackAlbum, error) {
-	rows, err := r.db.QueryContext(ctx,
+	return loadTrackAlbumsBulk(ctx, r.db, trackIDs)
+}
+
+func loadTrackAlbumsBulk(ctx context.Context, db trackQueryer, trackIDs []string) (map[string][]*domain.TrackAlbum, error) {
+	rows, err := db.QueryContext(ctx,
 		`SELECT ta.track_id, ta.album_id, ta.track_number, ta.disc_number,
 		 al.title, al.cover_image_id, al.year, al.genre
 		 FROM track_albums ta
@@ -275,10 +283,14 @@ func (r *TrackRepo) trackHasBasicMeta(track *domain.Track) bool {
 }
 
 func (r *TrackRepo) FindByIDs(ctx context.Context, ids []string) ([]*domain.Track, error) {
+	return findTracksByIDs(ctx, r.db, ids)
+}
+
+func findTracksByIDs(ctx context.Context, db trackQueryer, ids []string) ([]*domain.Track, error) {
 	if len(ids) == 0 {
 		return nil, nil
 	}
-	rows, err := r.db.QueryContext(ctx,
+	rows, err := db.QueryContext(ctx,
 		`SELECT id, library_id, title,
 		 cover_image_id,
 		 duration, bit_rate, sample_rate, channels,
@@ -301,13 +313,14 @@ func (r *TrackRepo) FindByIDs(ctx context.Context, ids []string) ([]*domain.Trac
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	rows.Close()
 
 	// Bulk-load track_albums and track_artists
-	trackAlbums, err := r.LoadTrackAlbumsBulk(ctx, ids)
+	trackAlbums, err := loadTrackAlbumsBulk(ctx, db, ids)
 	if err != nil {
 		return nil, err
 	}
-	trackArtists, err := r.LoadTrackArtistsBulk(ctx, ids)
+	trackArtists, err := loadTrackArtistsBulk(ctx, db, ids)
 	if err != nil {
 		return nil, err
 	}
@@ -361,7 +374,11 @@ func (r *TrackRepo) LoadTrackArtists(ctx context.Context, trackID string) ([]*do
 }
 
 func (r *TrackRepo) LoadTrackArtistsBulk(ctx context.Context, trackIDs []string) (map[string][]*domain.TrackArtist, error) {
-	rows, err := r.db.QueryContext(ctx,
+	return loadTrackArtistsBulk(ctx, r.db, trackIDs)
+}
+
+func loadTrackArtistsBulk(ctx context.Context, db trackQueryer, trackIDs []string) (map[string][]*domain.TrackArtist, error) {
+	rows, err := db.QueryContext(ctx,
 		`SELECT ta.track_id, ta.artist_id, ta.role, ta.sort_order, a.name, a.external_id, a.metadata_source
 		 FROM track_artists ta
 		 JOIN artists a ON a.id = ta.artist_id
@@ -1233,6 +1250,10 @@ type VersionGroupKey struct {
 // tracks (version >= 1) participate; version-0 singletons are excluded so a
 // lone track sharing an id in another library never shows up as a "version".
 func (r *TrackRepo) FindVersionsByExternalIDBulk(ctx context.Context, keys []VersionGroupKey, accessibleLibIDs []string) (map[VersionGroupKey][]domain.Track, error) {
+	return findVersionsByExternalIDBulk(ctx, r.db, keys, accessibleLibIDs)
+}
+
+func findVersionsByExternalIDBulk(ctx context.Context, db trackQueryer, keys []VersionGroupKey, accessibleLibIDs []string) (map[VersionGroupKey][]domain.Track, error) {
 	if len(keys) == 0 {
 		return nil, nil
 	}
@@ -1245,7 +1266,7 @@ func (r *TrackRepo) FindVersionsByExternalIDBulk(ctx context.Context, keys []Ver
 		sources[i] = k.MetadataSource
 		extIDs[i] = k.ExternalID
 	}
-	rows, err := r.db.QueryContext(ctx,
+	rows, err := db.QueryContext(ctx,
 		`SELECT t.external_id, t.id, t.library_id, t.title,
 		 t.cover_image_id,
 		 t.duration, t.bit_rate, t.sample_rate, t.channels,

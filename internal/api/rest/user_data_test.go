@@ -341,16 +341,18 @@ func TestRemoveHistoryItemsEmpty(t *testing.T) {
 func TestListPlaylists(t *testing.T) {
 	h, mock := newUserDataHandler(t)
 
-	mock.ExpectQuery(regexp.QuoteMeta(`SELECT id, name, track_ids, is_public, created_at FROM playlists WHERE owner_id = $1 ORDER BY name`)).
+	mock.ExpectQuery(`WITH readable_libraries .*JOIN tracks .*JOIN readable_libraries .*FROM playlists p WHERE p.owner_id`).
 		WithArgs("u-001").
-		WillReturnRows(sqlmock.NewRows([]string{"id", "name", "track_ids", "is_public", "created_at"}).
-			AddRow("pl-1", "Mix", []byte(`["t-1"]`), true, time.Now()))
+		WillReturnRows(sqlmock.NewRows([]string{"id", "name", "track_ids", "is_public", "created_at", "track_count"}).
+			AddRow("pl-1", "Mix", []byte(`["t-1","hidden"]`), true, time.Now(), 1))
 
 	rec := httptest.NewRecorder()
 	h.ListPlaylists(rec, udRequest(http.MethodGet, "/api/user/playlists", "", "u-001"))
 
 	assert.Equal(t, http.StatusOK, rec.Code)
 	assert.Contains(t, rec.Body.String(), `"name":"Mix"`)
+	assert.Contains(t, rec.Body.String(), `"track_count":1`)
+	assert.Contains(t, rec.Body.String(), `"track_ids":["t-1","hidden"]`)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
@@ -483,10 +485,11 @@ func TestCreatePlaylistRollsBackOnHeatFailure(t *testing.T) {
 func TestGetPlaylistEmptyTracks(t *testing.T) {
 	h, mock := newUserDataHandler(t)
 
-	mock.ExpectQuery(regexp.QuoteMeta(`SELECT name, track_ids, created_at FROM playlists WHERE id = $1 AND owner_id = $2`)).
-		WithArgs("pl-1", "u-001").
-		WillReturnRows(sqlmock.NewRows([]string{"name", "track_ids", "created_at"}).
-			AddRow("Mix", []byte("[]"), time.Now()))
+	mock.ExpectBegin()
+	mock.ExpectQuery(`FROM playlists WHERE id = .*owner_id`).WithArgs("pl-1", "u-001", false).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "name", "owner_id", "is_public", "track_ids", "created_at", "updated_at"}).
+			AddRow("pl-1", "Mix", "u-001", false, `[]`, time.Now(), time.Now()))
+	mock.ExpectCommit()
 
 	req := mux.SetURLVars(httptest.NewRequest(http.MethodGet, "/api/user/playlists/pl-1", nil),
 		map[string]string{"id": "pl-1"})
@@ -502,9 +505,10 @@ func TestGetPlaylistEmptyTracks(t *testing.T) {
 func TestGetPlaylistNotFound(t *testing.T) {
 	h, mock := newUserDataHandler(t)
 
-	mock.ExpectQuery(regexp.QuoteMeta(`SELECT name, track_ids, created_at FROM playlists WHERE id = $1 AND owner_id = $2`)).
-		WithArgs("nope", "u-001").
+	mock.ExpectBegin()
+	mock.ExpectQuery(`FROM playlists WHERE id = .*owner_id`).WithArgs("nope", "u-001", false).
 		WillReturnError(sql.ErrNoRows)
+	mock.ExpectRollback()
 
 	req := mux.SetURLVars(httptest.NewRequest(http.MethodGet, "/api/user/playlists/nope", nil),
 		map[string]string{"id": "nope"})
@@ -512,10 +516,21 @@ func TestGetPlaylistNotFound(t *testing.T) {
 	h.GetPlaylist(rec, req.WithContext(contextWithUserID(req.Context(), "u-001")))
 
 	assert.Equal(t, http.StatusNotFound, rec.Code)
+	require.NoError(t, mock.ExpectationsWereMet())
 }
 
 func TestGetPlaylistZeroPerPage(t *testing.T) {
-	h, _ := newUserDataHandler(t)
+	h, mock := newUserDataHandler(t)
+	mock.ExpectBegin()
+	mock.ExpectQuery(`FROM playlists WHERE id = .*owner_id`).WithArgs("pl-1", "u-001", false).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "name", "owner_id", "is_public", "track_ids", "created_at", "updated_at"}).
+			AddRow("pl-1", "Mix", "u-001", false, `["deleted","t-1"]`, time.Now(), time.Now()))
+	mock.ExpectQuery(`FROM libraries l WHERE l.owner_id`).WithArgs("u-001").
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow("lib-1"))
+	mock.ExpectQuery(`WITH ORDINALITY .*JOIN tracks .*t.library_id = ANY`).
+		WithArgs(`{"deleted","t-1"}`, `{"lib-1"}`).
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow("t-1"))
+	mock.ExpectCommit()
 
 	req := mux.SetURLVars(httptest.NewRequest(http.MethodGet, "/api/user/playlists/pl-1?per_page=0", nil),
 		map[string]string{"id": "pl-1"})
@@ -524,6 +539,8 @@ func TestGetPlaylistZeroPerPage(t *testing.T) {
 
 	assert.Equal(t, http.StatusOK, rec.Code)
 	assert.Contains(t, rec.Body.String(), `"tracks":[]`)
+	assert.Contains(t, rec.Body.String(), `"total":1`)
+	require.NoError(t, mock.ExpectationsWereMet())
 }
 
 func TestDeletePlaylist(t *testing.T) {

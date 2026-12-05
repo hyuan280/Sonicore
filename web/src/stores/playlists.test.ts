@@ -48,6 +48,16 @@ describe("usePlaylists", () => {
     expect(usePlaylists.getState().loading).toBe(false);
   });
 
+  it("shares an in-flight load when the playlist page requests a refresh", async () => {
+    usePlaylists.setState({ loaded: true });
+    mocked.playlists.mockResolvedValue({ items: [{ id: "new", name: "Mix" }] });
+    const first = usePlaylists.getState().load(true, true);
+    const second = usePlaylists.getState().load(true, true);
+    expect(second).toBe(first);
+    await expect(second).resolves.toBe(true);
+    expect(mocked.playlists).toHaveBeenCalledTimes(1);
+  });
+
   it("appends created playlist to list", async () => {
     usePlaylists.setState({ list: [] });
     mocked.createPlaylist.mockResolvedValue({ id: "new1", name: "My List", track_ids: [] });

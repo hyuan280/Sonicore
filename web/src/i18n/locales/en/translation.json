@@ -151,6 +151,7 @@
     "artist": "Artist"
   },
   "playlist": {
+    "refreshFailed": "Could not refresh playlists. The displayed data may be out of date.",
     "nameExists": "You already have a playlist with this name. Choose a different name.",
     "nameExistsInPicker": "This playlist already exists. Select it above to add your tracks, or choose a different name.",
     "creationTooLarge": "You can create a playlist with up to 10,000 tracks. Select fewer tracks and try again.",
