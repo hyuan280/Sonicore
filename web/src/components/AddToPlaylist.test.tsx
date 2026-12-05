@@ -34,7 +34,7 @@ it("keeps the reopened list's membership when an earlier creation returns the sa
   vi.spyOn(api.user, "playlists")
     .mockResolvedValueOnce({ items: [] })
     .mockResolvedValueOnce({ items: [{ id: "pl-1", name: "Mix", track_ids: [] }] });
-  let finishCreate!: (result: { id: string }) => void;
+  let finishCreate!: (result: { id: string; name: string; track_ids: string[] }) => void;
   vi.spyOn(api.user, "createPlaylist").mockReturnValue(
     new Promise((resolve) => (finishCreate = resolve)),
   );
@@ -55,7 +55,7 @@ it("keeps the reopened list's membership when an earlier creation returns the sa
   await act(async () => trigger.click());
   expect(button("Mix").disabled).toBe(false);
 
-  await act(async () => finishCreate({ id: "pl-1" }));
+  await act(async () => finishCreate({ id: "pl-1", name: "Mix", track_ids: ["track-1"] }));
   expect(onDone).toHaveBeenCalledOnce();
   expect(container.textContent?.match(/Mix/g)).toHaveLength(1);
   expect(button("Mix").disabled).toBe(false);

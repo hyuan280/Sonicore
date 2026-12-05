@@ -35,6 +35,8 @@ export interface ManagedLibrary {
 
 const BASE = "";
 const FAVORITE_WRITE_TIMEOUT_MS = 15_000;
+const PLAYLIST_CREATION_TIMEOUT_MS = 15_000;
+const USER_PLAYLISTS_PATH = "/api/user/playlists";
 const AUTH_REFRESH_TIMEOUT_MS = 15_000;
 
 function waitForRequest<T>(request: Promise<T>, signal?: AbortSignal | null): Promise<T> {
@@ -63,8 +65,8 @@ async function fetchWithAuth(
   const doFetch = (token: string | null) => {
     init.signal?.throwIfAborted();
     assertLoginSession(session);
-    const headers: Record<string, string> = { ...(init.headers as Record<string, string>) };
-    if (token) headers["Authorization"] = `Bearer ${token}`;
+    const headers = new Headers(init.headers);
+    if (token) headers.set("Authorization", `Bearer ${token}`);
     return fetch(BASE + path, { ...init, headers });
   };
   const originalToken = localStorage.getItem("token");
@@ -99,9 +101,13 @@ async function request(
   opts: RequestInit = {},
   session = getLoginSession(),
 ): Promise<any> {
-  const headers: Record<string, string> = {};
-  if (!(opts.body instanceof FormData) && !(opts.body instanceof Blob)) {
-    headers["Content-Type"] = "application/json";
+  const headers = new Headers(opts.headers);
+  if (
+    !headers.has("Content-Type") &&
+    !(opts.body instanceof FormData) &&
+    !(opts.body instanceof Blob)
+  ) {
+    headers.set("Content-Type", "application/json");
   }
 
   const skipRefresh = ["/api/auth/login", "/api/auth/register", "/api/auth/logout"].includes(path);
@@ -285,6 +291,22 @@ function writeFavorites(
       signal,
     ).finally(() => clearTimeout(timeout));
   });
+}
+
+function writePlaylistCreation(name: string, trackIds?: string[]) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => {
+    controller.abort(new DOMException("Playlist creation timed out", "TimeoutError"));
+  }, PLAYLIST_CREATION_TIMEOUT_MS);
+  const { signal } = controller;
+  return waitForRequest(
+    request(USER_PLAYLISTS_PATH, {
+      method: "POST",
+      body: JSON.stringify({ name, track_ids: trackIds }),
+      signal,
+    }),
+    signal,
+  ).finally(() => clearTimeout(timeout));
 }
 
 // requestBlob fetches a protected binary resource (e.g. avatar images).
@@ -561,19 +583,10 @@ export const api = {
       }),
     deleteHistoryItems: (ids: string[]) =>
       request("/api/user/history/remove", { method: "POST", body: JSON.stringify({ ids }) }),
-    playlists: () => request("/api/user/playlists"),
+    playlists: () => request(USER_PLAYLISTS_PATH),
     getPlaylist: (id: string, all?: boolean): Promise<PlaylistDetailResponse> =>
       request(`/api/user/playlists/${id}${all ? "?all=1" : ""}`),
-    createPlaylist: (name: string, trackIds?: string[]) =>
-      request("/api/user/playlists", {
-        method: "POST",
-        body: JSON.stringify({ name, track_ids: trackIds }),
-      }),
-    addPlaylistCreationTracks: (playlistId: string, trackIds: string[]) =>
-      request(`/api/user/playlists/${playlistId}/creation-tracks`, {
-        method: "POST",
-        body: JSON.stringify({ track_ids: trackIds }),
-      }),
+    createPlaylist: writePlaylistCreation,
     deletePlaylist: (id: string) => request(`/api/user/playlists/${id}`, { method: "DELETE" }),
     addTracksToPlaylist: (plId: string, trackIds: string[]) =>
       request(`/api/user/playlists/${plId}/tracks/add`, {

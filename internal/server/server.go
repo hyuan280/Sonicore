@@ -534,7 +534,7 @@ func New(cfg *config.Config) (*Server, error) {
 	addr := fmt.Sprintf("%s:%d", cfg.Server.Host, cfg.Server.Port)
 	httpSrv := &http.Server{
 		Addr:         addr,
-		Handler:      router,
+		Handler:      corsMiddleware(router),
 		ReadTimeout:  15 * time.Second,
 		WriteTimeout: 60 * time.Second,
 		IdleTimeout:  120 * time.Second,
@@ -552,7 +552,6 @@ func New(cfg *config.Config) (*Server, error) {
 }
 
 func registerRoutes(r *mux.Router, db *sql.DB, jwtService *auth.JWTService, tokenStore *cache.TokenStore, sessionStore *cache.SessionStore, playMarkers *cache.PlayMarkerStore, scannerService *service.ScannerService, notifService *service.NotificationService, downloadManager *download.Manager, engineManager *player.EngineManager, wsHub *ws.Hub, refreshExp time.Duration, cfg *config.Config, platformProviders map[string]port.PlatformProvider, neteaseProvider *netease.Provider, covers *metadata.CoverManager, enc *secrets.Encryptor, mbClient *metadata.MBClient, taskSched *task.Scheduler, authLimiter *middleware.RateLimiter, pluginManager *pluginmgr.Manager, marketSvc *pluginmgr.Market, warningsHandler http.HandlerFunc) {
-	r.Use(corsMiddleware)
 	r.Use(loggingMiddleware)
 
 	r.HandleFunc("/ping", func(w http.ResponseWriter, r *http.Request) {
@@ -670,7 +669,6 @@ func registerRoutes(r *mux.Router, db *sql.DB, jwtService *auth.JWTService, toke
 	protected.HandleFunc("/user/history/remove", userData.RemoveHistoryItems).Methods("POST")
 	protected.HandleFunc("/user/playlists", userData.ListPlaylists).Methods("GET")
 	protected.HandleFunc("/user/playlists", userData.CreatePlaylist).Methods("POST")
-	protected.HandleFunc("/user/playlists/{id}/creation-tracks", userData.CreatePlaylist).Methods("POST")
 	protected.HandleFunc("/user/playlists/{id}", userData.GetPlaylist).Methods("GET")
 	protected.HandleFunc("/user/playlists/{id}", userData.DeletePlaylist).Methods("DELETE")
 	protected.HandleFunc("/user/playlists/{id}/tracks/add", userData.AddTracksToPlaylist).Methods("POST")

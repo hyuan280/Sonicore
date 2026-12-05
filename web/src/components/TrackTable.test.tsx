@@ -230,7 +230,11 @@ it("uses selections from all pages for batch actions while select-all only affec
       return Response.json({ favorites: ids.includes("b") ? { b: true } : {} });
     }
     if (url === "/api/user/playlists") {
-      if (options?.method === "POST") return delayedCreate ?? Response.json({ id: "created" });
+      if (options?.method === "POST") {
+        return (
+          delayedCreate ?? Response.json({ id: "created", ...JSON.parse(String(options.body)) })
+        );
+      }
       if (delayedPlaylistLoad) return delayedPlaylistLoad;
       return Response.json({ items: [{ id: "mix", name: "Mix", track_ids: ["b"] }] });
     }
@@ -382,7 +386,9 @@ it("uses selections from all pages for batch actions while select-all only affec
     await act(async () => button("trackTable.add")!.click());
     await act(async () => button("trackTable.playlist")!.click());
     const draft = await openCreateForm("New draft");
-    await act(async () => finishCreate(Response.json({ id: "first" })));
+    await act(async () =>
+      finishCreate(Response.json({ id: "first", name: "First", track_ids: ["a", "b"] })),
+    );
     expect(container.contains(draft)).toBe(true);
     expect(draft.value).toBe("New draft");
     expect(

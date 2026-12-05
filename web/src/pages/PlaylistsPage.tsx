@@ -2,17 +2,26 @@ import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useNavigate } from "react-router-dom";
 import { ROUTES } from "../lib/constants";
-import { usePlaylists } from "../stores/playlists";
+import { usePlaylists, type PlaylistCreationError } from "../stores/playlists";
 import { usePlayer } from "../stores/player";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
 import { ListMusic, Plus, ChevronRight, Trash2, X } from "lucide-react";
+
+const creationMessages: Record<PlaylistCreationError, string> = {
+  failed: "trackTable.createNewPlaylistFailed",
+  duplicate: "playlist.nameExists",
+  tooLarge: "playlist.creationNameTooLarge",
+  tracksUnavailable: "playlist.creationTracksUnavailable",
+};
 
 export default function PlaylistsPage() {
   const { t } = useTranslation();
   const { list: playlists, load, create: createPlaylist, remove: removePlaylist } = usePlaylists();
   const [showCreate, setShowCreate] = useState(false);
   const [name, setName] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [createFailed, setCreateFailed] = useState<PlaylistCreationError | null>(null);
   const [delId, setDelId] = useState<string | null>(null);
   const [searchQ, setSearchQ] = useState("");
   const navigate = useNavigate();
@@ -22,12 +31,29 @@ export default function PlaylistsPage() {
     load();
   }, [load]);
 
-  const create = async () => {
-    if (!name.trim()) return;
-    const created = await createPlaylist(name.trim());
-    if (!created) return;
-    setName("");
+  const closeCreate = () => {
+    if (saving) return;
+    setCreateFailed(null);
     setShowCreate(false);
+  };
+
+  const create = async () => {
+    if (!name.trim() || saving) return;
+    setSaving(true);
+    setCreateFailed(null);
+    try {
+      const result = await createPlaylist(name.trim());
+      if (!result.playlist) {
+        setCreateFailed(result.error);
+        return;
+      }
+      setName("");
+      setShowCreate(false);
+    } catch {
+      setCreateFailed("failed");
+    } finally {
+      setSaving(false);
+    }
   };
 
   const del = async (id: string) => {
@@ -130,7 +156,7 @@ export default function PlaylistsPage() {
       {showCreate && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm"
-          onClick={() => setShowCreate(false)}
+          onClick={closeCreate}
         >
           <div
             className="bg-zinc-900 border border-zinc-700 rounded-xl p-6 w-full max-w-md shadow-xl"
@@ -139,18 +165,33 @@ export default function PlaylistsPage() {
             <h2 className="text-lg font-bold mb-4">{t("playlist.createPlaylist")}</h2>
             <Input
               value={name}
+              maxLength={128}
+              readOnly={saving}
               onChange={(e) => setName(e.target.value)}
               placeholder={t("playlist.playlistName")}
               autoFocus
               onKeyDown={(e) => e.key === "Enter" && create()}
             />
+            {createFailed && (
+              <p role="alert" className="mt-2 text-sm text-red-400">
+                {t(creationMessages[createFailed])}
+              </p>
+            )}
             <div className="flex justify-end gap-2 mt-4">
-              <Button variant="ghost" onClick={() => setShowCreate(false)}>
+              <Button variant="ghost" onClick={closeCreate} disabled={saving}>
                 {t("playlist.cancel")}
               </Button>
-              <Button variant="primary" onClick={create} disabled={!name.trim()}>
-                {t("playlist.create")}
+              <Button
+                variant="primary"
+                onClick={create}
+                disabled={saving || !name.trim()}
+                aria-busy={saving}
+              >
+                {t(saving ? "playlist.creating" : "playlist.create")}
               </Button>
+              <span role="status" className="sr-only">
+                {saving ? t("playlist.creating") : ""}
+              </span>
             </div>
           </div>
         </div>

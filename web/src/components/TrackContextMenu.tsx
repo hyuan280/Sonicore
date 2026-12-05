@@ -19,6 +19,7 @@ interface Props {
   writeFavorite: (ids: string[], favorite: boolean) => Promise<boolean>;
   onPlaylistChange?: () => void;
   playlistFilter?: (pl: Playlist) => boolean;
+  currentPlaylistName?: string;
   onClose: () => void;
 }
 
@@ -31,6 +32,7 @@ export default function TrackContextMenu({
   writeFavorite,
   onPlaylistChange,
   playlistFilter,
+  currentPlaylistName,
   onClose,
 }: Props) {
   const { t } = useTranslation();
@@ -171,6 +173,7 @@ export default function TrackContextMenu({
             <p className="px-3 py-2 text-xs text-zinc-500">{t("common.loading")}</p>
           ) : (
             <PlaylistPicker
+              currentPlaylistName={currentPlaylistName}
               menu
               items={items}
               trackIds={[id]}

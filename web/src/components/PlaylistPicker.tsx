@@ -1,7 +1,7 @@
 import { useLayoutEffect, useRef, useState, type FormEvent } from "react";
 import { useTranslation } from "react-i18next";
 import { Check, ListMusic, Plus } from "lucide-react";
-import { PLAYLIST_CREATION_BATCH_SIZE, usePlaylists, type Playlist } from "../stores/playlists";
+import { usePlaylists, type Playlist, type PlaylistCreationError } from "../stores/playlists";
 
 interface Props {
   items: { id: string; name: string; has: boolean }[];
@@ -11,6 +11,7 @@ interface Props {
   menu?: boolean;
   allowAlreadyAdded?: boolean;
   scrollPanel?: boolean;
+  currentPlaylistName?: string;
 }
 
 export function PlaylistPicker({
@@ -21,20 +22,33 @@ export function PlaylistPicker({
   menu,
   allowAlreadyAdded,
   scrollPanel,
+  currentPlaylistName,
 }: Props) {
   const { t } = useTranslation();
   const create = usePlaylists((s) => s.create);
-  const addCreationTracks = usePlaylists((s) => s.addCreationTracks);
   const [name, setName] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
-  const [failed, setFailed] = useState(false);
-  const [progress, setProgress] = useState<{
-    playlist: Playlist;
-    ids: string[];
-    next: number;
-  } | null>(null);
+  const [failed, setFailed] = useState<PlaylistCreationError | null>(null);
   const createButtonRef = useRef<HTMLButtonElement>(null);
   const restoreCreateFocus = useRef(false);
+  const messages: Record<PlaylistCreationError, string> = {
+    failed: "trackTable.createNewPlaylistFailed",
+    duplicate: "playlist.nameExists",
+    tooLarge: "playlist.creationTooLarge",
+    tracksUnavailable: "playlist.creationTracksUnavailable",
+  };
+  let errorMessage = failed ? messages[failed] : null;
+  if (failed === "duplicate") {
+    const matching = items.filter((item) => item.name === name?.trim());
+    if (
+      currentPlaylistName === name?.trim() ||
+      (matching.length > 0 && matching.every((item) => item.has && !allowAlreadyAdded))
+    ) {
+      errorMessage = "playlist.tracksAlreadyInSameName";
+    } else if (matching.some((item) => !item.has || allowAlreadyAdded)) {
+      errorMessage = "playlist.nameExistsInPicker";
+    }
+  }
 
   useLayoutEffect(() => {
     if (name !== null || !restoreCreateFocus.current) return;
@@ -58,32 +72,24 @@ export function PlaylistPicker({
     e.preventDefault();
     const trimmed = name?.trim();
     if (!trimmed || saving || !trackIds.length) return;
-    setFailed(false);
+    setFailed(null);
     setSaving(true);
-    let playlist: Playlist | null;
     try {
-      const ids = progress?.ids ?? [...new Set(trackIds)];
-      let next = progress?.next ?? PLAYLIST_CREATION_BATCH_SIZE;
-      playlist = progress?.playlist ?? (await create(trimmed, ids.slice(0, next)));
-      while (playlist && next < ids.length) {
-        setProgress({ playlist, ids, next });
-        const end = next + PLAYLIST_CREATION_BATCH_SIZE;
-        playlist = await addCreationTracks(playlist, ids.slice(next, end));
-        next = end;
+      const result = await create(trimmed, trackIds);
+      if (!result.playlist) {
+        setFailed(result.error);
+        return;
       }
+      restoreCreateFocus.current = true;
+      setName(null);
+      onCreated(result.playlist);
     } catch (err) {
       console.warn("[playlist-picker] create playlist failed", err);
-      setFailed(true);
+      setFailed("failed");
       return;
     } finally {
       setSaving(false);
     }
-    setFailed(!playlist);
-    if (!playlist) return;
-    restoreCreateFocus.current = true;
-    setProgress(null);
-    setName(null);
-    onCreated(playlist);
   };
 
   return (
@@ -133,8 +139,11 @@ export function PlaylistPicker({
                 autoFocus
                 type="text"
                 value={name}
-                readOnly={saving || progress !== null}
-                onChange={(e) => setName(e.target.value)}
+                readOnly={saving}
+                onChange={(e) => {
+                  setName(e.target.value);
+                  setFailed(null);
+                }}
                 onKeyDown={(e) => {
                   if (e.key === "Escape" && e.nativeEvent.isComposing) e.stopPropagation();
                 }}
@@ -154,22 +163,17 @@ export function PlaylistPicker({
                 disabled={saving}
                 onClick={() => {
                   restoreCreateFocus.current = true;
-                  setFailed(false);
+                  setFailed(null);
                   setName(null);
-                  setProgress(null);
                 }}
                 className="shrink-0 whitespace-nowrap rounded px-1.5 py-1 text-sm text-zinc-300 enabled:cursor-pointer enabled:hover:bg-zinc-700 disabled:opacity-50"
               >
                 {t("playlist.cancel")}
               </button>
             </div>
-            {failed && (
+            {errorMessage && (
               <p role="alert" className="mt-1 text-xs text-red-400">
-                {t(
-                  progress
-                    ? "trackTable.createPlaylistBatchFailed"
-                    : "trackTable.createNewPlaylistFailed",
-                )}
+                {t(errorMessage)}
               </p>
             )}
           </form>

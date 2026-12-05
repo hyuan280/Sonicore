@@ -5,14 +5,13 @@ vi.mock("../api/client", () => ({
     user: {
       playlists: vi.fn(),
       createPlaylist: vi.fn(),
-      addPlaylistCreationTracks: vi.fn(),
       deletePlaylist: vi.fn(),
     },
   },
 }));
 
 import { api } from "../api/client";
-import { usePlaylists } from "./playlists";
+import { usePlaylists, type Playlist } from "./playlists";
 
 const mocked = vi.mocked(api.user);
 
@@ -51,9 +50,9 @@ describe("usePlaylists", () => {
 
   it("appends created playlist to list", async () => {
     usePlaylists.setState({ list: [] });
-    mocked.createPlaylist.mockResolvedValue({ id: "new1" });
+    mocked.createPlaylist.mockResolvedValue({ id: "new1", name: "My List", track_ids: [] });
     const res = await usePlaylists.getState().create("My List");
-    expect(res).toMatchObject({ id: "new1", name: "My List" });
+    expect(res).toMatchObject({ playlist: { id: "new1", name: "My List" } });
     const list = usePlaylists.getState().list;
     expect(list).toHaveLength(1);
     expect(list[0]).toMatchObject({ id: "new1", name: "My List" });
@@ -64,7 +63,7 @@ describe("usePlaylists", () => {
     const oldSnapshot = new Promise<{ items: unknown[] }>((resolve) => (finishFirstLoad = resolve));
     const created = { id: "new1", name: "My List", track_ids: ["t1"] };
     mocked.playlists.mockReturnValueOnce(oldSnapshot).mockResolvedValue({ items: [created] });
-    mocked.createPlaylist.mockResolvedValue({ id: created.id });
+    mocked.createPlaylist.mockResolvedValue(created);
 
     const load = usePlaylists.getState().load();
     await usePlaylists.getState().create(created.name, created.track_ids);
@@ -89,7 +88,7 @@ describe("usePlaylists", () => {
   });
 
   it("keeps one playlist when the list response arrives before the create response", async () => {
-    let finishCreate!: (result: { id: string }) => void;
+    let finishCreate!: (result: Playlist) => void;
     mocked.createPlaylist.mockReturnValue(new Promise((resolve) => (finishCreate = resolve)));
     const serverPlaylist = {
       id: "new1",
@@ -102,46 +101,46 @@ describe("usePlaylists", () => {
 
     const creating = usePlaylists.getState().create("My List", ["t1"]);
     await usePlaylists.getState().load();
-    finishCreate({ id: "new1" });
+    finishCreate(serverPlaylist);
 
-    expect(await creating).toEqual(serverPlaylist);
+    expect(await creating).toEqual({ playlist: serverPlaylist });
     expect(usePlaylists.getState().list).toEqual([serverPlaylist, other]);
   });
 
-  it("returns null and keeps the list when create fails", async () => {
-    usePlaylists.setState({ list: [] });
-    mocked.createPlaylist.mockRejectedValue(new Error("boom"));
-    const res = await usePlaylists.getState().create("My List");
-    expect(res).toBeNull();
-    expect(usePlaylists.getState().list).toEqual([]);
+  it.each([
+    [new DOMException("timed out", "TimeoutError"), "failed"],
+    [Object.assign(new Error("duplicate name"), { code: 315 }), "duplicate"],
+  ])("refreshes a loaded list after %s", async (error, expected) => {
+    usePlaylists.setState({ list: [], loaded: true });
+    const created = { id: "new1", name: "My List", track_ids: ["t1"] };
+    mocked.createPlaylist.mockRejectedValue(error);
+    mocked.playlists.mockResolvedValue({ items: [created] });
+    expect(await usePlaylists.getState().create("My List")).toEqual({ error: expected });
+    await usePlaylists.getState().load();
+    expect(mocked.playlists).toHaveBeenCalledTimes(1);
+    expect(usePlaylists.getState().list).toEqual([created]);
+  });
+
+  it("reports unavailable tracks without refreshing the playlist list", async () => {
+    mocked.createPlaylist.mockRejectedValue(
+      Object.assign(new Error("track not found"), { code: 310 }),
+    );
+    expect(await usePlaylists.getState().create("My List", ["removed"])).toEqual({
+      error: "tracksUnavailable",
+    });
+    expect(mocked.playlists).not.toHaveBeenCalled();
   });
 
   it.each([null, {}, { id: " " }])(
     "rejects invalid create responses without changing the list: %j",
     async (response) => {
       mocked.createPlaylist.mockResolvedValue(response);
-      expect(await usePlaylists.getState().create("Mix")).toBeNull();
+      mocked.playlists.mockResolvedValue({ items: [] });
+      expect(await usePlaylists.getState().create("Mix")).toEqual({ error: "failed" });
+      await usePlaylists.getState().load();
       expect(usePlaylists.getState().list).toEqual([]);
     },
   );
-
-  it("merges an appended batch into the latest list snapshot", async () => {
-    let finishAppend!: () => void;
-    mocked.addPlaylistCreationTracks.mockReturnValue(
-      new Promise<void>((resolve) => (finishAppend = resolve)),
-    );
-    const original = { id: "p1", name: "Mix", track_ids: ["removed", "kept"] };
-    const append = usePlaylists.getState().addCreationTracks(original, ["added"]);
-    mocked.playlists.mockResolvedValue({
-      items: [{ ...original, name: "Renamed", track_ids: ["kept"] }],
-    });
-    await usePlaylists.getState().load(true);
-    finishAppend();
-    expect(await append).toEqual({ id: "p1", name: "Renamed", track_ids: ["kept", "added"] });
-    expect(usePlaylists.getState().list).toEqual([
-      { id: "p1", name: "Renamed", track_ids: ["kept", "added"] },
-    ]);
-  });
 
   it("removes playlist by id", async () => {
     usePlaylists.setState({

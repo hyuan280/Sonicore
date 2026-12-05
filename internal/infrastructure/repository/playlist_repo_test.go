@@ -33,14 +33,28 @@ func TestPlaylistRepoCreate(t *testing.T) {
 	p := testPlaylist()
 
 	trackIDs, _ := json.Marshal(p.TrackIDs)
+	expectPlaylistNameWrite(mock, p, "")
+	mock.ExpectQuery(`SELECT count\(\*\) FILTER .*ORDER BY id FOR NO KEY UPDATE`).
+		WithArgs(`{"t-001","t-002"}`, `{"t-001","t-002"}`, p.OwnerID).
+		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(2))
 
 	mock.ExpectExec(regexp.QuoteMeta(`INSERT INTO playlists (id, name, owner_id, is_public, track_ids, created_at, updated_at)
 		 VALUES ($1,$2,$3,$4,$5,$6,$7)`)).
-		WithArgs(p.ID, p.Name, p.OwnerID, p.IsPublic, trackIDs, p.CreatedAt, p.UpdatedAt).
+		WithArgs(p.ID, p.Name, p.OwnerID, p.IsPublic, string(trackIDs), p.CreatedAt, p.UpdatedAt).
 		WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectExec(`INSERT INTO track_events`).WillReturnResult(sqlmock.NewResult(0, 2))
+	mock.ExpectCommit()
 
 	require.NoError(t, repo.Create(context.Background(), p))
 	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func expectPlaylistNameWrite(mock sqlmock.Sqlmock, p *domain.Playlist, excludeID string) {
+	mock.ExpectBegin()
+	mock.ExpectQuery(`SELECT id FROM users .* FOR NO KEY UPDATE`).WithArgs(p.OwnerID).
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(p.OwnerID))
+	mock.ExpectQuery(`SELECT EXISTS .* FROM playlists WHERE owner_id`).WithArgs(p.OwnerID, p.Name, excludeID).
+		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 }
 
 func TestPlaylistRepoFindByID(t *testing.T) {
@@ -99,19 +113,21 @@ func TestPlaylistRepoFindByUserID(t *testing.T) {
 	assert.Equal(t, []string{"t-001", "t-002"}, got[0].TrackIDs)
 }
 
-func TestPlaylistRepoUpdate(t *testing.T) {
+func TestPlaylistRepoUpdatePublicPreservesNameAndTracks(t *testing.T) {
 	db, mock := newMockDB(t)
 	repo := NewPlaylistRepo(db)
 	p := testPlaylist()
-	p.TrackIDs = []string{"t-003"}
-
-	trackIDs, _ := json.Marshal(p.TrackIDs)
-	mock.ExpectExec(regexp.QuoteMeta(`UPDATE playlists SET name=$1, is_public=$2, track_ids=$3, updated_at=NOW()
-		 WHERE id=$4`)).
-		WithArgs(p.Name, p.IsPublic, trackIDs, p.ID).
+	mock.ExpectBegin()
+	mock.ExpectQuery(`SELECT track_ids FROM playlists .* FOR UPDATE`).WithArgs(p.ID, p.OwnerID).
+		WillReturnRows(sqlmock.NewRows([]string{"track_ids"}).AddRow(`["t-001"]`))
+	mock.ExpectExec(regexp.QuoteMeta(`UPDATE playlists SET name = COALESCE($1, name), is_public = COALESCE($2, is_public), updated_at = NOW() WHERE id = $3`)).
+		WithArgs(nil, false, p.ID).
 		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
 
-	require.NoError(t, repo.Update(context.Background(), p))
+	public := false
+	_, err := repo.UpdateOwned(context.Background(), p.ID, p.OwnerID, PlaylistChanges{IsPublic: &public})
+	require.NoError(t, err)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 

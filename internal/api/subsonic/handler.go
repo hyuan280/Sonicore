@@ -77,6 +77,21 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	action = strings.TrimPrefix(action, "/rest/")
 	action = strings.Split(action, ".")[0]
 	action = strings.Split(action, "/")[0]
+	if action == "createPlaylist" || action == "updatePlaylist" {
+		if r.Method == http.MethodPost {
+			if contentType := r.Header.Get("Content-Type"); r.ContentLength != 0 &&
+				!strings.EqualFold(strings.TrimSpace(strings.SplitN(contentType, ";", 2)[0]), "application/x-www-form-urlencoded") {
+				h.respond(w, r, "failed", map[string]interface{}{"error": map[string]interface{}{"code": 10, "message": "invalid playlist parameters"}})
+				return
+			}
+			r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		}
+		if err := r.ParseForm(); err != nil {
+			h.respond(w, r, "failed", map[string]interface{}{"error": map[string]interface{}{"code": 10, "message": "invalid playlist parameters"}})
+			return
+		}
+		q = r.Form
+	}
 
 	user, err := h.authenticate(r, q)
 	if err != nil {
@@ -755,9 +770,15 @@ func (h *Handler) getPlaylist(ctx context.Context, user *domain.User, q url.Valu
 		return nil
 	}
 	tracks, _ := h.trackRepo.FindByIDs(ctx, pl.TrackIDs)
+	byID := make(map[string]*domain.Track, len(tracks))
+	for _, track := range tracks {
+		byID[track.ID] = track
+	}
 	entries := []map[string]interface{}{}
-	for _, t := range tracks {
-		entries = append(entries, h.enrichTrack(ctx, t))
+	for _, id := range pl.TrackIDs {
+		if track := byID[id]; track != nil {
+			entries = append(entries, h.enrichTrack(ctx, track))
+		}
 	}
 	return map[string]interface{}{
 		"playlist": map[string]interface{}{
@@ -769,27 +790,45 @@ func (h *Handler) getPlaylist(ctx context.Context, user *domain.User, q url.Valu
 }
 
 func (h *Handler) createPlaylist(ctx context.Context, w http.ResponseWriter, r *http.Request, user *domain.User, q url.Values) {
+	id := q.Get("playlistId")
 	name := q.Get("name")
-	if name == "" {
-		if q.Get("playlistId") != "" {
-			name = "Imported Playlist"
-		} else {
-			h.respond(w, r, "failed", map[string]interface{}{
-				"error": map[string]interface{}{"code": 0, "message": "missing name"},
-			})
-			return
-		}
+	if id == "" && strings.TrimSpace(name) == "" {
+		h.respond(w, r, "failed", map[string]interface{}{
+			"error": map[string]interface{}{"code": 0, "message": "missing name"},
+		})
+		return
 	}
 
 	var trackIDs []string
 	if ids, ok := q["songId"]; ok {
 		seen := make(map[string]bool, len(ids))
 		for _, id := range ids {
-			if id != "" && !seen[id] {
+			if strings.TrimSpace(id) == "" || strings.ContainsRune(id, 0) {
+				h.respond(w, r, "failed", map[string]interface{}{"error": map[string]interface{}{"code": 10, "message": "invalid song ID"}})
+				return
+			}
+			if !seen[id] {
 				seen[id] = true
 				trackIDs = append(trackIDs, id)
 			}
 		}
+	}
+
+	if id != "" {
+		if err := h.playlistRepo.ReplaceOwnedTracks(ctx, id, user.ID, trackIDs); err != nil {
+			code, message := 0, "failed to replace playlist tracks"
+			if errors.Is(err, sql.ErrNoRows) {
+				code, message = 70, "playlist not found"
+			} else if errors.Is(err, repository.ErrPlaylistTrackUnavailable) {
+				code, message = 70, "song not found"
+			}
+			h.respond(w, r, "failed", map[string]interface{}{
+				"error": map[string]interface{}{"code": code, "message": message},
+			})
+			return
+		}
+		h.respond(w, r, "ok", nil)
+		return
 	}
 
 	now := time.Now()
@@ -803,43 +842,19 @@ func (h *Handler) createPlaylist(ctx context.Context, w http.ResponseWriter, r *
 		UpdatedAt: now,
 	}
 	if err := h.playlistRepo.Create(ctx, pl); err != nil {
+		message := "failed to create playlist"
+		if errors.Is(err, repository.ErrPlaylistNameExists) {
+			message = "a playlist with this name already exists"
+		}
+		if errors.Is(err, repository.ErrPlaylistTrackUnavailable) {
+			message = "song not found"
+		}
 		h.respond(w, r, "failed", map[string]interface{}{
-			"error": map[string]interface{}{"code": 0, "message": "failed to create playlist"},
+			"error": map[string]interface{}{"code": 0, "message": message},
 		})
 		return
 	}
-	h.awardPlaylistTracks(ctx, user.ID, pl.ID, pl.TrackIDs)
 	h.respond(w, r, "ok", nil)
-}
-
-// awardPlaylistTracks grants playlist_add heat for tracks added through a
-// Subsonic client, matching the REST playlist handlers.
-func (h *Handler) awardPlaylistTracks(ctx context.Context, userID, playlistID string, trackIDs []string) {
-	for _, tid := range trackIDs {
-		if tid == "" {
-			continue
-		}
-		if _, err := h.heatRepo.Award(ctx, tid, userID,
-			domain.HeatEventPlaylistAdd, domain.HeatWeightPlaylistAdd,
-			domain.PlaylistDedupeKey(playlistID, tid)); err != nil {
-			logger.Error("[subsonic] playlist heat award error: %v", err)
-		}
-	}
-}
-
-// reversePlaylistTracks withdraws playlist_add heat for tracks removed through
-// a Subsonic client.
-func (h *Handler) reversePlaylistTracks(ctx context.Context, playlistID string, trackIDs []string) {
-	if len(trackIDs) == 0 {
-		return
-	}
-	keys := make([]string, len(trackIDs))
-	for i, tid := range trackIDs {
-		keys[i] = domain.PlaylistDedupeKey(playlistID, tid)
-	}
-	if err := h.heatRepo.ReverseMany(ctx, keys); err != nil {
-		logger.Error("[subsonic] playlist heat reverse error: %v", err)
-	}
 }
 
 func (h *Handler) deletePlaylist(ctx context.Context, w http.ResponseWriter, r *http.Request, user *domain.User, q url.Values) {
@@ -861,90 +876,50 @@ func (h *Handler) deletePlaylist(ctx context.Context, w http.ResponseWriter, r *
 }
 
 func (h *Handler) updatePlaylist(ctx context.Context, w http.ResponseWriter, r *http.Request, user *domain.User, q url.Values) {
-	id := q.Get("playlistId")
-	pl, err := h.playlistRepo.FindByID(ctx, id)
-	if err != nil || pl.OwnerID != user.ID {
-		h.respond(w, r, "failed", map[string]interface{}{
-			"error": map[string]interface{}{"code": 70, "message": "playlist not found"},
-		})
-		return
-	}
-
-	before := make(map[string]bool, len(pl.TrackIDs))
-	for _, tid := range pl.TrackIDs {
-		before[tid] = true
-	}
-
+	changes := repository.PlaylistChanges{}
 	if name := q.Get("name"); name != "" {
-		pl.Name = name
+		changes.Name = &name
 	}
-	if pub := q.Get("public"); pub != "" {
-		pl.IsPublic = pub == "true"
+	if public := q.Get("public"); public != "" {
+		value := public == "true"
+		changes.IsPublic = &value
 	}
-
-	if ids, ok := q["songIdToAdd"]; ok {
-		seen := make(map[string]bool)
-		for _, tid := range pl.TrackIDs {
-			seen[tid] = true
+	added := q["songIdToAdd"]
+	removed := make(map[int]bool)
+	for _, value := range q["songIndexToRemove"] {
+		index, err := strconv.Atoi(value)
+		if err != nil || index < 0 {
+			h.respond(w, r, "failed", map[string]interface{}{"error": map[string]interface{}{"code": 10, "message": "invalid song index"}})
+			return
 		}
-		for _, tid := range ids {
-			if !seen[tid] {
-				seen[tid] = true
-				pl.TrackIDs = append(pl.TrackIDs, tid)
+		removed[index] = true
+	}
+	if len(added) > 0 || len(removed) > 0 {
+		changes.Tracks = func(current []string) []string {
+			updated := repository.AppendPlaylistTracks(current, added)
+			filtered := updated[:0]
+			for index, id := range updated {
+				if !removed[index] {
+					filtered = append(filtered, id)
+				}
 			}
+			return filtered
 		}
 	}
-
-	if indices, ok := q["songIndexToRemove"]; ok {
-		remove := make(map[int]bool)
-		for _, s := range indices {
-			n, _ := strconv.Atoi(s)
-			remove[n] = true
+	_, err := h.playlistRepo.UpdateOwned(ctx, q.Get("playlistId"), user.ID, changes)
+	if err != nil {
+		code, message := 0, "failed to update playlist"
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			code, message = 70, "playlist not found"
+		case errors.Is(err, repository.ErrPlaylistTrackUnavailable):
+			code, message = 70, "song not found"
+		case errors.Is(err, repository.ErrPlaylistNameExists):
+			message = "a playlist with this name already exists"
 		}
-		var filtered []string
-		for i, tid := range pl.TrackIDs {
-			if !remove[i] {
-				filtered = append(filtered, tid)
-			}
-		}
-		pl.TrackIDs = filtered
-	}
-
-	_, addsTracks := q["songIdToAdd"]
-	_, removesTracks := q["songIndexToRemove"]
-	var updateErr error
-	if addsTracks || removesTracks {
-		updateErr = h.playlistRepo.Update(ctx, pl)
-	} else {
-		updateErr = h.playlistRepo.UpdateMetadata(ctx, pl)
-	}
-	if updateErr != nil {
-		h.respond(w, r, "failed", map[string]interface{}{
-			"error": map[string]interface{}{"code": 0, "message": "failed to update playlist"},
-		})
+		h.respond(w, r, "failed", map[string]interface{}{"error": map[string]interface{}{"code": code, "message": message}})
 		return
 	}
-
-	// Mirror the REST handlers: award heat for tracks that were actually added
-	// and withdraw it for tracks that were actually removed.
-	after := make(map[string]bool, len(pl.TrackIDs))
-	for _, tid := range pl.TrackIDs {
-		after[tid] = true
-	}
-	var added, removed []string
-	for tid := range after {
-		if !before[tid] {
-			added = append(added, tid)
-		}
-	}
-	for tid := range before {
-		if !after[tid] {
-			removed = append(removed, tid)
-		}
-	}
-	h.awardPlaylistTracks(ctx, user.ID, pl.ID, added)
-	h.reversePlaylistTracks(ctx, pl.ID, removed)
-
 	h.respond(w, r, "ok", nil)
 }
 

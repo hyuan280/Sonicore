@@ -12,12 +12,29 @@ import (
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/gorilla/mux"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/sonicore/server/internal/api/rest"
 	"github.com/sonicore/server/internal/config"
 	"github.com/sonicore/server/internal/infrastructure/repository"
 )
+
+func TestPlaylistCreationCORSPreflight(t *testing.T) {
+	router := mux.NewRouter()
+	router.HandleFunc("/api/user/playlists", rest.NewUserDataHandler(nil, nil).CreatePlaylist).Methods(http.MethodPost)
+	server := &http.Server{Handler: corsMiddleware(router)}
+	request := httptest.NewRequest(http.MethodOptions, "/api/user/playlists", nil)
+	request.Header.Set("Origin", "https://example.test")
+	request.Header.Set("Access-Control-Request-Method", "POST")
+	request.Header.Set("Access-Control-Request-Headers", "authorization, content-type")
+	response := httptest.NewRecorder()
+	server.Handler.ServeHTTP(response, request)
+	assert.Equal(t, http.StatusNoContent, response.Code)
+	assert.Contains(t, response.Header().Get("Access-Control-Allow-Headers"), "Authorization")
+	assert.Contains(t, response.Header().Get("Access-Control-Allow-Methods"), "POST")
+}
 
 func TestSystemWarningsHandlerRetainsSnapshotOnFailedOrConcurrentCheck(t *testing.T) {
 	started := make(chan struct{})

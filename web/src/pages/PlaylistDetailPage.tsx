@@ -203,6 +203,7 @@ function PlaylistDetail({ id }: { id: string }) {
         onMultiToggle={onMultiToggle}
         onSelectRows={onSelectRows}
         playlistFilter={(pl) => pl.id !== id}
+        currentPlaylistName={playlist?.name}
         extraBulkActions={(reportError) => (
           <button
             onClick={() => batchRemove(reportError)}

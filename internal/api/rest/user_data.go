@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -653,11 +654,10 @@ func (h *UserDataHandler) ListPlaylists(w http.ResponseWriter, r *http.Request) 
 }
 
 const (
-	maxPlaylistCreationBody   = 32 << 10
-	maxPlaylistCreationTracks = 500
+	maxPlaylistCreationBody   = 1 << 20
+	maxPlaylistCreationTracks = 10_000
 )
 
-// CreatePlaylist also handles overflow batches on the creation-tracks route.
 func (h *UserDataHandler) CreatePlaylist(w http.ResponseWriter, r *http.Request) {
 	userID := middleware.GetUserID(r.Context())
 	if userID == "" {
@@ -675,8 +675,12 @@ func (h *UserDataHandler) CreatePlaylist(w http.ResponseWriter, r *http.Request)
 		writeCodedError(w, http.StatusRequestEntityTooLarge, domain.ErrInvalidBody)
 		return
 	}
-	if err != nil || json.Unmarshal(body, &req) != nil || len(req.TrackIDs) > maxPlaylistCreationTracks {
+	if err != nil || json.Unmarshal(body, &req) != nil || strings.TrimSpace(req.Name) == "" {
 		writeCodedError(w, http.StatusBadRequest, domain.ErrInvalidBody)
+		return
+	}
+	if len(req.TrackIDs) > maxPlaylistCreationTracks {
+		writeCodedError(w, http.StatusRequestEntityTooLarge, domain.ErrInvalidBody)
 		return
 	}
 
@@ -692,111 +696,23 @@ func (h *UserDataHandler) CreatePlaylist(w http.ResponseWriter, r *http.Request)
 			seen[id] = true
 		}
 	}
-	id := mux.Vars(r)["id"]
-	if id != "" && len(ids) == 0 {
-		writeCodedError(w, http.StatusBadRequest, domain.ErrUserTrackIDsRequired)
-		return
-	}
-	ctx := r.Context()
-	if id == "" && len(ids) == 0 {
-		id = domain.NewID()
-		err = insertPlaylist(ctx, h.db, id, req.Name, userID, ids)
-	} else {
-		id, err = h.writePlaylistCreationBatch(ctx, id, req.Name, userID, ids)
-	}
+	now := time.Now()
+	playlist := &domain.Playlist{ID: domain.NewID(), Name: strings.TrimSpace(req.Name), OwnerID: userID, TrackIDs: ids, CreatedAt: now, UpdatedAt: now}
+	err = repository.NewPlaylistRepo(h.db).Create(r.Context(), playlist)
 	switch {
-	case errors.Is(err, errInvalidPlaylistTracks):
+	case errors.Is(err, repository.ErrPlaylistTrackUnavailable):
 		writeCodedError(w, http.StatusBadRequest, domain.ErrUserTrackNotFound)
-	case errors.Is(err, sql.ErrNoRows):
-		writeCodedError(w, http.StatusNotFound, domain.ErrUserPlaylistNotFound)
+	case errors.Is(err, repository.ErrPlaylistNameExists):
+		writeCodedError(w, http.StatusConflict, domain.ErrUserPlaylistNameExists)
 	case err != nil:
-		logger.Error("[playlist] creation batch failed: %v", err)
+		logger.Error("[playlist] creation failed: %v", err)
 		writeCodedError(w, http.StatusInternalServerError, domain.ErrUserQueryFailed)
 	default:
-		writeJSON(w, http.StatusOK, map[string]string{"status": "created", "id": id})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status": "created", "id": playlist.ID, "name": playlist.Name,
+			"track_ids": playlist.TrackIDs, "is_public": playlist.IsPublic, "created_at": playlist.CreatedAt,
+		})
 	}
-}
-
-var errInvalidPlaylistTracks = errors.New("missing or inaccessible playlist tracks")
-
-type playlistInserter interface {
-	ExecContext(context.Context, string, ...any) (sql.Result, error)
-}
-
-func insertPlaylist(ctx context.Context, db playlistInserter, id, name, userID string, ids []string) error {
-	trackIDs, _ := json.Marshal(ids)
-	_, err := db.ExecContext(ctx,
-		"INSERT INTO playlists (id, name, owner_id, track_ids, is_public, created_at, updated_at) VALUES ($1, $2, $3, $4, false, $5, $5)",
-		id, name, userID, string(trackIDs), time.Now())
-	return err
-}
-
-func (h *UserDataHandler) writePlaylistCreationBatch(ctx context.Context, id, name, userID string, ids []string) (string, error) {
-	tx, err := h.db.BeginTx(ctx, nil)
-	if err != nil {
-		return "", err
-	}
-	defer tx.Rollback()
-
-	var existing []string
-	if id != "" {
-		var stored []byte
-		err := tx.QueryRowContext(ctx, "SELECT track_ids FROM playlists WHERE id = $1 AND owner_id = $2 FOR UPDATE", id, userID).Scan(&stored)
-		if err != nil {
-			return "", err
-		}
-		if err := json.Unmarshal(stored, &existing); err != nil {
-			return "", err
-		}
-	}
-
-	// Validate every incoming ID, without distinguishing missing tracks from
-	// tracks in libraries the caller cannot read. Lock tracks in a stable order.
-	var accessible int
-	err = tx.QueryRowContext(ctx, `SELECT count(*) FROM (
-		SELECT t.id FROM tracks t JOIN libraries l ON l.id = t.library_id
-		WHERE t.id = ANY($1) AND (l.owner_id = $2 OR EXISTS (
-			SELECT 1 FROM library_members lm WHERE lm.library_id = l.id AND lm.user_id = $2
-			AND lm.role IN ('owner', 'admin', 'contributor', 'viewer')
-		)) ORDER BY t.id FOR NO KEY UPDATE OF t
-	) AS accessible_tracks`, pq.Array(ids), userID).Scan(&accessible)
-	if err != nil {
-		return "", err
-	}
-	if accessible != len(ids) {
-		return "", errInvalidPlaylistTracks
-	}
-
-	if id == "" {
-		id = domain.NewID()
-		if err := insertPlaylist(ctx, tx, id, name, userID, ids); err != nil {
-			return "", err
-		}
-	} else {
-		// Replaying a batch after a lost response must not duplicate tracks or heat.
-		seen := make(map[string]bool, len(existing))
-		for _, trackID := range existing {
-			seen[trackID] = true
-		}
-		added := ids[:0]
-		for _, trackID := range ids {
-			if !seen[trackID] {
-				added = append(added, trackID)
-			}
-		}
-		ids = added
-		if len(ids) > 0 {
-			updated, _ := json.Marshal(append(existing, ids...))
-			if _, err := tx.ExecContext(ctx, "UPDATE playlists SET track_ids = $1, updated_at = NOW() WHERE id = $2", string(updated), id); err != nil {
-				return "", err
-			}
-		}
-	}
-
-	if err := h.heatRepo.AwardPlaylistBatch(ctx, tx, id, userID, ids); err != nil {
-		return "", err
-	}
-	return id, tx.Commit()
 }
 
 func (h *UserDataHandler) GetPlaylist(w http.ResponseWriter, r *http.Request) {
@@ -944,190 +860,83 @@ func (h *UserDataHandler) DeletePlaylist(w http.ResponseWriter, r *http.Request)
 }
 
 func (h *UserDataHandler) AddTrackToPlaylist(w http.ResponseWriter, r *http.Request) {
-	userID := middleware.GetUserID(r.Context())
-	plID := mux.Vars(r)["id"]
-
 	var req struct {
 		TrackID string `json:"track_id"`
 	}
-	json.NewDecoder(r.Body).Decode(&req)
-	if req.TrackID == "" {
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.TrackID) == "" {
 		writeCodedError(w, http.StatusBadRequest, domain.ErrUserTrackIDRequired)
 		return
 	}
-
-	var trackIDs []byte
-	if err := h.db.QueryRowContext(r.Context(),
-		"SELECT track_ids FROM playlists WHERE id = $1 AND owner_id = $2", plID, userID).Scan(&trackIDs); err != nil {
-		writeCodedError(w, http.StatusNotFound, domain.ErrUserPlaylistNotFound)
-		return
-	}
-
-	var ids []string
-	json.Unmarshal(trackIDs, &ids)
-	for _, id := range ids {
-		if id == req.TrackID {
-			writeJSON(w, http.StatusOK, map[string]string{"status": "already exists"})
-			return
-		}
-	}
-	ids = append(ids, req.TrackID)
-	updated, _ := json.Marshal(ids)
-
-	res, err := h.db.ExecContext(r.Context(),
-		"UPDATE playlists SET track_ids = $1, updated_at = NOW() WHERE id = $2 AND owner_id = $3",
-		updated, plID, userID)
-	if err != nil {
-		writeCodedError(w, http.StatusInternalServerError, domain.ErrUserQueryFailed)
-		return
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		writeCodedError(w, http.StatusNotFound, domain.ErrUserPlaylistNotFound)
-		return
-	}
-
-	h.awardPlaylistAdds(r.Context(), plID, userID, []string{req.TrackID})
-	writeJSON(w, http.StatusOK, map[string]string{"status": "added"})
+	h.appendPlaylistTracks(w, r, []string{req.TrackID}, true)
 }
 
 func (h *UserDataHandler) AddTracksToPlaylist(w http.ResponseWriter, r *http.Request) {
-	userID := middleware.GetUserID(r.Context())
-	plID := mux.Vars(r)["id"]
-
 	var req struct {
 		TrackIDs []string `json:"track_ids"`
 	}
-	json.NewDecoder(r.Body).Decode(&req)
-	if len(req.TrackIDs) == 0 {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "track_ids required"})
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.TrackIDs) == 0 {
+		writeCodedError(w, http.StatusBadRequest, domain.ErrUserTrackIDsRequired)
 		return
 	}
-
-	var trackIDs []byte
-	if err := h.db.QueryRowContext(r.Context(),
-		"SELECT track_ids FROM playlists WHERE id = $1 AND owner_id = $2", plID, userID).Scan(&trackIDs); err != nil {
-		writeCodedError(w, http.StatusNotFound, domain.ErrUserPlaylistNotFound)
-		return
-	}
-
-	var ids []string
-	json.Unmarshal(trackIDs, &ids)
-	existing := make(map[string]bool, len(ids))
-	for _, id := range ids {
-		existing[id] = true
-	}
-	var added []string
-	for _, id := range req.TrackIDs {
-		if !existing[id] {
-			ids = append(ids, id)
-			existing[id] = true
-			added = append(added, id)
-		}
-	}
-	updated, _ := json.Marshal(ids)
-
-	res, err := h.db.ExecContext(r.Context(),
-		"UPDATE playlists SET track_ids = $1, updated_at = NOW() WHERE id = $2 AND owner_id = $3",
-		updated, plID, userID)
-	if err != nil {
-		writeCodedError(w, http.StatusInternalServerError, domain.ErrUserQueryFailed)
-		return
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		writeCodedError(w, http.StatusNotFound, domain.ErrUserPlaylistNotFound)
-		return
-	}
-
-	h.awardPlaylistAdds(r.Context(), plID, userID, added)
-	writeJSON(w, http.StatusOK, map[string]string{"status": "added"})
+	h.appendPlaylistTracks(w, r, req.TrackIDs, false)
 }
 
-func (h *UserDataHandler) awardPlaylistAdds(ctx context.Context, plID, userID string, trackIDs []string) {
-	for _, id := range trackIDs {
-		if _, err := h.heatRepo.Award(ctx, id, userID,
-			domain.HeatEventPlaylistAdd, domain.HeatWeightPlaylistAdd,
-			domain.PlaylistDedupeKey(plID, id)); err != nil {
-			logger.Error("[heat] playlist award failed: %v", err)
-		}
-	}
-}
-
-func (h *UserDataHandler) RemoveTracksFromPlaylist(w http.ResponseWriter, r *http.Request) {
-	userID := middleware.GetUserID(r.Context())
-	plID := mux.Vars(r)["id"]
-
-	var req struct {
-		TrackIDs []string `json:"track_ids"`
-	}
-	json.NewDecoder(r.Body).Decode(&req)
-	if len(req.TrackIDs) == 0 {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "track_ids required"})
-		return
-	}
-
-	ctx := r.Context()
-	tx, err := h.db.BeginTx(ctx, nil)
-	if err != nil {
-		writeCodedError(w, http.StatusInternalServerError, domain.ErrUserQueryFailed)
-		return
-	}
-	defer tx.Rollback()
-	var trackIDs []byte
-	if err := tx.QueryRowContext(ctx,
-		"SELECT track_ids FROM playlists WHERE id = $1 AND owner_id = $2 FOR UPDATE", plID, userID).Scan(&trackIDs); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			writeCodedError(w, http.StatusNotFound, domain.ErrUserPlaylistNotFound)
-		} else {
-			writeCodedError(w, http.StatusInternalServerError, domain.ErrUserQueryFailed)
-		}
-		return
-	}
-
-	var ids []string
-	if err := json.Unmarshal(trackIDs, &ids); err != nil {
-		writeCodedError(w, http.StatusInternalServerError, domain.ErrUserQueryFailed)
-		return
-	}
-	removeSet := make(map[string]bool, len(req.TrackIDs))
-	for _, id := range req.TrackIDs {
-		removeSet[id] = true
-	}
-	filtered := make([]string, 0, len(ids))
-	var removed []string
+func (h *UserDataHandler) appendPlaylistTracks(w http.ResponseWriter, r *http.Request, ids []string, single bool) {
 	for _, id := range ids {
-		if !removeSet[id] {
-			filtered = append(filtered, id)
-		} else {
-			removed = append(removed, id)
-		}
-	}
-	updated, _ := json.Marshal(filtered)
-
-	_, err = tx.ExecContext(ctx,
-		"UPDATE playlists SET track_ids = $1, updated_at = NOW() WHERE id = $2 AND owner_id = $3",
-		updated, plID, userID)
-	if err != nil {
-		writeCodedError(w, http.StatusInternalServerError, domain.ErrUserQueryFailed)
-		return
-	}
-
-	if len(removed) > 0 {
-		keys := make([]string, len(removed))
-		for i, id := range removed {
-			keys[i] = domain.PlaylistDedupeKey(plID, id)
-		}
-		if err := h.heatRepo.ReverseManyTx(ctx, tx, keys); err != nil {
-			logger.Error("[heat] playlist reverse failed: %v", err)
-			writeCodedError(w, http.StatusInternalServerError, domain.ErrUserQueryFailed)
+		if strings.TrimSpace(id) == "" || strings.ContainsRune(id, 0) {
+			writeCodedError(w, http.StatusBadRequest, domain.ErrUserTrackNotFound)
 			return
 		}
 	}
-	if err := tx.Commit(); err != nil {
-		writeCodedError(w, http.StatusInternalServerError, domain.ErrUserQueryFailed)
+	changed, err := repository.NewPlaylistRepo(h.db).UpdateOwned(r.Context(), mux.Vars(r)["id"], middleware.GetUserID(r.Context()), repository.PlaylistChanges{
+		Tracks: func(current []string) []string { return repository.AppendPlaylistTracks(current, ids) },
+	})
+	if writePlaylistUpdateError(w, err) {
 		return
 	}
+	status := "added"
+	if single && !changed {
+		status = "already exists"
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": status})
+}
 
+func (h *UserDataHandler) RemoveTracksFromPlaylist(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		TrackIDs []string `json:"track_ids"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.TrackIDs) == 0 {
+		writeCodedError(w, http.StatusBadRequest, domain.ErrUserTrackIDsRequired)
+		return
+	}
+	remove := make(map[string]bool, len(req.TrackIDs))
+	for _, id := range req.TrackIDs {
+		remove[id] = true
+	}
+	_, err := repository.NewPlaylistRepo(h.db).UpdateOwned(r.Context(), mux.Vars(r)["id"], middleware.GetUserID(r.Context()), repository.PlaylistChanges{
+		Tracks: func(current []string) []string {
+			return slices.DeleteFunc(current, func(id string) bool { return remove[id] })
+		},
+	})
+	if writePlaylistUpdateError(w, err) {
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "removed"})
+}
+
+func writePlaylistUpdateError(w http.ResponseWriter, err error) bool {
+	switch {
+	case err == nil:
+		return false
+	case errors.Is(err, sql.ErrNoRows):
+		writeCodedError(w, http.StatusNotFound, domain.ErrUserPlaylistNotFound)
+	case errors.Is(err, repository.ErrPlaylistTrackUnavailable):
+		writeCodedError(w, http.StatusBadRequest, domain.ErrUserTrackNotFound)
+	default:
+		logger.Error("[playlist] update failed: %v", err)
+		writeCodedError(w, http.StatusInternalServerError, domain.ErrUserQueryFailed)
+	}
+	return true
 }
 
 // ---- Settings ----

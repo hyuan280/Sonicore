@@ -1,8 +1,6 @@
 import { create } from "zustand";
 import { api } from "../api/client";
-
-// Keep in sync with maxPlaylistCreationTracks in the create API.
-export const PLAYLIST_CREATION_BATCH_SIZE = 500;
+import { ERROR_CODES } from "../i18n/errorCodes";
 
 let listVersion = 0;
 let pendingLoad: Promise<boolean> | undefined;
@@ -15,6 +13,10 @@ export interface Playlist {
   created_at?: string;
 }
 
+export type PlaylistCreationError = "failed" | "duplicate" | "tooLarge" | "tracksUnavailable";
+export type PlaylistCreationResult =
+  { playlist: Playlist; error?: never } | { playlist?: never; error: PlaylistCreationError };
+
 interface PlaylistsState {
   list: Playlist[];
   loading: boolean;
@@ -22,8 +24,7 @@ interface PlaylistsState {
   // These never reject; they report failure via their return value so callers
   // can react without try/catch and without unhandled rejections.
   load: (force?: boolean) => Promise<boolean>;
-  create: (name: string, trackIds?: string[]) => Promise<Playlist | null>;
-  addCreationTracks: (playlist: Playlist, trackIds: string[]) => Promise<Playlist | null>;
+  create: (name: string, trackIds?: string[]) => Promise<PlaylistCreationResult>;
   remove: (id: string) => Promise<boolean>;
 }
 
@@ -61,48 +62,45 @@ export const usePlaylists = create<PlaylistsState>((set, get) => ({
   },
 
   create: async (name, trackIds) => {
-    let res;
+    let playlist: Playlist;
     try {
-      res = await api.user.createPlaylist(name, trackIds);
-      if (typeof res?.id !== "string" || !res.id.trim()) return null;
+      const res = await api.user.createPlaylist(name, trackIds && [...new Set(trackIds)]);
+      if (
+        typeof res?.id !== "string" ||
+        !res.id.trim() ||
+        typeof res.name !== "string" ||
+        !Array.isArray(res.track_ids)
+      ) {
+        throw new Error("Invalid playlist creation response");
+      }
+      playlist = {
+        id: res.id,
+        name: res.name,
+        track_ids: res.track_ids,
+        is_public: res.is_public,
+        created_at: res.created_at,
+      };
     } catch (err) {
+      const code = err instanceof Error && "code" in err ? err.code : undefined;
+      if (code === ERROR_CODES.TRACK_NOT_FOUND) return { error: "tracksUnavailable" };
+      if (err instanceof Error && "status" in err && err.status === 413)
+        return { error: "tooLarge" };
+      // A lost response can follow a successful commit. Keep the cache stale
+      // if the refresh also fails, so ordinary loads will try again.
+      listVersion++;
+      set({ loaded: false });
+      void get().load(true);
+      if (code === ERROR_CODES.PLAYLIST_NAME_EXISTS) return { error: "duplicate" };
       console.warn("[playlists] create failed", err);
-      return null;
+      return { error: "failed" };
     }
-    const playlist: Playlist = {
-      id: res.id,
-      name,
-      track_ids: [...new Set(trackIds)],
-      is_public: false,
-      created_at: new Date().toISOString(),
-    };
     listVersion++;
     // A concurrent GET may already have observed this playlist. Keep its
     // server-provided metadata and position in the list in that case.
     const existing = get().list.find((p) => p.id === playlist.id);
-    if (existing) return existing;
+    if (existing) return { playlist: existing };
     set((s) => ({ list: [...s.list, playlist] }));
-    return playlist;
-  },
-
-  addCreationTracks: async (playlist, trackIds) => {
-    try {
-      await api.user.addPlaylistCreationTracks(playlist.id, trackIds);
-    } catch (err) {
-      console.warn("[playlists] creation batch failed", err);
-      return null;
-    }
-    const merge = (current: Playlist) => ({
-      ...current,
-      track_ids: [...new Set([...(current.track_ids ?? []), ...trackIds])],
-    });
-    listVersion++;
-    const current = get().list.find((p) => p.id === playlist.id);
-    const updated = merge(current ?? playlist);
-    if (current) {
-      set((s) => ({ list: s.list.map((p) => (p.id === playlist.id ? updated : p)) }));
-    }
-    return updated;
+    return { playlist };
   },
 
   remove: async (id) => {

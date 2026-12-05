@@ -77,6 +77,7 @@ interface TrackTableProps {
   bulkBar?: boolean;
   extraBulkActions?: React.ReactNode | ((reportError: ReportActionError) => React.ReactNode);
   playlistFilter?: (pl: Playlist) => boolean;
+  currentPlaylistName?: string;
   page?: number;
   perPage?: number;
   total?: number;
@@ -109,6 +110,7 @@ export default function TrackTable({
   bulkBar = true,
   extraBulkActions,
   playlistFilter,
+  currentPlaylistName,
   page: extPage,
   perPage: extPerPage = 30,
   total: extTotal,
@@ -460,6 +462,7 @@ export default function TrackTable({
                             {t("trackTable.addToPlaylist")}
                           </p>
                           <PlaylistPicker
+                            currentPlaylistName={currentPlaylistName}
                             scrollPanel={bulkPlaylistPanel.scrollPanel}
                             allowAlreadyAdded
                             items={playlists.map((p) => ({
@@ -939,6 +942,7 @@ export default function TrackTable({
           writeFavorite={writeFavorites}
           onPlaylistChange={onBulkChange}
           playlistFilter={playlistFilter}
+          currentPlaylistName={currentPlaylistName}
           onClose={closeMenu}
         />
       )}

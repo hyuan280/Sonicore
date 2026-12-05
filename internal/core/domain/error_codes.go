@@ -81,21 +81,22 @@ const (
 // ---- user (300-399) ----
 
 const (
-	ErrUserNotFound         ErrorCode = 300
-	ErrUserWrongPassword    ErrorCode = 301
-	ErrUserHashFailed       ErrorCode = 302
-	ErrUserUpdatePassword   ErrorCode = 303
-	ErrUserClientMismatch   ErrorCode = 304
-	ErrUserSessionGenerate  ErrorCode = 305
-	ErrUserQueryFailed      ErrorCode = 306
-	ErrUserPlaylistNotFound ErrorCode = 307
-	ErrUserTrackIDRequired  ErrorCode = 308
-	ErrUserTrackIDsRequired ErrorCode = 309
-	ErrUserTrackNotFound    ErrorCode = 310
-	ErrUserAvatarTooLarge   ErrorCode = 311
-	ErrUserAvatarFormat     ErrorCode = 312
-	ErrUserAvatarRead       ErrorCode = 313
-	ErrUserAvatarUpdate     ErrorCode = 314
+	ErrUserNotFound           ErrorCode = 300
+	ErrUserWrongPassword      ErrorCode = 301
+	ErrUserHashFailed         ErrorCode = 302
+	ErrUserUpdatePassword     ErrorCode = 303
+	ErrUserClientMismatch     ErrorCode = 304
+	ErrUserSessionGenerate    ErrorCode = 305
+	ErrUserQueryFailed        ErrorCode = 306
+	ErrUserPlaylistNotFound   ErrorCode = 307
+	ErrUserTrackIDRequired    ErrorCode = 308
+	ErrUserTrackIDsRequired   ErrorCode = 309
+	ErrUserTrackNotFound      ErrorCode = 310
+	ErrUserAvatarTooLarge     ErrorCode = 311
+	ErrUserAvatarFormat       ErrorCode = 312
+	ErrUserAvatarRead         ErrorCode = 313
+	ErrUserAvatarUpdate       ErrorCode = 314
+	ErrUserPlaylistNameExists ErrorCode = 315
 )
 
 // ---- metadata (400-499) ----
@@ -309,6 +310,7 @@ var errorCodeKeys = map[ErrorCode]string{
 	ErrUserTrackIDRequired:      "TRACK_ID_REQUIRED",
 	ErrUserTrackIDsRequired:     "TRACK_IDS_REQUIRED",
 	ErrUserTrackNotFound:        "TRACK_NOT_FOUND",
+	ErrUserPlaylistNameExists:   "PLAYLIST_NAME_EXISTS",
 	ErrUserAvatarTooLarge:       "AVATAR_TOO_LARGE",
 	ErrUserAvatarFormat:         "AVATAR_INVALID_FORMAT",
 	ErrUserAvatarRead:           "AVATAR_READ_FAILED",
@@ -439,6 +441,7 @@ var errorCodeMessages = map[ErrorCode]string{
 	ErrUserTrackIDRequired:      "Track ID is required",
 	ErrUserTrackIDsRequired:     "Track IDs are required",
 	ErrUserTrackNotFound:        "Track not found",
+	ErrUserPlaylistNameExists:   "A playlist with this name already exists",
 	ErrUserAvatarTooLarge:       "Avatar must be at most 1MB",
 	ErrUserAvatarFormat:         "Avatar must be a JPEG, PNG or WebP image",
 	ErrUserAvatarRead:           "Failed to read avatar",

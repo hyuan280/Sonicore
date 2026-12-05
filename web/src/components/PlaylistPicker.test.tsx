@@ -2,7 +2,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { api } from "../api/client";
-import { PLAYLIST_CREATION_BATCH_SIZE, usePlaylists } from "../stores/playlists";
+import { usePlaylists, type Playlist } from "../stores/playlists";
 import { PlaylistPicker } from "./PlaylistPicker";
 
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
@@ -31,48 +31,74 @@ const button = (label: string) =>
 async function enterPlaylistName() {
   await act(async () => button("trackTable.createNewPlaylist").click());
   const name = container.querySelector("input")!;
-  await act(async () => {
-    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
-    setValue.call(name, "Road Trip");
-    name.dispatchEvent(new Event("input", { bubbles: true }));
-  });
+  await changePlaylistName(name, "Road Trip");
   return name;
 }
 
-it("retries a failed overflow batch without creating another playlist", async () => {
-  const create = vi.spyOn(api.user, "createPlaylist").mockResolvedValue({ id: "pl-1" });
-  const append = vi
-    .spyOn(api.user, "addPlaylistCreationTracks")
-    .mockRejectedValueOnce(new Error("batch failed"))
-    .mockResolvedValue({ id: "pl-1" });
-  const trackIds = Array.from({ length: PLAYLIST_CREATION_BATCH_SIZE + 1 }, (_, i) => `t-${i}`);
+async function changePlaylistName(name: HTMLInputElement, value: string) {
+  await act(async () => {
+    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    setValue.call(name, value);
+    name.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+}
+
+it("sends all tracks at once and only publishes the playlist after success", async () => {
+  const tracks = Array.from({ length: 501 }, (_, index) => `t-${index}`);
+  let finish!: (playlist: Playlist) => void;
+  const create = vi
+    .spyOn(api.user, "createPlaylist")
+    .mockReturnValue(new Promise((resolve) => (finish = resolve)));
   const onCreated = vi.fn();
   await act(async () => {
     root.render(
-      <PlaylistPicker items={[]} trackIds={trackIds} onAdd={vi.fn()} onCreated={onCreated} />,
+      <PlaylistPicker items={[]} trackIds={tracks} onAdd={vi.fn()} onCreated={onCreated} />,
     );
   });
   await enterPlaylistName();
   await act(async () => button("trackTable.add").click());
-  expect(create).toHaveBeenCalledWith("Road Trip", trackIds.slice(0, -1));
-  expect(append).toHaveBeenCalledWith("pl-1", trackIds.slice(-1));
-  expect(container.querySelector('[role="alert"]')?.textContent).toBe(
-    "trackTable.createPlaylistBatchFailed",
-  );
+  expect(create).toHaveBeenCalledExactlyOnceWith("Road Trip", tracks);
+  expect(usePlaylists.getState().list).toEqual([]);
   expect(onCreated).not.toHaveBeenCalled();
 
-  await act(async () => button("trackTable.add").click());
-  expect(create).toHaveBeenCalledTimes(1);
-  expect(append).toHaveBeenCalledTimes(2);
-  expect(append).toHaveBeenLastCalledWith("pl-1", trackIds.slice(-1));
+  await act(async () => finish({ id: "pl-1", name: "Road Trip", track_ids: tracks }));
   expect(onCreated).toHaveBeenCalledWith(
-    expect.objectContaining({ id: "pl-1", track_ids: trackIds }),
+    expect.objectContaining({ id: "pl-1", track_ids: tracks }),
   );
   expect(document.activeElement).toBe(button("trackTable.createNewPlaylist"));
 });
 
+it.each([
+  { items: [], currentPlaylistName: "Road Trip", message: "playlist.tracksAlreadyInSameName" },
+  { items: [], message: "playlist.nameExists" },
+  {
+    items: [{ id: "pl-1", name: "Road Trip", has: false }],
+    message: "playlist.nameExistsInPicker",
+  },
+])("shows $message for a duplicate name", async ({ items, currentPlaylistName, message }) => {
+  vi.spyOn(api.user, "createPlaylist").mockRejectedValue(
+    Object.assign(new Error("duplicate name"), { code: 315 }),
+  );
+  vi.spyOn(api.user, "playlists").mockResolvedValue({ items: [] });
+  await act(async () => {
+    root.render(
+      <PlaylistPicker
+        items={items}
+        currentPlaylistName={currentPlaylistName}
+        trackIds={["t-1"]}
+        onAdd={vi.fn()}
+        onCreated={vi.fn()}
+      />,
+    );
+  });
+  await enterPlaylistName();
+  await act(async () => button("trackTable.add").click());
+  expect(container.querySelector('[role="alert"]')?.textContent).toBe(message);
+});
+
 it("recovers from an empty create response and returns focus on cancel", async () => {
   vi.spyOn(api.user, "createPlaylist").mockResolvedValue(null);
+  vi.spyOn(api.user, "playlists").mockResolvedValue({ items: [] });
   await act(async () => {
     root.render(
       <PlaylistPicker menu items={[]} trackIds={["t-1"]} onAdd={vi.fn()} onCreated={vi.fn()} />,

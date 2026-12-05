@@ -77,7 +77,9 @@ describe("api client", () => {
     fetchMock.mockResolvedValue(jsonResponse({ ok: true }));
     await api.auth.login({ username: "u", password: "p" });
     const [, opts] = fetchMock.mock.calls[0] as [string, RequestInit];
-    expect(opts.headers).toEqual({ "Content-Type": "application/json" });
+    expect(Object.fromEntries(new Headers(opts.headers))).toEqual({
+      "content-type": "application/json",
+    });
   });
 
   it("adds bearer token when present", async () => {
@@ -86,7 +88,7 @@ describe("api client", () => {
     await api.auth.me();
     const [url, opts] = fetchMock.mock.calls[0] as [string, RequestInit];
     expect(url).toBe("/api/user/me");
-    expect((opts.headers as Record<string, string>).Authorization).toBe("Bearer tok123");
+    expect(new Headers(opts.headers).get("Authorization")).toBe("Bearer tok123");
   });
 
   it("sends content-type for requests without a body", async () => {
@@ -94,12 +96,30 @@ describe("api client", () => {
     fetchMock.mockResolvedValue(new Response(null, { status: 204 }));
     await api.auth.logout();
     const [, opts] = fetchMock.mock.calls[0] as [string, RequestInit];
-    expect(opts.headers).toEqual({ Authorization: "Bearer t", "Content-Type": "application/json" });
+    expect(Object.fromEntries(new Headers(opts.headers))).toEqual({
+      authorization: "Bearer t",
+      "content-type": "application/json",
+    });
   });
 
   it("returns parsed JSON on success", async () => {
     fetchMock.mockResolvedValue(jsonResponse({ items: [1, 2] }));
     await expect(api.user.playlists()).resolves.toEqual({ items: [1, 2] });
+  });
+
+  it("times out playlist creation even when fetch never settles", async () => {
+    vi.useFakeTimers();
+    try {
+      fetchMock.mockReturnValue(new Promise(() => {}));
+      const creation = api.user.createPlaylist("Mix", []);
+      const failure = expect(creation).rejects.toMatchObject({ name: "TimeoutError" });
+      const [, options] = fetchMock.mock.calls[0] as [string, RequestInit];
+      await vi.advanceTimersByTimeAsync(15_000);
+      await failure;
+      expect(options.signal?.aborted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("returns null on 204", async () => {
@@ -245,7 +265,7 @@ describe("api client", () => {
     expect(await blob!.text()).toBe("img");
     const [url, opts] = fetchMock.mock.calls[0] as [string, RequestInit];
     expect(url).toBe("/api/user/avatar");
-    expect((opts.headers as Record<string, string>).Authorization).toBe("Bearer t");
+    expect(new Headers(opts.headers).get("Authorization")).toBe("Bearer t");
   });
 
   it("preserves status and business code when downloading a cover preview", async () => {
