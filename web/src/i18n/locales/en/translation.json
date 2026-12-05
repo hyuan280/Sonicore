@@ -807,6 +807,12 @@
     "provider_middleware": "Middleware",
     "provider_plugin": "Plugin",
     "name": "Task name",
+    "names": {
+      "cover_cleanup": "Cover cache cleanup",
+      "transcode_cache_cleanup": "Transcode cache cleanup",
+      "auth_ratelimit_cleanup": "Login rate limiter cleanup",
+      "plugin_repo_sync": "Plugin repository sync"
+    },
     "status": "Status",
     "nextRun": "Next run",
     "actions": "Actions",

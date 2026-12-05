@@ -398,7 +398,7 @@ func New(cfg *config.Config) (*Server, error) {
 	authLimiter := middleware.NewRateLimiter(10, time.Minute)
 	if err := sched.Register(task.Spec{
 		ID: "cover_cleanup", Source: "system", Provider: "metadata",
-		Name: "封面缓存清理", Interval: 5 * time.Minute,
+		Name: "Cover cache cleanup", Interval: 5 * time.Minute,
 	}, func(ctx context.Context) error {
 		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
@@ -410,7 +410,7 @@ func New(cfg *config.Config) (*Server, error) {
 		ID:       "transcode_cache_cleanup",
 		Source:   "system",
 		Provider: "transcoder",
-		Name:     "转码缓存清理",
+		Name:     "Transcode cache cleanup",
 		Interval: 24 * time.Hour,
 	}, func(ctx context.Context) error {
 		return transcoder.CleanCacheOnce()
@@ -421,7 +421,7 @@ func New(cfg *config.Config) (*Server, error) {
 		ID:       "auth_ratelimit_cleanup",
 		Source:   "system",
 		Provider: "middleware",
-		Name:     "登录限流器清理",
+		Name:     "Login rate limiter cleanup",
 		Interval: 10 * time.Minute,
 	}, func(ctx context.Context) error {
 		authLimiter.CleanupOnce()
@@ -513,7 +513,7 @@ func New(cfg *config.Config) (*Server, error) {
 		ID:       "plugin_repo_sync",
 		Source:   "system",
 		Provider: "plugin",
-		Name:     "插件仓库同步",
+		Name:     "Plugin repository sync",
 		Interval: 6 * time.Hour,
 	}, syncAndReconcile); err != nil {
 		return nil, fmt.Errorf("register task plugin_repo_sync: %w", err)

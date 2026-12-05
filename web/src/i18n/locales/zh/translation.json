@@ -807,6 +807,12 @@
     "provider_middleware": "中间件",
     "provider_plugin": "插件",
     "name": "任务名称",
+    "names": {
+      "cover_cleanup": "封面缓存清理",
+      "transcode_cache_cleanup": "转码缓存清理",
+      "auth_ratelimit_cleanup": "登录限流器清理",
+      "plugin_repo_sync": "插件仓库同步"
+    },
     "status": "任务状态",
     "nextRun": "下一次执行时间",
     "actions": "操作",

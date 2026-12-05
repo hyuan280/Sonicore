@@ -178,6 +178,10 @@ export default function TasksPage() {
               {tasks.map((task) => {
                 const runBusy = runBusyIds.has(task.id);
                 const toggleBusy = toggleBusyIds.has(task.id);
+                const name =
+                  task.source === "system"
+                    ? t(`tasks.names.${task.id}`, { defaultValue: task.name })
+                    : task.name;
                 return (
                   <tr key={task.id} className="border-t border-zinc-800 hover:bg-zinc-900/50">
                     <td className="px-4 py-3 text-zinc-400 text-left">
@@ -187,7 +191,7 @@ export default function TasksPage() {
                       <ProviderLabel value={task.provider} />
                     </td>
                     <td className="pl-8 pr-4 py-3 text-left">
-                      <div className="font-medium">{task.name}</div>
+                      <div className="font-medium">{name}</div>
                       <div className="text-xs text-zinc-500">ID: {task.id}</div>
                     </td>
                     <td className="px-4 py-3 text-left">
