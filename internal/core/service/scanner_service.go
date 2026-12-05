@@ -404,11 +404,11 @@ func (s *ScannerService) StartScan(ctx context.Context, libraryID string, mode s
 	s.mu.Lock()
 	if s.deleting[libraryID] {
 		s.mu.Unlock()
-		return fmt.Errorf("library %s is being deleted", libraryID)
+		return ErrLibraryDeleting
 	}
 	if _, running := s.activeScan[libraryID]; running {
 		s.mu.Unlock()
-		return fmt.Errorf("scan already running for library %s", libraryID)
+		return ErrLibraryScanRunning
 	}
 	if s.editingLibraries[libraryID] || s.editingLibraries[""] {
 		s.mu.Unlock()
@@ -443,7 +443,11 @@ func (s *ScannerService) StartScan(ctx context.Context, libraryID string, mode s
 	return nil
 }
 
-var ErrLibraryEditing = errors.New("library metadata is being edited")
+var (
+	ErrLibraryEditing     = errors.New("library metadata is being edited")
+	ErrLibraryDeleting    = errors.New("library is being deleted")
+	ErrLibraryScanRunning = errors.New("library scan is already running")
+)
 
 // TryBeginLibraryEdit reserves a library until the caller finishes its write.
 // An empty ID reserves a shared operation with no single target library.

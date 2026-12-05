@@ -2,6 +2,7 @@ import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
 import { api } from "./client";
 import { beginLoginSession, clearLoginSession } from "./loginSession";
 import { hasPendingFavoriteWrites } from "./favoriteWrites";
+import { ERROR_CODES } from "../i18n/errorCodes";
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -269,15 +270,26 @@ describe("api client", () => {
   });
 
   it("preserves status and business code when downloading a cover preview", async () => {
+    const error = "The cover preview has expired. Fetch it again.";
     vi.mocked(fetch).mockResolvedValueOnce(
-      new Response(JSON.stringify({ code: 403 }), { status: 404 }),
+      jsonResponse({ code: ERROR_CODES.COVER_PREVIEW_EXPIRED, error }, 404),
     );
     await expect(api.data.coverPreview("track", "preview")).rejects.toMatchObject({
       status: 404,
-      code: 403,
+      code: ERROR_CODES.COVER_PREVIEW_EXPIRED,
+      error,
+      message: error,
     });
     vi.mocked(fetch).mockResolvedValueOnce(new Response("not found", { status: 404 }));
     await expect(api.data.coverPreview("track", "preview")).rejects.toMatchObject({ status: 404 });
+  });
+
+  it("preserves the HTTP status when a gateway returns a null JSON error body", async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse(null, 503));
+    await expect(api.admin.systemWarnings(true)).rejects.toMatchObject({
+      status: 503,
+      message: "Service Unavailable",
+    });
   });
 
   it("getAvatar returns null on 404", async () => {

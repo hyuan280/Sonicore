@@ -202,7 +202,7 @@ func (h *JukeboxHandler) List(w http.ResponseWriter, r *http.Request) {
 	list, err := h.jukeboxRepo.List(r.Context())
 	if err != nil {
 		logger.Error("[jukebox] List failed: %v", err)
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		writeCodedError(w, http.StatusInternalServerError, domain.ErrInternal)
 		return
 	}
 
@@ -242,11 +242,11 @@ func (h *JukeboxHandler) Create(w http.ResponseWriter, r *http.Request) {
 		DeviceConfigID string `json:"device_config_id"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
+		writeCodedError(w, http.StatusBadRequest, domain.ErrInvalidBody)
 		return
 	}
 	if req.Name == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "name is required"})
+		writeCodedError(w, http.StatusBadRequest, domain.ErrJbxNameRequired)
 		return
 	}
 
@@ -260,12 +260,12 @@ func (h *JukeboxHandler) Create(w http.ResponseWriter, r *http.Request) {
 	if req.DeviceConfigID != "" {
 		devCfg, err := h.audioDeviceRepo.GetByID(r.Context(), req.DeviceConfigID)
 		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "device config not found"})
+			writeCodedError(w, http.StatusBadRequest, domain.ErrJbxDeviceNotFound)
 			return
 		}
 		// check if already bound
 		if bound, _ := h.audioDeviceRepo.GetBoundJukebox(r.Context(), req.DeviceConfigID); bound != "" {
-			writeJSON(w, http.StatusConflict, map[string]string{"error": "device already bound to another jukebox"})
+			writeCodedError(w, http.StatusConflict, domain.ErrJbxDeviceBound)
 			return
 		}
 		j.DeviceConfigID = req.DeviceConfigID
@@ -281,7 +281,8 @@ func (h *JukeboxHandler) Create(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := h.jukeboxRepo.Create(r.Context(), j); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		logger.Error("[jukebox] Create failed: %v", err)
+		writeCodedError(w, http.StatusInternalServerError, domain.ErrJbxCreateFailed)
 		return
 	}
 
@@ -298,7 +299,7 @@ func (h *JukeboxHandler) Get(w http.ResponseWriter, r *http.Request) {
 	id := mux.Vars(r)["id"]
 	j, err := h.jukeboxRepo.GetByID(r.Context(), id)
 	if err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+		writeCodedError(w, http.StatusNotFound, domain.ErrJbxNotFound)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{
@@ -316,7 +317,7 @@ func (h *JukeboxHandler) Update(w http.ResponseWriter, r *http.Request) {
 	id := mux.Vars(r)["id"]
 	j, err := h.jukeboxRepo.GetByID(r.Context(), id)
 	if err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+		writeCodedError(w, http.StatusNotFound, domain.ErrJbxNotFound)
 		return
 	}
 
@@ -325,7 +326,7 @@ func (h *JukeboxHandler) Update(w http.ResponseWriter, r *http.Request) {
 		DeviceID *string `json:"device_id"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
+		writeCodedError(w, http.StatusBadRequest, domain.ErrInvalidBody)
 		return
 	}
 	if req.Name != nil {
@@ -342,7 +343,8 @@ func (h *JukeboxHandler) Update(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := h.jukeboxRepo.Update(r.Context(), j); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		logger.Error("[jukebox] Update failed: %v", err)
+		writeCodedError(w, http.StatusInternalServerError, domain.ErrJbxUpdateFailed)
 		return
 	}
 
@@ -357,7 +359,8 @@ func (h *JukeboxHandler) Update(w http.ResponseWriter, r *http.Request) {
 func (h *JukeboxHandler) Delete(w http.ResponseWriter, r *http.Request) {
 	id := mux.Vars(r)["id"]
 	if err := h.jukeboxRepo.Delete(r.Context(), id); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		logger.Error("[jukebox] Delete failed: %v", err)
+		writeCodedError(w, http.StatusInternalServerError, domain.ErrJbxDeleteFailed)
 		return
 	}
 	h.manager.Remove(id)
@@ -372,7 +375,7 @@ func (h *JukeboxHandler) Delete(w http.ResponseWriter, r *http.Request) {
 func (h *JukeboxHandler) Status(w http.ResponseWriter, r *http.Request) {
 	eng, err := h.ensureEngine(r.Context(), mux.Vars(r)["id"])
 	if err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "jukebox not found"})
+		writeCodedError(w, http.StatusNotFound, domain.ErrJbxNotFound)
 		return
 	}
 	writeJSON(w, http.StatusOK, eng.Status())
@@ -384,13 +387,13 @@ func (h *JukeboxHandler) Play(w http.ResponseWriter, r *http.Request) {
 
 	eng, err := h.ensureEngine(r.Context(), id)
 	if err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "jukebox not found"})
+		writeCodedError(w, http.StatusNotFound, domain.ErrJbxNotFound)
 		return
 	}
 
 	track, err := h.trackRepo.FindByID(r.Context(), trackID)
 	if err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "track not found"})
+		writeCodedError(w, http.StatusNotFound, domain.ErrUserTrackNotFound)
 		return
 	}
 
@@ -406,7 +409,8 @@ func (h *JukeboxHandler) Play(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := eng.Play(track.ID, info); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		logger.Error("[jukebox] Play failed: %v", err)
+		writeCodedError(w, http.StatusInternalServerError, domain.ErrInternal)
 		return
 	}
 
@@ -416,7 +420,7 @@ func (h *JukeboxHandler) Play(w http.ResponseWriter, r *http.Request) {
 func (h *JukeboxHandler) Stop(w http.ResponseWriter, r *http.Request) {
 	eng, err := h.ensureEngine(r.Context(), mux.Vars(r)["id"])
 	if err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "jukebox not found"})
+		writeCodedError(w, http.StatusNotFound, domain.ErrJbxNotFound)
 		return
 	}
 	eng.Stop()
@@ -426,7 +430,7 @@ func (h *JukeboxHandler) Stop(w http.ResponseWriter, r *http.Request) {
 func (h *JukeboxHandler) Next(w http.ResponseWriter, r *http.Request) {
 	eng, err := h.ensureEngine(r.Context(), mux.Vars(r)["id"])
 	if err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "jukebox not found"})
+		writeCodedError(w, http.StatusNotFound, domain.ErrJbxNotFound)
 		return
 	}
 	eng.Next()
@@ -436,7 +440,7 @@ func (h *JukeboxHandler) Next(w http.ResponseWriter, r *http.Request) {
 func (h *JukeboxHandler) Prev(w http.ResponseWriter, r *http.Request) {
 	eng, err := h.ensureEngine(r.Context(), mux.Vars(r)["id"])
 	if err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "jukebox not found"})
+		writeCodedError(w, http.StatusNotFound, domain.ErrJbxNotFound)
 		return
 	}
 	eng.Prev()
@@ -446,14 +450,14 @@ func (h *JukeboxHandler) Prev(w http.ResponseWriter, r *http.Request) {
 func (h *JukeboxHandler) Volume(w http.ResponseWriter, r *http.Request) {
 	eng, err := h.ensureEngine(r.Context(), mux.Vars(r)["id"])
 	if err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "jukebox not found"})
+		writeCodedError(w, http.StatusNotFound, domain.ErrJbxNotFound)
 		return
 	}
 	var req struct {
 		Volume float64 `json:"volume"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
+		writeCodedError(w, http.StatusBadRequest, domain.ErrInvalidBody)
 		return
 	}
 	eng.SetVolume(req.Volume)
@@ -464,14 +468,14 @@ func (h *JukeboxHandler) PlayMode(w http.ResponseWriter, r *http.Request) {
 	id := mux.Vars(r)["id"]
 	eng, err := h.ensureEngine(r.Context(), id)
 	if err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "jukebox not found"})
+		writeCodedError(w, http.StatusNotFound, domain.ErrJbxNotFound)
 		return
 	}
 	var req struct {
 		Mode string `json:"mode"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
+		writeCodedError(w, http.StatusBadRequest, domain.ErrInvalidBody)
 		return
 	}
 	eng.SetPlayMode(player.PlayMode(req.Mode))
@@ -493,7 +497,7 @@ func (h *JukeboxHandler) Queue(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet:
 		eng, err := h.ensureEngine(r.Context(), id)
 		if err != nil {
-			writeJSON(w, http.StatusNotFound, map[string]string{"error": "jukebox not found"})
+			writeCodedError(w, http.StatusNotFound, domain.ErrJbxNotFound)
 			return
 		}
 		writeJSON(w, http.StatusOK, eng.Status())
@@ -501,7 +505,7 @@ func (h *JukeboxHandler) Queue(w http.ResponseWriter, r *http.Request) {
 	case http.MethodPost:
 		eng, err := h.ensureEngine(r.Context(), id)
 		if err != nil {
-			writeJSON(w, http.StatusNotFound, map[string]string{"error": "jukebox not found"})
+			writeCodedError(w, http.StatusNotFound, domain.ErrJbxNotFound)
 			return
 		}
 
@@ -510,7 +514,7 @@ func (h *JukeboxHandler) Queue(w http.ResponseWriter, r *http.Request) {
 			PlayNow  bool     `json:"play_now"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
+			writeCodedError(w, http.StatusBadRequest, domain.ErrInvalidBody)
 			return
 		}
 		eng.AddToQueue(req.TrackIDs)
@@ -523,21 +527,21 @@ func (h *JukeboxHandler) Queue(w http.ResponseWriter, r *http.Request) {
 	case http.MethodDelete:
 		eng, err := h.ensureEngine(r.Context(), id)
 		if err != nil {
-			writeJSON(w, http.StatusNotFound, map[string]string{"error": "jukebox not found"})
+			writeCodedError(w, http.StatusNotFound, domain.ErrJbxNotFound)
 			return
 		}
 		eng.ClearQueue()
 		writeJSON(w, http.StatusOK, eng.Status())
 
 	default:
-		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		writeCodedError(w, http.StatusMethodNotAllowed, domain.ErrJbxMethodNotAllowed)
 	}
 }
 
 func (h *JukeboxHandler) RemoveFromQueue(w http.ResponseWriter, r *http.Request) {
 	eng, err := h.ensureEngine(r.Context(), mux.Vars(r)["id"])
 	if err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "jukebox not found"})
+		writeCodedError(w, http.StatusNotFound, domain.ErrJbxNotFound)
 		return
 	}
 	idxStr := mux.Vars(r)["index"]
@@ -549,7 +553,7 @@ func (h *JukeboxHandler) RemoveFromQueue(w http.ResponseWriter, r *http.Request)
 func (h *JukeboxHandler) Shuffle(w http.ResponseWriter, r *http.Request) {
 	eng, err := h.ensureEngine(r.Context(), mux.Vars(r)["id"])
 	if err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "jukebox not found"})
+		writeCodedError(w, http.StatusNotFound, domain.ErrJbxNotFound)
 		return
 	}
 	eng.Shuffle()
@@ -559,7 +563,7 @@ func (h *JukeboxHandler) Shuffle(w http.ResponseWriter, r *http.Request) {
 func (h *JukeboxHandler) SetQueue(w http.ResponseWriter, r *http.Request) {
 	eng, err := h.ensureEngine(r.Context(), mux.Vars(r)["id"])
 	if err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "jukebox not found"})
+		writeCodedError(w, http.StatusNotFound, domain.ErrJbxNotFound)
 		return
 	}
 
@@ -567,7 +571,7 @@ func (h *JukeboxHandler) SetQueue(w http.ResponseWriter, r *http.Request) {
 		TrackIDs []string `json:"track_ids"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
+		writeCodedError(w, http.StatusBadRequest, domain.ErrInvalidBody)
 		return
 	}
 	eng.SetQueue(req.TrackIDs)
@@ -587,7 +591,7 @@ func (h *JukeboxHandler) UpdateSettings(w http.ResponseWriter, r *http.Request) 
 		PathMapping map[string]string `json:"path_mapping"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
+		writeCodedError(w, http.StatusBadRequest, domain.ErrInvalidBody)
 		return
 	}
 
@@ -599,7 +603,8 @@ func (h *JukeboxHandler) UpdateSettings(w http.ResponseWriter, r *http.Request) 
 	}
 
 	if err := h.jukeboxRepo.UpdateSettings(r.Context(), id, req.PathMapping); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		logger.Error("[jukebox] Update settings failed: %v", err)
+		writeCodedError(w, http.StatusInternalServerError, domain.ErrJbxUpdateFailed)
 		return
 	}
 
@@ -615,7 +620,8 @@ func (h *JukeboxHandler) UpdateSettings(w http.ResponseWriter, r *http.Request) 
 func (h *JukeboxHandler) ListDeviceConfigs(w http.ResponseWriter, r *http.Request) {
 	list, err := h.audioDeviceRepo.List(r.Context())
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		logger.Error("[jukebox] List device configs failed: %v", err)
+		writeCodedError(w, http.StatusInternalServerError, domain.ErrJbxListDevicesFailed)
 		return
 	}
 	if list == nil {
@@ -643,7 +649,8 @@ func (h *JukeboxHandler) ListDeviceConfigs(w http.ResponseWriter, r *http.Reques
 func (h *JukeboxHandler) ListAvailableDeviceConfigs(w http.ResponseWriter, r *http.Request) {
 	list, err := h.audioDeviceRepo.ListAvailable(r.Context())
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		logger.Error("[jukebox] List available device configs failed: %v", err)
+		writeCodedError(w, http.StatusInternalServerError, domain.ErrJbxListDevicesFailed)
 		return
 	}
 	if list == nil {
@@ -661,11 +668,15 @@ func (h *JukeboxHandler) CreateDeviceConfig(w http.ResponseWriter, r *http.Reque
 		Config     map[string]string `json:"config"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
+		writeCodedError(w, http.StatusBadRequest, domain.ErrInvalidBody)
 		return
 	}
-	if req.Name == "" || req.DeviceID == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "name and device_id required"})
+	if req.Name == "" {
+		writeCodedError(w, http.StatusBadRequest, domain.ErrLibNameRequired)
+		return
+	}
+	if req.DeviceID == "" {
+		writeCodedError(w, http.StatusBadRequest, domain.ErrJbxDeviceIDRequired)
 		return
 	}
 	if req.DeviceType == "" {
@@ -688,7 +699,8 @@ func (h *JukeboxHandler) CreateDeviceConfig(w http.ResponseWriter, r *http.Reque
 	}
 
 	if err := h.audioDeviceRepo.Create(r.Context(), d); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		logger.Error("[jukebox] Create device config failed: %v", err)
+		writeCodedError(w, http.StatusInternalServerError, domain.ErrInternal)
 		return
 	}
 	writeJSON(w, http.StatusCreated, d)
@@ -698,7 +710,7 @@ func (h *JukeboxHandler) UpdateDeviceConfig(w http.ResponseWriter, r *http.Reque
 	id := mux.Vars(r)["id"]
 	d, err := h.audioDeviceRepo.GetByID(r.Context(), id)
 	if err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+		writeCodedError(w, http.StatusNotFound, domain.ErrJbxDeviceNotFound)
 		return
 	}
 
@@ -710,7 +722,7 @@ func (h *JukeboxHandler) UpdateDeviceConfig(w http.ResponseWriter, r *http.Reque
 		Config     map[string]string `json:"config"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
+		writeCodedError(w, http.StatusBadRequest, domain.ErrInvalidBody)
 		return
 	}
 	if req.Name != nil {
@@ -730,7 +742,8 @@ func (h *JukeboxHandler) UpdateDeviceConfig(w http.ResponseWriter, r *http.Reque
 	}
 
 	if err := h.audioDeviceRepo.Update(r.Context(), d); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		logger.Error("[jukebox] Update device config failed: %v", err)
+		writeCodedError(w, http.StatusInternalServerError, domain.ErrInternal)
 		return
 	}
 	writeJSON(w, http.StatusOK, d)
@@ -741,19 +754,20 @@ func (h *JukeboxHandler) DeleteDeviceConfig(w http.ResponseWriter, r *http.Reque
 	boundJbx, err := h.audioDeviceRepo.GetBoundJukebox(r.Context(), id)
 	if err == nil && boundJbx != "" {
 		var jbxName string
-		h.jukeboxRepo.GetByID(r.Context(), boundJbx)
 		// try to get name
 		if jbx, err := h.jukeboxRepo.GetByID(r.Context(), boundJbx); err == nil {
 			jbxName = jbx.Name
 		}
-		writeJSON(w, http.StatusConflict, map[string]string{
-			"error":   "device is bound to jukebox",
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error":   domain.ErrJbxDeviceIsBound.DefaultMessage(),
+			"code":    domain.ErrJbxDeviceIsBound,
 			"jukebox": jbxName,
 		})
 		return
 	}
 	if err := h.audioDeviceRepo.Delete(r.Context(), id); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		logger.Error("[jukebox] Delete device config failed: %v", err)
+		writeCodedError(w, http.StatusInternalServerError, domain.ErrInternal)
 		return
 	}
 	writeJSON(w, http.StatusNoContent, nil)

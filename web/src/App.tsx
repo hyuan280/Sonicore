@@ -424,6 +424,7 @@ function AppLayout({
     identity: string;
     warnings: SystemWarning[];
     failed: boolean;
+    error?: unknown;
   } | null>(null);
   const [loading, setLoading] = useState(false);
   const checkCount = check?.identity === warningIdentity ? check?.count : undefined;
@@ -444,12 +445,13 @@ function AppLayout({
           setResult({ identity: warningIdentity, warnings: result, failed: false });
         }
       })
-      .catch(() => {
+      .catch((error: unknown) => {
         if (!controller.signal.aborted) {
           setResult((prev) => ({
             identity: warningIdentity,
             warnings: prev?.identity === warningIdentity ? prev.warnings : [],
             failed: true,
+            error,
           }));
         }
       })
@@ -465,6 +467,7 @@ function AppLayout({
         warnings: current?.warnings ?? [],
         loading: !!warningIdentity && (loading || !current),
         failed: current?.failed ?? false,
+        error: current?.error,
         refresh: () => {
           if (!warningIdentity) return;
           setLoading(true);

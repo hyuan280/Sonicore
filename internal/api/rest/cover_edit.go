@@ -234,7 +234,7 @@ func (h *CoverHandler) CreatePreview(w http.ResponseWriter, r *http.Request) {
 	}
 	id, release, err := h.previews.reserve(user, track.ID, source, fingerprint)
 	if errors.Is(err, errCoverPreviewsFull) {
-		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "Too many cover previews"})
+		writeCodedError(w, http.StatusTooManyRequests, domain.ErrCoverPreviewBusy)
 		return
 	}
 	if id != "" {
@@ -251,15 +251,15 @@ func (h *CoverHandler) CreatePreview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if errors.Is(err, metadata.ErrCoverTooLarge) {
-		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "Cover image is too large"})
+		writeCodedError(w, http.StatusRequestEntityTooLarge, domain.ErrCoverTooLarge)
 		return
 	}
 	if errors.Is(err, metadata.ErrInvalidCover) {
-		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "Invalid cover image"})
+		writeCodedError(w, http.StatusUnprocessableEntity, domain.ErrCoverInvalidImage)
 		return
 	}
 	if errors.Is(err, metadata.ErrNoCover) {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "No cover from this source"})
+		writeCodedError(w, http.StatusNotFound, domain.ErrCoverSourceMissing)
 		return
 	}
 	if err != nil {
@@ -314,7 +314,7 @@ func (h *CoverHandler) GetPreview(w http.ResponseWriter, r *http.Request) {
 	id := mux.Vars(r)["previewId"]
 	file, _, err := h.previews.open(id, middleware.GetUserID(r.Context()), track.ID, metadata.NetworkCoverFingerprint(track))
 	if err != nil {
-		http.NotFound(w, r)
+		writeCodedError(w, http.StatusNotFound, domain.ErrCoverPreviewExpired)
 		return
 	}
 	defer file.Close()
@@ -340,7 +340,7 @@ func (h *CoverHandler) SaveCover(w http.ResponseWriter, r *http.Request) {
 		defer func() { <-h.saveSlots }()
 	default:
 		w.Header().Set("Retry-After", "2")
-		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "Too many cover saves"})
+		writeCodedError(w, http.StatusTooManyRequests, domain.ErrCoverSaveBusy)
 		return
 	}
 	var data []byte
@@ -351,7 +351,7 @@ func (h *CoverHandler) SaveCover(w http.ResponseWriter, r *http.Request) {
 		fingerprint = metadata.NetworkCoverFingerprint(track)
 		file, previewSource, openErr := h.previews.open(previewID, middleware.GetUserID(r.Context()), track.ID, fingerprint)
 		if openErr != nil {
-			writeJSON(w, http.StatusGone, map[string]string{"error": "Cover preview expired"})
+			writeCodedError(w, http.StatusGone, domain.ErrCoverPreviewExpired)
 			return
 		}
 		defer file.Close()
@@ -368,11 +368,11 @@ func (h *CoverHandler) SaveCover(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if errors.Is(err, metadata.ErrCoverTooLarge) {
-			writeCodedError(w, http.StatusRequestEntityTooLarge, domain.ErrInvalidBody)
+			writeCodedError(w, http.StatusRequestEntityTooLarge, domain.ErrCoverTooLarge)
 			return
 		}
 		if errors.Is(err, metadata.ErrInvalidCover) {
-			writeCodedError(w, http.StatusBadRequest, domain.ErrInvalidBody)
+			writeCodedError(w, http.StatusBadRequest, domain.ErrCoverInvalidImage)
 			return
 		}
 	}
@@ -400,7 +400,7 @@ func (h *CoverHandler) SaveCover(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if errors.Is(err, metadata.ErrStaleCoverPreview) {
-		writeJSON(w, http.StatusGone, map[string]string{"error": "Cover preview expired"})
+		writeCodedError(w, http.StatusGone, domain.ErrCoverPreviewExpired)
 		return
 	}
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {

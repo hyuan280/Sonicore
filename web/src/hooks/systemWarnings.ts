@@ -5,6 +5,7 @@ export const SystemWarningsContext = createContext<{
   warnings: SystemWarning[];
   loading: boolean;
   failed: boolean;
+  error?: unknown;
   refresh: () => void;
 }>({ warnings: [], loading: false, failed: false, refresh: () => {} });
 

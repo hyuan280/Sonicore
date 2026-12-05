@@ -6,11 +6,13 @@ import { useJukebox } from "../stores/jukebox";
 import { api } from "../api/client";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
+import { translateApiError } from "../i18n/errorCodes";
 import { Plus, Loader2, Turntable, ChevronRight, Trash2, Shield, X } from "lucide-react";
 
 export default function JukeboxPage() {
   const { t } = useTranslation();
-  const { list, loading, loadList, create, delete: delJbx } = useJukebox();
+  const { list, loading, listError, loadList, create, delete: delJbx } = useJukebox();
+  const [deleteError, setDeleteError] = useState<unknown>();
   const [showCreate, setShowCreate] = useState(false);
   const role = localStorage.getItem("role");
   const isAdmin = role === "admin" || role === "super_admin";
@@ -18,8 +20,13 @@ export default function JukeboxPage() {
   const [searchQ, setSearchQ] = useState("");
 
   const handleDelete = async (id: string) => {
-    await delJbx(id);
-    setDelId(null);
+    setDeleteError(undefined);
+    try {
+      await delJbx(id);
+      setDelId(null);
+    } catch (err) {
+      setDeleteError(err);
+    }
   };
 
   useEffect(() => {
@@ -65,7 +72,18 @@ export default function JukeboxPage() {
         </div>
       )}
 
-      {!loading && filtered.length === 0 && (
+      {listError != null && (
+        <p role="alert" className="text-sm text-red-400">
+          {translateApiError(t, listError)}
+        </p>
+      )}
+      {deleteError != null && (
+        <p role="alert" className="text-sm text-red-400">
+          {translateApiError(t, deleteError)}
+        </p>
+      )}
+
+      {!loading && listError == null && filtered.length === 0 && (
         <div className="text-center py-20 text-zinc-500">
           <Turntable className="w-12 h-12 mx-auto mb-3 opacity-30" />
           <p>{t("jukebox.noJukeboxes")}</p>
@@ -153,6 +171,7 @@ function CreateModal({
   const [configId, setConfigId] = useState("");
   const [devices, setDevices] = useState<any[]>([]);
   const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<unknown>();
 
   useEffect(() => {
     api.jukebox
@@ -161,14 +180,17 @@ function CreateModal({
         setDevices(d.devices || []);
         if (d.devices?.length > 0) setConfigId(d.devices[0].id);
       })
-      .catch(() => {});
+      .catch(setError);
   }, []);
 
   const handleCreate = async () => {
     if (!name.trim() || !configId) return;
     setSubmitting(true);
+    setError(undefined);
     try {
       await onCreate(name.trim(), configId);
+    } catch (err) {
+      setError(err);
     } finally {
       setSubmitting(false);
     }
@@ -184,6 +206,11 @@ function CreateModal({
         onClick={(e) => e.stopPropagation()}
       >
         <h2 className="text-lg font-bold mb-4">{t("jukebox.createJukebox")}</h2>
+        {error != null && (
+          <p role="alert" className="mb-4 text-sm text-red-400">
+            {translateApiError(t, error)}
+          </p>
+        )}
         <div className="space-y-4">
           <div>
             <label className="text-sm text-zinc-400 block mb-1">{t("jukebox.name")}</label>

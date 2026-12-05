@@ -434,9 +434,6 @@
     "saveFailed": "无法保存封面，请重试。",
     "expired": "封面预览已过期，请重新获取。",
     "trackMissing": "曲目已不存在，请刷新列表。",
-    "previewBusy": "封面预览请求过多，请稍后再试。",
-    "previewTooLarge": "封面超过文件大小或像素尺寸限制。",
-    "invalidPreview": "获取到的封面图片无效或无法解码。",
     "savedPreviewFailed": "封面已保存，但无法加载新封面的预览。",
     "noCover": "无封面",
     "retry": "重试",
@@ -603,7 +600,13 @@
       "LYRICS_TRACK_ID_REQUIRED": "缺少曲目 ID",
       "LYRICS_UPDATE_OFFSET_FAILED": "更新歌词偏移失败",
       "LYRICS_INVALID_CONTENT": "歌词不能为空，且不得超过 256 KiB",
-      "LYRICS_SOURCE_MISSING": "该来源的歌词已不可用"
+      "LYRICS_SOURCE_MISSING": "该来源的歌词已不可用",
+      "COVER_PREVIEW_BUSY": "封面预览请求过多，请稍后重试。",
+      "COVER_TOO_LARGE": "封面的文件大小或尺寸超过限制。",
+      "COVER_INVALID_IMAGE": "封面图片无效或无法解码。",
+      "COVER_SOURCE_MISSING": "此来源没有可用封面。",
+      "COVER_PREVIEW_EXPIRED": "封面预览已过期，请重新获取。",
+      "COVER_SAVE_BUSY": "封面保存请求过多，请稍后重试。"
     },
     "jukebox": {
       "DEVICE_NOT_FOUND": "未找到设备配置",
@@ -651,7 +654,10 @@
       "ADMIN_ENCRYPT_SECRET_FAILED": "加密密钥失败",
       "ADMIN_TOKEN_CONFLICT": "无法同时设置和清除 Token",
       "ADMIN_SETTINGS_CATEGORY_REQUIRED": "缺少设置分类",
-      "ADMIN_LOAD_SETTINGS_FAILED": "加载设置失败"
+      "ADMIN_LOAD_SETTINGS_FAILED": "加载设置失败",
+      "SYSTEM_CHECK_BUSY": "系统检查正在进行，请稍后重试。",
+      "SYSTEM_CHECK_TIMEOUT": "系统检查超时。",
+      "SYSTEM_CHECK_FAILED": "无法完成系统检查。"
     },
     "download": {
       "DOWNLOAD_URL_REQUIRED": "URL 不能为空",

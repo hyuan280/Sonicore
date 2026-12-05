@@ -401,7 +401,8 @@ func transcodeAndStream(w http.ResponseWriter, filePath, quality, dstPath string
 		cancel()
 		stderrText := <-stderrDone
 		_ = cmd.Wait()
-		http.Error(w, fmt.Sprintf("ffmpeg failed: %s", takeLast(stderrText, 500)), http.StatusInternalServerError)
+		logger.Error("[transcoder] ffmpeg failed: %s", takeLast(stderrText, 500))
+		http.Error(w, "transcoding error", http.StatusInternalServerError)
 		return err
 	}
 
@@ -484,7 +485,7 @@ func transcodeStream(ctx context.Context, w http.ResponseWriter, filePath, quali
 		if stderrText != "" {
 			logger.Error("[transcoder] ffmpeg error: %s", stderrText)
 		}
-		http.Error(w, fmt.Sprintf("ffmpeg failed: %s", takeLast(stderrText, 200)), http.StatusInternalServerError)
+		http.Error(w, "transcoding error", http.StatusInternalServerError)
 		return
 	}
 

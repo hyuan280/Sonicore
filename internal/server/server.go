@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -171,7 +172,7 @@ func systemWarningsHandlerWithTimeout(initial []config.SystemWarning, check func
 		w.Header().Set("Cache-Control", "no-store")
 		if r.Method == http.MethodPost {
 			if !checkingWarnings.CompareAndSwap(false, true) {
-				http.Error(w, "System check already running", http.StatusConflict)
+				writeCodedError(w, http.StatusConflict, domain.ErrAdminSystemCheckBusy)
 				return
 			}
 			ctx, cancel := context.WithTimeout(r.Context(), timeout)
@@ -192,19 +193,19 @@ func systemWarningsHandlerWithTimeout(initial []config.SystemWarning, check func
 			select {
 			case <-ctx.Done():
 				if r.Context().Err() == nil {
-					http.Error(w, "System check timed out", http.StatusGatewayTimeout)
+					writeCodedError(w, http.StatusGatewayTimeout, domain.ErrAdminSystemCheckTimeout)
 				}
 				return
 			case err := <-done:
 				if ctx.Err() != nil {
 					if r.Context().Err() == nil {
-						http.Error(w, "System check timed out", http.StatusGatewayTimeout)
+						writeCodedError(w, http.StatusGatewayTimeout, domain.ErrAdminSystemCheckTimeout)
 					}
 					return
 				}
 				if err != nil {
 					logger.Warn("[storage] %v", err)
-					http.Error(w, "System check could not be completed", http.StatusServiceUnavailable)
+					writeCodedError(w, http.StatusServiceUnavailable, domain.ErrAdminSystemCheckFailed)
 					return
 				}
 			}
@@ -816,6 +817,10 @@ func registerRoutes(r *mux.Router, db *sql.DB, jwtService *auth.JWTService, toke
 	fs := http.FileServer(http.Dir(distDir))
 	r.PathPrefix("/assets/").Handler(http.StripPrefix("/", fs))
 	r.NotFoundHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api" || strings.HasPrefix(r.URL.Path, "/api/") {
+			writeCodedError(w, http.StatusNotFound, domain.ErrNotFound)
+			return
+		}
 		http.ServeFile(w, r, distDir+"/index.html")
 	})
 }

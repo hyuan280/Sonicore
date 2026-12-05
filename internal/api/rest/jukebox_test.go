@@ -18,6 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/sonicore/server/internal/api/ws"
+	"github.com/sonicore/server/internal/core/domain"
 	"github.com/sonicore/server/internal/infrastructure/player"
 )
 
@@ -75,6 +76,7 @@ func TestJukeboxCreateInvalidBody(t *testing.T) {
 	h.Create(rec, httptest.NewRequest(http.MethodPost, "/api/jukeboxes", strings.NewReader("not-json")))
 
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assertCodedError(t, rec, domain.ErrInvalidBody)
 }
 
 func TestJukeboxCreateMissingName(t *testing.T) {
@@ -84,7 +86,7 @@ func TestJukeboxCreateMissingName(t *testing.T) {
 	h.Create(rec, httptest.NewRequest(http.MethodPost, "/api/jukeboxes", strings.NewReader(`{}`)))
 
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
-	assert.Contains(t, rec.Body.String(), "name is required")
+	assertCodedError(t, rec, domain.ErrJbxNameRequired)
 }
 
 func TestJukeboxCreateDeviceConfigNotFound(t *testing.T) {
@@ -99,7 +101,7 @@ func TestJukeboxCreateDeviceConfigNotFound(t *testing.T) {
 		strings.NewReader(`{"name":"J","device_config_id":"cfg-1"}`)))
 
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
-	assert.Contains(t, rec.Body.String(), "device config not found")
+	assertCodedError(t, rec, domain.ErrJbxDeviceNotFound)
 }
 
 func TestJukeboxCreateDeviceAlreadyBound(t *testing.T) {
@@ -118,7 +120,7 @@ func TestJukeboxCreateDeviceAlreadyBound(t *testing.T) {
 		strings.NewReader(`{"name":"J","device_config_id":"cfg-1"}`)))
 
 	assert.Equal(t, http.StatusConflict, rec.Code)
-	assert.Contains(t, rec.Body.String(), "already bound")
+	assertCodedError(t, rec, domain.ErrJbxDeviceBound)
 }
 
 func TestJukeboxCreateSuccessWithDefaults(t *testing.T) {

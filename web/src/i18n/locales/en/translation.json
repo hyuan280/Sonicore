@@ -434,9 +434,6 @@
     "saveFailed": "Could not save the cover. Please try again.",
     "expired": "This cover preview expired. Please fetch it again.",
     "trackMissing": "This track no longer exists. Refresh the track list.",
-    "previewBusy": "Too many cover preview requests. Try again shortly.",
-    "previewTooLarge": "The cover exceeds the file size or dimension limit.",
-    "invalidPreview": "The retrieved cover is invalid or could not be decoded.",
     "savedPreviewFailed": "The cover was saved, but its preview could not be loaded.",
     "noCover": "No cover",
     "retry": "Retry",
@@ -603,7 +600,13 @@
       "LYRICS_TRACK_ID_REQUIRED": "Track ID is required",
       "LYRICS_UPDATE_OFFSET_FAILED": "Failed to update lyrics offset",
       "LYRICS_INVALID_CONTENT": "Lyrics must be non-empty text of at most 256 KiB",
-      "LYRICS_SOURCE_MISSING": "Lyrics are no longer available from this source"
+      "LYRICS_SOURCE_MISSING": "Lyrics are no longer available from this source",
+      "COVER_PREVIEW_BUSY": "Too many cover preview requests. Try again shortly.",
+      "COVER_TOO_LARGE": "The cover exceeds the file size or dimension limit.",
+      "COVER_INVALID_IMAGE": "The cover image is invalid or could not be decoded.",
+      "COVER_SOURCE_MISSING": "No cover is available from this source.",
+      "COVER_PREVIEW_EXPIRED": "The cover preview has expired. Fetch it again.",
+      "COVER_SAVE_BUSY": "Too many cover saves. Try again shortly."
     },
     "jukebox": {
       "DEVICE_NOT_FOUND": "Device config not found",
@@ -651,7 +654,10 @@
       "ADMIN_ENCRYPT_SECRET_FAILED": "Failed to encrypt secret",
       "ADMIN_TOKEN_CONFLICT": "Cannot set and clear the token in one request",
       "ADMIN_SETTINGS_CATEGORY_REQUIRED": "Settings category is required",
-      "ADMIN_LOAD_SETTINGS_FAILED": "Failed to load settings"
+      "ADMIN_LOAD_SETTINGS_FAILED": "Failed to load settings",
+      "SYSTEM_CHECK_BUSY": "A system check is already running. Try again shortly.",
+      "SYSTEM_CHECK_TIMEOUT": "The system check timed out.",
+      "SYSTEM_CHECK_FAILED": "The system check could not be completed."
     },
     "download": {
       "DOWNLOAD_URL_REQUIRED": "URL is required",

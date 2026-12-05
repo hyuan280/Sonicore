@@ -120,13 +120,9 @@ async function request(
   }
 
   if (!res.ok) {
-    const body = await res.json().catch(() => ({}));
+    const err = await readResponseError(res);
+    opts.signal?.throwIfAborted();
     assertLoginSession(session);
-    const err: any = new Error(body.error || statusText(res));
-    err.status = res.status;
-    err.error = body.error;
-    err.code = body.code;
-    err.reason = body.status;
     throw err;
   }
 
@@ -134,6 +130,17 @@ async function request(
   const body = await res.json();
   assertLoginSession(session);
   return body;
+}
+
+async function readResponseError(res: Response) {
+  const body = await res.json().catch(() => null);
+  const error = typeof body?.error === "string" ? body.error : undefined;
+  return Object.assign(new Error(error || statusText(res)), {
+    status: res.status,
+    error,
+    code: typeof body?.code === "number" ? body.code : undefined,
+    reason: body?.status,
+  });
 }
 
 // statusText gives a readable label for HTTP failures. Browsers derive
@@ -309,20 +316,17 @@ function writePlaylistCreation(name: string, trackIds?: string[]) {
   ).finally(() => clearTimeout(timeout));
 }
 
-// requestBlob fetches a protected binary resource (e.g. avatar images).
-// Returns null for any non-2xx status or network error so callers can fall
-// back gracefully.
+// requestImage preserves API errors for callers that display them. requestBlob
+// falls back to null for optional images such as avatars.
 async function requestImage(path: string, signal?: AbortSignal): Promise<Blob> {
   const session = getLoginSession();
   const res = await fetchWithAuth(path, { signal }, { session });
   if (res.status === 401) handleSessionExpiry(session);
   if (!res.ok) {
-    const body = await res.json().catch(() => ({}));
+    const err = await readResponseError(res);
+    signal?.throwIfAborted();
     assertLoginSession(session);
-    throw Object.assign(new Error(body.error || statusText(res)), {
-      status: res.status,
-      code: body.code,
-    });
+    throw err;
   }
   const blob = await res.blob();
   assertLoginSession(session);

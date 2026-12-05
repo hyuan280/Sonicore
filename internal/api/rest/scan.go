@@ -10,6 +10,7 @@ import (
 	"github.com/sonicore/server/internal/api/middleware"
 	"github.com/sonicore/server/internal/core/domain"
 	"github.com/sonicore/server/internal/core/service"
+	"github.com/sonicore/server/internal/infrastructure/logger"
 )
 
 type ScanHandler struct {
@@ -41,11 +42,12 @@ func (h *ScanHandler) Start(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := h.scanner.StartScan(r.Context(), libID, mode); err != nil {
-		if errors.Is(err, service.ErrLibraryEditing) {
+		if errors.Is(err, service.ErrLibraryEditing) || errors.Is(err, service.ErrLibraryDeleting) || errors.Is(err, service.ErrLibraryScanRunning) {
 			writeCodedError(w, http.StatusConflict, domain.ErrLibScanBusy)
 			return
 		}
-		writeCodedError(w, http.StatusConflict, domain.ErrInternal)
+		logger.Error("[scan] Start failed for library %s: %v", libID, err)
+		writeCodedError(w, http.StatusInternalServerError, domain.ErrInternal)
 		return
 	}
 

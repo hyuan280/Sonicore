@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/sonicore/server/internal/api/rest"
 	"github.com/sonicore/server/internal/config"
+	"github.com/sonicore/server/internal/core/domain"
 	"github.com/sonicore/server/internal/infrastructure/repository"
 )
 
@@ -92,6 +94,19 @@ func TestSystemWarningsTimeoutDoesNotStartAnotherBlockedProbe(t *testing.T) {
 	second := httptest.NewRecorder()
 	h.ServeHTTP(second, httptest.NewRequest(http.MethodPost, "/", nil))
 	require.Equal(t, http.StatusConflict, second.Code)
+	for rec, code := range map[*httptest.ResponseRecorder]domain.ErrorCode{
+		first:  domain.ErrAdminSystemCheckTimeout,
+		second: domain.ErrAdminSystemCheckBusy,
+	} {
+		var body struct {
+			Code  domain.ErrorCode `json:"code"`
+			Error string           `json:"error"`
+		}
+		require.Equal(t, "application/json", rec.Header().Get("Content-Type"))
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+		require.Equal(t, code, body.Code)
+		require.Equal(t, code.DefaultMessage(), body.Error)
+	}
 }
 
 func TestSystemWarningsReportPluginReadAndLogAppendFailures(t *testing.T) {

@@ -123,6 +123,12 @@ const (
 	ErrLyricsUpdateOffsetFailed ErrorCode = 418
 	ErrLyricsInvalidContent     ErrorCode = 419
 	ErrLyricsSourceMissing      ErrorCode = 420
+	ErrCoverPreviewBusy         ErrorCode = 421
+	ErrCoverTooLarge            ErrorCode = 422
+	ErrCoverInvalidImage        ErrorCode = 423
+	ErrCoverSourceMissing       ErrorCode = 424
+	ErrCoverPreviewExpired      ErrorCode = 425
+	ErrCoverSaveBusy            ErrorCode = 426
 )
 
 // ---- jukebox (500-599) ----
@@ -166,23 +172,26 @@ const (
 // ---- admin (800-899) ----
 
 const (
-	ErrAdminListUsers        ErrorCode = 800
-	ErrAdminInvalidRole      ErrorCode = 801
-	ErrAdminActorNotFound    ErrorCode = 802
-	ErrAdminTargetNotFound   ErrorCode = 803
-	ErrAdminChangeSuperAdmin ErrorCode = 804
-	ErrAdminManageAdmin      ErrorCode = 805
-	ErrAdminUpdateRole       ErrorCode = 806
-	ErrAdminCookieConflict   ErrorCode = 807
-	ErrAdminStoreCookie      ErrorCode = 808
-	ErrAdminInvalidLogLevel  ErrorCode = 809
-	ErrAdminSaveSettings     ErrorCode = 810
-	ErrAdminReadDirectory    ErrorCode = 811
-	ErrAdminAccessRequired   ErrorCode = 812
-	ErrAdminEncryptSecret    ErrorCode = 813
-	ErrAdminTokenConflict    ErrorCode = 814
-	ErrAdminSettingsCategory ErrorCode = 815
-	ErrAdminLoadSettings     ErrorCode = 816
+	ErrAdminListUsers          ErrorCode = 800
+	ErrAdminInvalidRole        ErrorCode = 801
+	ErrAdminActorNotFound      ErrorCode = 802
+	ErrAdminTargetNotFound     ErrorCode = 803
+	ErrAdminChangeSuperAdmin   ErrorCode = 804
+	ErrAdminManageAdmin        ErrorCode = 805
+	ErrAdminUpdateRole         ErrorCode = 806
+	ErrAdminCookieConflict     ErrorCode = 807
+	ErrAdminStoreCookie        ErrorCode = 808
+	ErrAdminInvalidLogLevel    ErrorCode = 809
+	ErrAdminSaveSettings       ErrorCode = 810
+	ErrAdminReadDirectory      ErrorCode = 811
+	ErrAdminAccessRequired     ErrorCode = 812
+	ErrAdminEncryptSecret      ErrorCode = 813
+	ErrAdminTokenConflict      ErrorCode = 814
+	ErrAdminSettingsCategory   ErrorCode = 815
+	ErrAdminLoadSettings       ErrorCode = 816
+	ErrAdminSystemCheckBusy    ErrorCode = 817
+	ErrAdminSystemCheckTimeout ErrorCode = 818
+	ErrAdminSystemCheckFailed  ErrorCode = 819
 )
 
 // ---- notification (1000-1099) ----
@@ -361,6 +370,12 @@ var errorCodeKeys = map[ErrorCode]string{
 	ErrLyricsUpdateOffsetFailed: "LYRICS_UPDATE_OFFSET_FAILED",
 	ErrLyricsInvalidContent:     "LYRICS_INVALID_CONTENT",
 	ErrLyricsSourceMissing:      "LYRICS_SOURCE_MISSING",
+	ErrCoverPreviewBusy:         "COVER_PREVIEW_BUSY",
+	ErrCoverTooLarge:            "COVER_TOO_LARGE",
+	ErrCoverInvalidImage:        "COVER_INVALID_IMAGE",
+	ErrCoverSourceMissing:       "COVER_SOURCE_MISSING",
+	ErrCoverPreviewExpired:      "COVER_PREVIEW_EXPIRED",
+	ErrCoverSaveBusy:            "COVER_SAVE_BUSY",
 	ErrAdminListUsers:           "ADMIN_LIST_USERS_FAILED",
 	ErrAdminInvalidRole:         "ADMIN_INVALID_ROLE",
 	ErrAdminActorNotFound:       "ADMIN_ACTOR_NOT_FOUND",
@@ -378,6 +393,9 @@ var errorCodeKeys = map[ErrorCode]string{
 	ErrAdminTokenConflict:       "ADMIN_TOKEN_CONFLICT",
 	ErrAdminSettingsCategory:    "ADMIN_SETTINGS_CATEGORY_REQUIRED",
 	ErrAdminLoadSettings:        "ADMIN_LOAD_SETTINGS_FAILED",
+	ErrAdminSystemCheckBusy:     "SYSTEM_CHECK_BUSY",
+	ErrAdminSystemCheckTimeout:  "SYSTEM_CHECK_TIMEOUT",
+	ErrAdminSystemCheckFailed:   "SYSTEM_CHECK_FAILED",
 	ErrDownloadURLRequired:      "DOWNLOAD_URL_REQUIRED",
 	ErrDownloadJobNotFound:      "DOWNLOAD_JOB_NOT_FOUND",
 	ErrNotificationSendFailed:   "NOTIFICATION_SEND_FAILED",
@@ -492,6 +510,12 @@ var errorCodeMessages = map[ErrorCode]string{
 	ErrLyricsUpdateOffsetFailed: "Failed to update lyrics offset",
 	ErrLyricsInvalidContent:     "Lyrics must be non-empty text of at most 256 KiB",
 	ErrLyricsSourceMissing:      "Lyrics are no longer available from this source",
+	ErrCoverPreviewBusy:         "Too many cover preview requests. Try again shortly.",
+	ErrCoverTooLarge:            "The cover exceeds the file size or dimension limit.",
+	ErrCoverInvalidImage:        "The cover image is invalid or could not be decoded.",
+	ErrCoverSourceMissing:       "No cover is available from this source.",
+	ErrCoverPreviewExpired:      "The cover preview has expired. Fetch it again.",
+	ErrCoverSaveBusy:            "Too many cover saves. Try again shortly.",
 	ErrAdminListUsers:           "Failed to list users",
 	ErrAdminInvalidRole:         "Invalid role, must be admin or user",
 	ErrAdminActorNotFound:       "Actor not found",
@@ -509,6 +533,9 @@ var errorCodeMessages = map[ErrorCode]string{
 	ErrAdminTokenConflict:       "Cannot set and clear the token in one request",
 	ErrAdminSettingsCategory:    "Settings category is required",
 	ErrAdminLoadSettings:        "Failed to load settings",
+	ErrAdminSystemCheckBusy:     "A system check is already running. Try again shortly.",
+	ErrAdminSystemCheckTimeout:  "The system check timed out.",
+	ErrAdminSystemCheckFailed:   "The system check could not be completed.",
 	ErrDownloadURLRequired:      "URL is required",
 	ErrDownloadJobNotFound:      "Download job not found",
 	ErrNotificationSendFailed:   "Notification send failed",

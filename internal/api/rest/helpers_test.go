@@ -12,6 +12,18 @@ import (
 	"github.com/sonicore/server/internal/core/domain"
 )
 
+func assertCodedError(t *testing.T, rec *httptest.ResponseRecorder, code domain.ErrorCode) {
+	t.Helper()
+	var body struct {
+		Code  domain.ErrorCode `json:"code"`
+		Error string           `json:"error"`
+	}
+	assert.Equal(t, "application/json", rec.Header().Get("Content-Type"))
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+	assert.Equal(t, code, body.Code)
+	assert.Equal(t, code.DefaultMessage(), body.Error)
+}
+
 func TestWriteJSON(t *testing.T) {
 	tests := []struct {
 		name   string

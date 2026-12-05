@@ -171,6 +171,7 @@ func TestSaveCoverRejectsFullCapacityBeforeReadingBody(t *testing.T) {
 	response := httptest.NewRecorder()
 	h.SaveCover(response, req)
 	require.Equal(t, http.StatusTooManyRequests, response.Code)
+	assertCodedError(t, response, domain.ErrCoverSaveBusy)
 	require.False(t, body.read)
 	require.NoError(t, mock.ExpectationsWereMet())
 }

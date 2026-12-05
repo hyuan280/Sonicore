@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { ERROR_CODES, getErrorI18nKey, getErrorName, translateApiError } from "./errorCodes";
+import en from "./locales/en/translation.json";
+import zh from "./locales/zh/translation.json";
 
 const GO_SOURCE = readFileSync(
   resolve(process.cwd(), "../internal/core/domain/error_codes.go"),
@@ -54,6 +56,16 @@ describe("errorCodes 前后端一致性", () => {
 
   it("两边条目数量一致", () => {
     expect(Object.keys(ERROR_CODES).length).toBe(goCodes.size);
+  });
+
+  it("每个错误码都有中英文文案", () => {
+    for (const code of goCodes.keys()) {
+      const [, category, key] = getErrorI18nKey(code)!.split(".");
+      for (const locale of [en, zh]) {
+        const errors: Record<string, Record<string, string>> = locale.errors;
+        expect(errors[category]?.[key], `缺少错误文案: ${category}.${key}`).toBeTruthy();
+      }
+    }
   });
 
   it("每个 code 落在正确的 category 区间", () => {

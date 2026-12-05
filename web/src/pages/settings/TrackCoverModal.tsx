@@ -4,7 +4,7 @@ import { Image } from "lucide-react";
 import { api, type CoverPreviewSource } from "../../api/client";
 import { Button } from "../../components/ui/button";
 import { Modal } from "../../components/ui/modal";
-import { ERROR_CODES } from "../../i18n/errorCodes";
+import { ERROR_CODES, getErrorI18nKey, type ApiError } from "../../i18n/errorCodes";
 import { coverDimensions } from "../../lib/coverDimensions";
 
 const imageTypes = [".jpg", ".jpeg", ".png", ".webp", "image/jpeg", "image/png", "image/webp"];
@@ -180,15 +180,19 @@ export default function TrackCoverModal({ track, onClose, onSaved }: TrackCoverM
       addCandidate({ source, id, expiresAt, url: previewURL(image) });
     } catch (err) {
       if (!signal?.aborted) {
-        const { status, code } = err as { status?: number; code?: number };
+        const { status, code } = err as ApiError;
         let message = "cover.fetchFailed";
         if (code === ERROR_CODES.META_TRACK_NOT_FOUND) message = "cover.trackMissing";
-        else if (status === 404 && downloading) message = "cover.expired";
-        else if (status === 404)
+        else if (
+          code === ERROR_CODES.COVER_SOURCE_MISSING ||
+          (code === undefined && status === 404 && !downloading)
+        )
           message = source === "embedded" ? "cover.noEmbedded" : "cover.noNetwork";
-        else if (status === 429) message = "cover.previewBusy";
-        else if (status === 413) message = "cover.previewTooLarge";
-        else if (status === 422) message = "cover.invalidPreview";
+        else if (code !== undefined) message = getErrorI18nKey(code) ?? message;
+        else if (status === 404) message = "cover.expired";
+        else if (status === 429) message = "errors.metadata.COVER_PREVIEW_BUSY";
+        else if (status === 413) message = "errors.metadata.COVER_TOO_LARGE";
+        else if (status === 422) message = "errors.metadata.COVER_INVALID_IMAGE";
         setNotice({ text: message, error: true });
       }
     } finally {
@@ -244,15 +248,19 @@ export default function TrackCoverModal({ track, onClose, onSaved }: TrackCoverM
         );
         imageId = result.cover_image_id;
       } catch (err) {
-        const { status, code } = err as { status?: number; code?: number };
+        const { status, code } = err as ApiError;
         let message = "cover.saveFailed";
-        if (status === 410) {
+        if (code === ERROR_CODES.COVER_PREVIEW_EXPIRED || status === 410) {
           expireSelection(selected);
           return;
-        } else if (status === 400 || status === 413) message = "cover.invalidImage";
-        else if (code === ERROR_CODES.META_TRACK_NOT_FOUND) message = "cover.trackMissing";
-        else if (code === ERROR_CODES.LIBRARY_SCAN_BUSY)
-          message = "errors.library.LIBRARY_SCAN_BUSY";
+        }
+        if (code === ERROR_CODES.META_TRACK_NOT_FOUND) message = "cover.trackMissing";
+        else if (
+          code === ERROR_CODES.INVALID_BODY ||
+          (code === undefined && (status === 400 || status === 413))
+        )
+          message = "cover.invalidImage";
+        else if (code !== undefined) message = getErrorI18nKey(code) ?? message;
         setNotice({ text: message, error: true });
         return;
       }

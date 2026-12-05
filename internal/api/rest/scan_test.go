@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/sonicore/server/internal/core/domain"
 	"github.com/sonicore/server/internal/core/service"
 	"github.com/sonicore/server/internal/infrastructure/metadata"
 )
@@ -103,7 +104,7 @@ func TestScanStartAlreadyRunning(t *testing.T) {
 	h.Start(rec, scanRequest(http.MethodPost, "/api/libraries/lib-001/scan", "u-001"))
 
 	assert.Equal(t, http.StatusConflict, rec.Code)
-	assert.Contains(t, rec.Body.String(), "Internal server error")
+	assertCodedError(t, rec, domain.ErrLibScanBusy)
 }
 
 func TestScanStatusIdle(t *testing.T) {

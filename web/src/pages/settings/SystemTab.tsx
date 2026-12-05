@@ -144,7 +144,7 @@ const warningColors = { info: "text-sky-400", warning: "text-amber-400", error: 
 
 function SystemWarningsCard() {
   const { t } = useTranslation();
-  const { warnings, loading, failed, refresh } = useSystemWarnings();
+  const { warnings, loading, failed, error, refresh } = useSystemWarnings();
 
   return (
     <Card className="space-y-3">
@@ -163,7 +163,11 @@ function SystemWarningsCard() {
       </div>
       <div aria-live="polite" className="space-y-2">
         {loading && <p className="text-sm text-zinc-400">{t("admin.systemWarnings.checking")}</p>}
-        {failed && <p className="text-sm text-red-400">{t("admin.failedToLoad")}</p>}
+        {failed && (
+          <p className="text-sm text-red-400">
+            {error ? translateApiError(t, error) : t("admin.failedToLoad")}
+          </p>
+        )}
         {!loading && !failed && warnings.length === 0 && (
           <p className="text-sm text-zinc-400">{t("admin.systemWarnings.empty")}</p>
         )}

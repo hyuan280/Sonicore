@@ -36,23 +36,25 @@ export interface JukeboxStatus {
 interface JukeboxState {
   list: JukeboxInfo[];
   loading: boolean;
+  listError: unknown;
   loadList: () => Promise<void>;
   create: (name: string, configId: string) => Promise<JukeboxInfo>;
   delete: (id: string) => Promise<void>;
   updatePlaying: (id: string, isPlaying: boolean) => void;
 }
 
-export const useJukebox = create<JukeboxState>((set, get) => ({
+export const useJukebox = create<JukeboxState>((set) => ({
   list: [],
   loading: false,
+  listError: null,
 
   loadList: async () => {
-    set({ loading: true });
+    set({ loading: true, listError: null });
     try {
       const data = await api.jukebox.list();
       set({ list: data.jukeboxes || [], loading: false });
-    } catch {
-      set({ loading: false });
+    } catch (listError) {
+      set({ loading: false, listError });
     }
   },
 

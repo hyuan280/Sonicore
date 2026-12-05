@@ -204,23 +204,23 @@ func (h *StreamHandler) ServeTranscodeStatus(w http.ResponseWriter, r *http.Requ
 	trackID := vars["id"]
 
 	if session == "" {
-		http.Error(w, "missing session", http.StatusUnauthorized)
+		writeCodedError(w, http.StatusUnauthorized, domain.ErrStreamMissingSession)
 		return
 	}
 	userID, err := h.sessionStore.Validate(r.Context(), session)
 	if err != nil {
-		http.Error(w, "invalid session", http.StatusUnauthorized)
+		writeCodedError(w, http.StatusUnauthorized, domain.ErrStreamInvalidSession)
 		return
 	}
 
 	track, err := h.trackRepo.FindByID(r.Context(), trackID)
 	if err != nil {
-		http.Error(w, "track not found", http.StatusNotFound)
+		writeCodedError(w, http.StatusNotFound, domain.ErrStreamTrackNotFound)
 		return
 	}
 
 	if !h.perm.IsMember(r.Context(), track.LibraryID, userID) {
-		http.Error(w, "forbidden", http.StatusForbidden)
+		writeCodedError(w, http.StatusForbidden, domain.ErrStreamForbidden)
 		return
 	}
 

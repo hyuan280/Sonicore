@@ -8,6 +8,7 @@ import { useLibrary } from "../stores/library";
 import { api } from "../api/client";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
+import { translateApiError } from "../i18n/errorCodes";
 import {
   Play,
   Pause,
@@ -596,6 +597,7 @@ function PathMappingPanel({ jukeboxId, onClose }: { jukeboxId: string; onClose: 
   const [saving, setSaving] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [editing, setEditing] = useState<string | null>(null);
+  const [error, setError] = useState<unknown>();
 
   useEffect(() => {
     api.jukebox
@@ -609,17 +611,20 @@ function PathMappingPanel({ jukeboxId, onClose }: { jukeboxId: string; onClose: 
         setMapping(clean);
         setLoaded(true);
       })
-      .catch(() => {});
+      .catch(setError);
   }, [jukeboxId]);
 
   const handleSave = async () => {
     setSaving(true);
+    setError(undefined);
     try {
       const clean: Record<string, string> = {};
       for (const [k, v] of Object.entries(mapping)) {
         if (v.trim()) clean[k] = v.trim();
       }
       await api.jukebox.updateSettings(jukeboxId, { path_mapping: clean });
+    } catch (err) {
+      setError(err);
     } finally {
       setSaving(false);
     }
@@ -634,6 +639,11 @@ function PathMappingPanel({ jukeboxId, onClose }: { jukeboxId: string; onClose: 
 
   return (
     <div className="border border-zinc-800 rounded-xl p-4 space-y-3 bg-zinc-900/50 mb-4">
+      {error != null && (
+        <p role="alert" className="text-sm text-red-400">
+          {translateApiError(t, error)}
+        </p>
+      )}
       <div className="flex items-center justify-between">
         <h3 className="text-sm font-semibold text-zinc-300">{t("jukebox.pathMapping")}</h3>
         <div className="flex gap-2">
