@@ -1,0 +1,146 @@
+name: Publish Docker images
+
+on:
+  push:
+    branches: [master]
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+concurrency:
+  group: release-images-${{ github.ref_type == 'tag' && 'ghcr' || github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Set image names
+        id: images
+        run: |
+          repository="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "app=${repository}:${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          echo "web=${repository}-web:${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+
+      # Tag runs can restore the default branch's cache, not other tags' caches.
+      - name: Build backend image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: app
+          platforms: linux/amd64
+          tags: ${{ steps.images.outputs.app }}
+          labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          load: ${{ github.ref_type == 'tag' }}
+          cache-from: type=gha,scope=app
+          cache-to: type=gha,scope=app,mode=max
+
+      - name: Build web image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: web
+          platforms: linux/amd64
+          tags: ${{ steps.images.outputs.web }}
+          labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          load: ${{ github.ref_type == 'tag' }}
+          cache-from: type=gha,scope=web
+          cache-to: type=gha,scope=web,mode=max
+
+      - name: Smoke-test the images together
+        if: github.ref_type == 'tag'
+        env:
+          COMPOSE_PROJECT_NAME: sonicore-release-smoke
+          APP_IMAGE: ${{ steps.images.outputs.app }}
+          WEB_IMAGE: ${{ steps.images.outputs.web }}
+        working-directory: deploy
+        run: |
+          sed "s/^SONICORE_JWT_SECRET=.*/SONICORE_JWT_SECRET=$(openssl rand -hex 32)/" .env.example > .env
+          compose=(docker compose -f docker-compose.yml -f docker-compose.smoke.yml)
+          cleanup() {
+            if [[ $? != 0 ]]; then
+              "${compose[@]}" logs --no-color || true
+            fi
+            "${compose[@]}" down -v || true
+          }
+          trap cleanup EXIT
+
+          "${compose[@]}" up -d --no-build --wait --wait-timeout 120
+          "${compose[@]}" exec -T sonicore ffplay -version
+          for attempt in {1..30}; do
+            if "${compose[@]}" exec -T nginx wget -T 3 -qO /tmp/sonicore-health.json http://127.0.0.1:2880/api/health; then
+              break
+            fi
+            sleep 2
+          done
+          "${compose[@]}" exec -T nginx cat /tmp/sonicore-health.json | jq -e '.status == "ok" and .database == "up"'
+          "${compose[@]}" exec -T nginx wget -T 3 -qO /tmp/sonicore-index.html http://127.0.0.1:2880/
+          "${compose[@]}" exec -T nginx cmp /tmp/sonicore-index.html /usr/share/nginx/html/index.html
+
+      - name: Push images and publish their release manifest
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APP_IMAGE: ${{ steps.images.outputs.app }}
+          WEB_IMAGE: ${{ steps.images.outputs.web }}
+        run: |
+          release=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" |
+            jq -sc --arg tag "$GITHUB_REF_NAME" '[.[][] | select(.tag_name == $tag)] | first // empty')
+          if [[ -n "$release" ]] && jq -e '.draft == false' <<< "$release" >/dev/null; then
+            jq -e 'any(.assets[]; .name == "sonicore-images.json" and .state == "uploaded")' <<< "$release" >/dev/null
+            echo "Release $GITHUB_REF_NAME is already published."
+            exit 0
+          fi
+
+          printf '%s\n' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          push_image() {
+            local image=$1 output digest
+            output=$(docker push "$image" | tee /dev/stderr) || return
+            digest=$(awk '$2 == "digest:" { print $3 }' <<< "$output")
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
+            printf '%s@%s\n' "${image%:*}" "$digest"
+          }
+          app=$(push_image "$APP_IMAGE")
+          web=$(push_image "$WEB_IMAGE")
+          jq -n --arg version "$GITHUB_REF_NAME" --arg commit "$GITHUB_SHA" \
+            --arg app "$app" --arg web "$web" \
+            '{version: $version, commit: $commit, platform: "linux/amd64", images: {app: $app, web: $web}}' > sonicore-images.json
+
+          if [[ -z "$release" ]]; then
+            gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes
+          fi
+          gh release upload "$GITHUB_REF_NAME" sonicore-images.json --clobber
+          gh release edit "$GITHUB_REF_NAME" --draft=false
+
+      - name: Update latest tags from the newest published image pair
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          latest_tag=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" |
+            jq -r '.[] | select(.draft == false and .prerelease == false)
+              | select(.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))
+              | select(any(.assets[]; .name == "sonicore-images.json" and .state == "uploaded"))
+              | .tag_name' | sort -V | tail -n 1)
+          test -n "$latest_tag"
+          manifest=$(gh release download "$latest_tag" --pattern sonicore-images.json --output -)
+          app=$(jq -er '.images.app' <<< "$manifest")
+          web=$(jq -er '.images.web' <<< "$manifest")
+          repository="ghcr.io/${GITHUB_REPOSITORY,,}"
+
+          printf '%s\n' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker buildx imagetools create --prefer-index=false --tag "${repository}:latest" "$app"
+          docker buildx imagetools create --prefer-index=false --tag "${repository}-web:latest" "$web"

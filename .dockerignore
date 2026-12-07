@@ -1,0 +1,16 @@
+.git
+.opencodereview
+/sonicore
+/data
+/go.work
+/go.work.sum
+/vendor
+/config.toml
+/config.local.toml
+/config.local.yaml
+/.env
+/deploy/.env
+/deploy/.env.example
+/deploy/docker-compose.override.yml
+/web/node_modules
+/web/dist

@@ -27,7 +27,7 @@
 | **音频元数据** | ffprobe (静态二进制) | 只读读取，支持所有主流格式 |
 | **服务端播放** | ffplay | 可选的 ALSA/PulseAudio 输出 |
 | **容器化** | Docker + Docker Compose | 一键部署，PostgreSQL + Redis 开箱即用 |
-| **基础镜像** | alpine:3.20 | 极小运行时 |
+| **基础镜像** | alpine:3.24 | 极小运行时 |
 
 **关键 Go 库：**
 
@@ -974,17 +974,16 @@ WS /ws/{session}    (会话令牌认证，与流媒体一致)
 ## 10. 容器化部署
 
 ```
-Docker Compose 架构 (port 28880 对外):
+Docker Compose 架构 (2880 供直接访问，28880 仅绑定宿主机回环地址):
 
-  Host:28880 → nginx:80 → sonicore:4530
-                         → postgres:5432 (内部)
-                         → redis:6379 (内部)
+  Host:2880        → nginx:2880  ─┬→ sonicore:4530 → postgres:5432 (内部)
+  127.0.0.1:28880  → nginx:28880 ─┘               → redis:6379 (内部)
 
 Dockerfile (多阶段构建):
-  Stage 1 (go-builder):    golang:1.26-alpine → 编译静态二进制
-  Stage 2 (web-builder):   node:22-alpine → npm ci && npm run build
-  Stage 3 (ffplay-builder): alpine:3.20 → 从源码编译 ffmpeg-6.1.1 (含 ffplay)
-  Stage 4 (runtime):       alpine:3.20 → ffmpeg + pulseaudio-utils + 二进制 + web/dist
+  web-builder:    node:22-alpine → npm ci && npm run build
+  web:            nginx:1.30.8-alpine3.24-slim（固定摘要）→ 代理配置 + web-builder 的静态产物
+  go-builder:     golang:1.26-alpine → 编译静态二进制
+  app:            alpine:3.24 → Alpine 的 ffmpeg、ffplay、pulseaudio-utils 包 + 二进制 + 静态产物
 
 运行时目录结构 (容器内):
   /opt/sonicore/

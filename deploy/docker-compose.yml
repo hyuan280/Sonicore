@@ -5,11 +5,11 @@ services:
     image: postgres:16
     container_name: sonicore-db
     restart: unless-stopped
-    env_file: .env.example
+    env_file: .env
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-sonicore}"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
       interval: 5s
       timeout: 5s
       retries: 5
@@ -30,15 +30,15 @@ services:
     build:
       context: ..
       dockerfile: Dockerfile
+      target: app
       network: host
     image: sonicore:latest
     container_name: sonicore-app
     restart: unless-stopped
-    env_file: .env.example
+    env_file: .env
     volumes:
       - ${MUSIC_DIR:-/opt/sonicore/music}:/opt/sonicore/music:ro
       - ${DATA_DIR:-/opt/sonicore/data}:/opt/sonicore/data
-      - ../web/dist:/opt/sonicore/web:ro
     depends_on:
       postgres:
         condition: service_healthy
@@ -46,15 +46,17 @@ services:
         condition: service_healthy
 
   nginx:
-    image: nginx:latest
+    build:
+      context: ..
+      dockerfile: Dockerfile
+      target: web
+      network: host
+    image: sonicore-web:latest
     container_name: sonicore-nginx
     restart: unless-stopped
     ports:
       - "2880:2880"
       - "127.0.0.1:28880:28880"
-    volumes:
-      - ./nginx/sonicore.conf:/etc/nginx/conf.d/default.conf:ro
-      - ../web/dist:/usr/share/nginx/html:ro
     depends_on:
       - sonicore
 

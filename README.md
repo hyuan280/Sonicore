@@ -6,9 +6,6 @@ Sonicore 是一款自托管的音乐管理中心，提供服务端播放（Jukeb
 
 Sonicore is a self-hosted music management center offering server-side playback (Jukebox), library management, and multi-terminal control.
 
-> **状态 / Status**: 核心功能可用，部分高级功能正在开发中。  
-> Core features are functional; some advanced features are under development.
-
 ---
 
 ## 特性 / Features
@@ -62,7 +59,7 @@ Sonicore is a self-hosted music management center offering server-side playback 
 | 服务 / Service | 端口 / Port | 说明 / Purpose |
 |---------------|-------------|----------------|
 | nginx | 2880 (exposed) | 反向代理（直连 / 内网，不验证客户端 header） |
-| nginx | 28880 (exposed) | 反向代理（前置带 proxy_protocol 的反代，信任 `X-Real-IP`） |
+| nginx | 127.0.0.1:28880 | 供宿主机上的前置反代使用 |
 | sonicore | 4530 (internal) | Go API 服务 + WebSocket |
 | PostgreSQL | 5432 (internal) | 主数据库 |
 | Redis | 6379 (internal) | 缓存 / 会话存储 |
@@ -86,41 +83,88 @@ Sonicore is a self-hosted music management center offering server-side playback 
 
 ## 快速开始 / Quick Start
 
-### Docker 部署
+### Docker Compose（推荐）
+
+将下面的完整配置保存为 `compose.yaml`：<br>
+首先，你需要用 `openssl rand -hex 32` 生成 JWT 密钥，替换 `SONICORE_JWT_SECRET` 的值;<br>
+然后按需修改 `volumes` 中的挂载路径，容器以非 root 运行，请提前创建目录，并确保目录 UID=1000。
+
+```yaml
+name: sonicore
+
+services:
+  postgres:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: sonicore
+      POSTGRES_DB: sonicore
+      POSTGRES_PASSWORD: sonicore
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "sonicore", "-d", "sonicore"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:latest
+    restart: unless-stopped
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  sonicore:
+    image: ghcr.io/hyuan280/sonicore:latest
+    restart: unless-stopped
+    environment:
+      # 使用openssl rand -hex 32生成密钥替换
+      SONICORE_JWT_SECRET: "replace-with-generated-jwt-secret"
+      # 使用你自己的域名替换
+      # SONICORE_SERVER_BASE_URL: https://example.sonicore.com
+      SONICORE_DATABASE_HOST: postgres
+      SONICORE_DATABASE_USER: sonicore
+      SONICORE_DATABASE_DBNAME: sonicore
+      SONICORE_DATABASE_PASSWORD: sonicore
+      SONICORE_REDIS_HOST: redis
+    volumes:
+      - /opt/sonicore/music:/opt/sonicore/music:ro
+      - /opt/sonicore/data:/opt/sonicore/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  nginx:
+    image: ghcr.io/hyuan280/sonicore-web:latest
+    restart: unless-stopped
+    ports:
+      - "2880:2880"
+      - "127.0.0.1:28880:28880"
+    depends_on:
+      - sonicore
+
+volumes:
+  pgdata:
+  redisdata:
+```
 
 ```bash
-# 1. 克隆仓库
-git clone https://github.com/your-org/sonicore.git
-cd sonicore
-
-# 2. 构建前端
-cd web && npm install && npm run build && cd ..
-
-# 3. 启动所有服务
-cd deploy
-cp .env.example .env
-# 编辑 .env，修改 JWT 密钥：openssl rand -hex 32
+docker compose pull
 docker compose up -d
 ```
 
-打开 **http://localhost:28880**，首次访问注册账号后即可使用。
+打开 `http://localhost:2880`，注册首个账号，再添加 `/opt/sonicore/music` 作为音乐库。升级前备份数据库和应用数据，然后重复执行以上命令。需要固定版本时，可用 [GitHub Release](https://github.com/hyuan280/Sonicore/releases) 的 `sonicore-images.json` 中的引用替换两个 `:latest` 镜像。更多配置见 [Docker 部署指南](deploy/README.md)。
 
-### 非 Docker 部署
+### 本地运行
 
-需要自行安装 Go 1.26+、Node.js 22+、PostgreSQL 16+、Redis。
-
-```bash
-# 后端
-cp config.example.toml config.toml
-# 编辑 config.toml 配置数据库等
-go run ./cmd/sonicore
-
-# 前端
-cd web
-npm install
-npm run dev     # 开发模式
-npm run build   # 构建生产版本
-```
+详见 [本地开发与测试](#本地开发与测试)
 
 ---
 
@@ -135,13 +179,9 @@ npm run build   # 构建生产版本
 | `SONICORE_JWT_SECRET` | JWT 签名密钥（生产环境必改） |
 | `SONICORE_DATABASE_*` | PostgreSQL 连接信息 |
 | `SONICORE_REDIS_*` | Redis 连接信息 |
-| `MUSIC_DIR` | 音乐目录（宿主机路径） |
-| `DATA_DIR` | 数据目录（宿主机路径） |
+| `MUSIC_DIR` | 存放音乐的目录，可只读挂载，Sonicore 不修改音乐文件 |
+| `DATA_DIR` | Sonicore 数据存放路径，日志、转码、图片、歌词等存放路径 |
 | `SONICORE_AUDIO_PULSE_SERVER` | PulseAudio socket 路径 |
-
-### 配置文件 / Config File
-
-非 Docker 部署使用 `config.toml`（参考 `config.example.toml`），支持所有环境变量对应的配置项。
 
 ---
 
@@ -158,7 +198,7 @@ npm run build   # 构建生产版本
 Sonicore 支持在服务端直接播放音乐，通过 ffplay + PulseAudio 输出音频。
 
 1. 确保宿主机已安装 PulseAudio
-2. 在 `deploy/.env` 中配置 `SONICORE_AUDIO_PULSE_SERVER` 指向 PulseAudio socket
+2. 挂载 PulseAudio socket，并在 `sonicore.environment`（源码构建部署可用 `deploy/.env`）中设置 `SONICORE_AUDIO_PULSE_SERVER` 指向容器内的 socket
 3. 通过 Web UI 创建 Jukebox 并控制播放
 
 ### Web UI 控制
@@ -225,22 +265,39 @@ Sonicore 支持在服务端直接播放音乐，通过 ffplay + PulseAudio 输�
 
 ---
 
-## 开发路线 / Roadmap
+## 贡献和开发 / Contributing and Development
 
-### 短期 / Short-term
-- [x] 热度系统（Heat 字段落地：播放/完整播放/收藏/歌单加权 + Valkey 防刷 + 展示排序）
-- [ ] Subsonic API 完善（`getRandomSongs`、`getSongsByGenre`、播客等）
-- [ ] 浏览器播放器 WebSocket 状态同步
-- [ ] 多版本 Work 聚合（Live/Remix 等不同录音归并）
-- [ ] 播放队列跨设备同步
+### 从源码构建 Docker 镜像
 
-### 中期 / Mid-term
-- [ ] 多来源下载扩展（YouTube, SoundCloud 等音源接入）
-- [ ] 版本组用户自定义默认版本
-- [ ] 移动端适配优化
+```bash
+git clone https://github.com/hyuan280/Sonicore.git
+cd Sonicore/deploy
+cp -n .env.example .env
+# 编辑 .env，设置 JWT 密钥、数据库密码和宿主机目录
+docker compose up -d --build
+```
 
-### 长期 / Long-term
-- [ ] 音乐推荐引擎
+Docker 会编译 Go 后端和前端，启动后访问 `http://localhost:2880`。
+
+### 本地开发与测试
+
+需要 Go 1.26+、Node.js 22.12+、PostgreSQL 16+ 和 Redis。
+
+```bash
+# 后端（在仓库根目录运行）
+cp -n config.example.toml config.toml
+# 编辑 config.toml，设置数据库、Redis 和 JWT 密钥
+go run ./cmd/sonicore
+```
+
+```bash
+# 前端（另开终端，从仓库根目录运行）
+cd web
+npm ci
+npm run dev
+```
+
+提交 PR 前可在仓库根目录运行 `go test ./...`，在 `web/` 下运行 `npm test`。镜像发布流程见 [Docker 部署指南](deploy/README.md#publishing-images)。
 
 ---
 

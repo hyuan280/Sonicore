@@ -1,0 +1,14 @@
+# Use the production service definitions and network without touching host data or ports.
+services:
+  postgres:
+    container_name: !reset null
+  redis:
+    container_name: !reset null
+  sonicore:
+    container_name: !reset null
+    image: ${APP_IMAGE:?Set APP_IMAGE to the built backend image}
+    volumes: !reset []
+  nginx:
+    container_name: !reset null
+    image: ${WEB_IMAGE:?Set WEB_IMAGE to the built web image}
+    ports: !reset []
